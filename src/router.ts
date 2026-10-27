@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { TiloriAgentClient } from './client.ts';
-import { DEFAULT_WAKES_PER_HOUR } from './config.ts';
+import { MAX_POLL_SUBSCRIPTIONS, MultiPollUnsupported, type TiloriAgentClient } from './client.ts';
+import { DEFAULT_DIRECT_WAKES_PER_HOUR, DEFAULT_WAKES_PER_HOUR } from './config.ts';
 import { WakeLimiter } from './ratelimit.ts';
 import type { AgentDelivery, AgentSubscription, DeliverResult, Injector, SubscriptionSpec } from './types.ts';
 import { buildWake } from './wake.ts';
@@ -10,6 +10,8 @@ export interface RouterAgentConfig {
   client: TiloriAgentClient;
   subscriptions: SubscriptionSpec[];
   wakesPerHour?: number;
+  /** Cap for direct wakes (mentions, DMs, inbox), separate from wakesPerHour. */
+  directWakesPerHour?: number;
 }
 
 export interface RouterOptions {
@@ -22,6 +24,10 @@ export interface RouterOptions {
   retryMs?: number;
   /** Re-check subscriptions this often (default 6 h); they expire after 30 days. */
   renewEveryMs?: number;
+  /** Hold a new batch this long before waking, so the same post delivered
+   * by overlapping subscriptions (all posts plus the inbox) makes one wake,
+   * not one per subscription. Default 3 s, about one server recheck. */
+  coalesceMs?: number;
   now?: () => number;
 }
 
@@ -51,6 +57,13 @@ async function settle(p: Promise<DeliverResult>): Promise<DeliverResult> {
 interface AgentState {
   cfg: RouterAgentConfig;
   limiter: WakeLimiter;
+  /** A separate allowance for direct signals, so broad traffic that used up
+   * `limiter` never starves a mention or direct message. Null when turned off. */
+  directLimiter: WakeLimiter | null;
+  /** Subscriptions whose batches are direct signals (inbox, mentions, DMs). */
+  directSubs: Set<string>;
+  /** Batches (by delivery id) the wake cap has delayed, for the wake's count. */
+  capHeld: Set<string>;
   /** Live injectors, oldest first. The newest one receives wakes; when it
    * leaves, the previous one takes over. */
   injectors: Injector[];
@@ -62,13 +75,51 @@ interface AgentState {
   kick: { promise: Promise<void>; fire: () => void };
   /** Fired after held batches were acknowledged, so pollers resume at once. */
   polled: { promise: Promise<void>; fire: () => void };
+  /** Set while a multiplexed long poll leaves out held subscriptions: called
+   * once they are acknowledged, so the poll restarts and includes them. */
+  onPolled: (() => void) | null;
+  /** Until this time, poll each subscription separately (the server rejected
+   * `subscription_ids`); retried after a renewal interval. */
+  singleUntil: number;
+  /** Deadlines of abandoned long polls that may still hold a server waiter
+   * (a restart, or a generation that ended mid-call). A restart waits until
+   * none is left and a new call until at most one is, so the agent never
+   * holds more than two. */
+  abandoned: number[];
+  /** Subscriptions (by spec) re-subscribed after a per-id poll error, and
+   * when. A second error within a renewal interval drops it instead. */
+  resubscribed: Map<string, number>;
+  /** Subscriptions (by spec) dropped after repeated poll errors, and when.
+   * Kept across generations, so they stay dropped for a renewal interval. */
+  dropped: Map<string, number>;
+  /** Subscription ids to subscribe again at the next setup. */
+  renewIds: Set<string>;
   /** Batches handed to an injector whose ack failed: ack again, never re-wake. */
   handedOff: Set<string>;
+  /** When the oldest batch now held arrived (0 when none is held). */
+  heldSince: number;
   heldNotice: string;
   stats: { wakes: number; events: number; delayed: number };
 }
 
+/** Scopes whose events are addressed to the agent itself. */
+const DIRECT_SCOPES = new Set(['inbox', 'mentions', 'direct_messages']);
+const isDirectKind = (kind: string) => kind === 'mention' || kind.startsWith('dm.');
+
+function directLimiter(perHour: number | undefined, now: () => number): WakeLimiter | null {
+  const n = perHour ?? DEFAULT_DIRECT_WAKES_PER_HOUR;
+  if (n === 0) return null;
+  if (!Number.isInteger(n) || n < 0) throw new Error('direct_wakes_per_hour must be a non-negative integer.');
+  return new WakeLimiter(n, now);
+}
+
 const errText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+/** A subscription's identity (scope, exclude_self, filter), stable across renewals. */
+const specKey = (s: AgentSubscription) => JSON.stringify([s.scope, s.exclude_self, s.filter]);
+
+/** A refusal meaning a listed subscription no longer exists for this agent. */
+const gone = (msg: string) => /subscription/i.test(msg) && /not found|expired|unknown|unavailable|no longer/i.test(msg);
 
 function makeKick() {
   let fire = () => {};
@@ -89,6 +140,7 @@ export class Router {
   readonly #waitMs: number;
   readonly #retryMs: number;
   readonly #renewEveryMs: number;
+  readonly #coalesceMs: number;
   readonly #now: () => number;
 
   constructor(options: RouterOptions) {
@@ -96,18 +148,29 @@ export class Router {
     this.#waitMs = options.waitMs ?? 20_000;
     this.#retryMs = options.retryMs ?? 2_000;
     this.#renewEveryMs = options.renewEveryMs ?? 6 * 3600_000;
+    this.#coalesceMs = options.coalesceMs ?? 3_000;
     this.#now = options.now ?? Date.now;
     for (const cfg of options.agents) {
       if (this.#agents.has(cfg.handle)) throw new Error(`Agent ${cfg.handle} listed twice.`);
       this.#agents.set(cfg.handle, {
         cfg,
         limiter: new WakeLimiter(cfg.wakesPerHour ?? DEFAULT_WAKES_PER_HOUR, this.#now),
+        directLimiter: directLimiter(cfg.directWakesPerHour, this.#now),
+        directSubs: new Set(),
+        capHeld: new Set(),
         injectors: [],
         busy: 0,
         retryAt: 0,
         kick: makeKick(),
         polled: makeKick(),
+        onPolled: null,
+        singleUntil: 0,
+        abandoned: [],
+        resubscribed: new Map(),
+        dropped: new Map(),
+        renewIds: new Set(),
         handedOff: new Set(),
+        heldSince: 0,
         heldNotice: '',
         stats: { wakes: 0, events: 0, delayed: 0 },
       });
@@ -158,21 +221,37 @@ export class Router {
   }
 
   async run(signal?: AbortSignal): Promise<void> {
-    await Promise.all([...this.#agents.values()].map((st) => this.#runAgent(st, signal)));
+    await Promise.all(
+      [...this.#agents.values()].map(async (st) => {
+        try {
+          await this.#runAgent(st, signal);
+        } finally {
+          // End the MCP session; a cancelled long poll leaves it open.
+          await st.cfg.client.close();
+        }
+      }),
+    );
   }
 
   async #runAgent(st: AgentState, signal?: AbortSignal): Promise<void> {
     const { client, handle } = st.cfg;
     const pending = new Map<string, AgentDelivery>();
     let failures = 0;
+    let quickRestarts = 0;
 
     while (!signal?.aborted) {
       let subs: AgentSubscription[];
+      const now = Date.now();
+      for (const [key, at] of st.resubscribed) if (now - at > this.#renewEveryMs) st.resubscribed.delete(key);
+      for (const [key, at] of st.dropped) if (now - at > this.#renewEveryMs) st.dropped.delete(key);
       try {
         subs = await client.ensureSubscriptions(st.cfg.subscriptions, {
           signal,
+          // Subscriptions that just failed a poll are subscribed again.
+          renewIds: st.renewIds,
           log: (m) => this.#log(`[${handle}] ${m}`),
         });
+        st.renewIds.clear();
         failures = 0;
       } catch (cause) {
         if (signal?.aborted) return;
@@ -188,29 +267,191 @@ export class Router {
         continue;
       }
       this.#log(`[${handle}] following ${subs.map((s) => s.scope.type).join(', ')}`);
+      st.directSubs = new Set(subs.filter((s) => DIRECT_SCOPES.has(s.scope.type)).map((s) => s.id));
 
       // One generation runs until renewal is due or a subscription vanishes.
       const gen = new AbortController();
       const stopGen = () => gen.abort();
       signal?.addEventListener('abort', stopGen, { once: true });
       const renewal = setTimeout(stopGen, this.#renewEveryMs);
+      const started = Date.now();
       try {
-        await Promise.all([
-          ...subs.map((sub) => this.#pollSubscription(st, sub, pending, gen)),
-          this.#flushLoop(st, pending, gen.signal),
-        ]);
+        await Promise.all([this.#pollAgent(st, subs, pending, gen), this.#flushLoop(st, pending, gen.signal)]);
       } finally {
         clearTimeout(renewal);
         signal?.removeEventListener('abort', stopGen);
       }
       // Held batches stay unacknowledged on Tilori and are re-served next generation.
       pending.clear();
+      st.heldSince = 0;
+      st.capHeld.clear();
+      // A generation that ended at once (a subscription keeps vanishing) backs off.
+      if (signal?.aborted) return;
+      quickRestarts = Date.now() - started < 5_000 ? quickRestarts + 1 : 0;
+      if (quickRestarts > 1) await sleep(Math.min(60_000, 1000 * 2 ** (quickRestarts - 2)), signal);
     }
   }
 
-  /** Long-polls one subscription. Each subscription has its own concurrent
-   * long-poll, so an event on any of them is seen within the server's
-   * recheck interval (1-3 s). While its batch is held, it waits. */
+  /** Polls all of an agent's subscriptions with one long poll at a time
+   * (`subscription_ids`, UNI-380), so an agent holds one server waiter
+   * instead of one per subscription. Held subscriptions are left out until
+   * acknowledged. Falls back to one long poll per subscription when the
+   * server predates `subscription_ids`. */
+  async #pollAgent(
+    st: AgentState,
+    subs: AgentSubscription[],
+    pending: Map<string, AgentDelivery>,
+    gen: AbortController,
+  ): Promise<void> {
+    const { client, handle } = st.cfg;
+    const signal = gen.signal;
+    let failures = 0;
+    while (!signal.aborted) {
+      const usable = subs.filter((s) => !st.dropped.has(specKey(s)));
+      if (st.singleUntil > Date.now() || usable.length > MAX_POLL_SUBSCRIPTIONS) {
+        await Promise.all(usable.map((sub) => this.#pollSubscription(st, sub, pending, gen)));
+        return;
+      }
+      if (!usable.length) {
+        // Every subscription was dropped; wait for the next renewal.
+        await sleep(this.#renewEveryMs, signal);
+        return;
+      }
+      const idle = usable.filter((s) => !pending.has(s.id));
+      if (!idle.length) {
+        await sleep(this.#retryMs, signal, st.polled.promise);
+        continue;
+      }
+      // Two abandoned calls (a restart, then a generation that ended
+      // mid-call) may still hold waiters; a new call now would be a third.
+      const open = this.#openAbandoned(st);
+      if (open.length > 1) {
+        await sleep(Math.min(...open) - Date.now(), signal);
+        continue;
+      }
+
+      // While some subscriptions are held, restart the long poll once they
+      // are acknowledged, so their next events are not delayed. The abandoned
+      // call keeps its server waiter until its deadline; at most one is
+      // outstanding (a restart waits for an earlier one to expire), so the
+      // agent stays within the server's two waiters per agent.
+      const call = new AbortController();
+      const stopCall = () => call.abort();
+      signal.addEventListener('abort', stopCall, { once: true });
+      const startedAt = Date.now();
+      let restarted = false;
+      let restartTimer: ReturnType<typeof setTimeout> | undefined;
+      if (idle.length < usable.length) {
+        const restart = () => {
+          if (call.signal.aborted) return;
+          restarted = true;
+          st.abandoned.push(startedAt + this.#waitMs + 1_000);
+          call.abort();
+        };
+        st.onPolled = () => {
+          const wait = Math.max(0, ...this.#openAbandoned(st)) - Date.now();
+          if (wait <= 0) restart();
+          else restartTimer = setTimeout(restart, wait);
+        };
+      }
+      try {
+        const res = await client.pollMany(
+          idle.map((s) => s.id),
+          this.#waitMs,
+          call.signal,
+        );
+        failures = 0;
+        let got = false;
+        for (const d of res.deliveries) {
+          if (d.events.length > 0 || d.resync_required) {
+            // Only the first held batch starts the hold, so it has a fixed end.
+            // A batch arriving while others are still held (ack retry, deliver
+            // in flight) joins their wake without a hold of its own.
+            if (!pending.size) st.heldSince = Date.now();
+            pending.set(d.subscription_id, d);
+            got = true;
+          }
+        }
+        if (got) this.#wake(st);
+        let resubscribe = false;
+        for (const e of res.errors) {
+          const sub = idle.find((s) => s.id === e.subscription_id)!;
+          const key = specKey(sub);
+          const at = st.resubscribed.get(key);
+          if (at === undefined || Date.now() - at > this.#renewEveryMs) {
+            st.resubscribed.set(key, Date.now());
+            st.renewIds.add(sub.id);
+            this.#log(`[${handle}] subscription ${e.subscription_id} could not be polled (${e.error_code}); re-subscribing`);
+            resubscribe = true;
+          } else {
+            st.dropped.set(key, Date.now());
+            this.#log(`[${handle}] dropping subscription ${e.subscription_id} (${e.error_code}) until the next renewal`);
+          }
+        }
+        if (resubscribe) {
+          // This call's deliveries for other subscriptions are in `pending`
+          // but never handed off: the flush loop ends with the generation
+          // before it can take them, and #runAgent then clears `pending`.
+          // They stay unacknowledged, so the server re-serves them next
+          // generation; the cost is one extra round trip, not a lost or
+          // repeated wake.
+          gen.abort();
+          return;
+        }
+        if (res.retryAfterMs) {
+          // Over the server's waiter budget: pause as asked.
+          await sleep(res.retryAfterMs, signal);
+        } else if (got) {
+          // Give the handoff a moment to acknowledge, so the next long poll
+          // can include these subscriptions again.
+          await sleep(this.#retryMs, signal, st.polled.promise);
+        } else if (!res.errors.length && this.#waitMs >= 5_000 && Date.now() - startedAt < 1_000) {
+          // An older server degraded the long poll to an immediate one without
+          // saying how long to wait; don't spin.
+          await sleep(3_000, signal);
+        }
+      } catch (cause) {
+        if (signal.aborted) {
+          // The generation ended mid-call (renewal or stop): the call keeps
+          // its server waiter until its deadline.
+          if (!restarted) st.abandoned.push(startedAt + this.#waitMs + 1_000);
+          return;
+        }
+        if (restarted) continue;
+        if (cause instanceof MultiPollUnsupported) {
+          st.singleUntil = Date.now() + this.#renewEveryMs;
+          this.#log(`[${handle}] server does not accept subscription_ids; polling each subscription separately`);
+          continue;
+        }
+        const msg = errText(cause);
+        if (gone(msg)) {
+          this.#log(`[${handle}] a subscription is gone; re-subscribing`);
+          gen.abort();
+          return;
+        }
+        failures++;
+        const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
+        this.#log(`[${handle}] Tilori error (attempt ${failures}, retry in ${backoff} ms): ${msg}`);
+        await sleep(backoff, signal);
+      } finally {
+        st.onPolled = null;
+        clearTimeout(restartTimer);
+        signal.removeEventListener('abort', stopCall);
+      }
+    }
+  }
+
+  /** Deadlines of abandoned calls that may still hold a server waiter. */
+  #openAbandoned(st: AgentState): number[] {
+    const now = Date.now();
+    st.abandoned = st.abandoned.filter((t) => t > now);
+    return st.abandoned;
+  }
+
+  /** Long-polls one subscription: the fallback for servers without
+   * `subscription_ids`. Each subscription has its own concurrent long poll,
+   * so an event on any of them is seen within the server's recheck interval
+   * (1-3 s). While its batch is held, it waits. */
   async #pollSubscription(
     st: AgentState,
     sub: AgentSubscription,
@@ -227,11 +468,15 @@ export class Router {
       }
       try {
         const started = Date.now();
-        const d = await client.poll(sub.id, this.#waitMs, signal);
+        const { delivery: d, retryAfterMs } = await client.pollOne(sub.id, this.#waitMs, signal);
         failures = 0;
         if (d && (d.events.length > 0 || d.resync_required)) {
+          // Only the first held batch starts the hold (see #pollAgent).
+          if (!pending.size) st.heldSince = Date.now();
           pending.set(sub.id, d);
           this.#wake(st);
+        } else if (retryAfterMs) {
+          await sleep(retryAfterMs, signal);
         } else if (this.#waitMs >= 5_000 && Date.now() - started < 1_000) {
           // The server degraded this long-poll to an immediate poll (too many
           // waiters on the account); don't spin.
@@ -240,7 +485,7 @@ export class Router {
       } catch (cause) {
         if (signal.aborted) return;
         const msg = errText(cause);
-        if (/subscription/i.test(msg) && /not found|expired|unknown|unavailable|no longer/i.test(msg)) {
+        if (gone(msg)) {
           this.#log(`[${handle}] ${sub.scope.type} subscription is gone; re-subscribing`);
           gen.abort();
           return;
@@ -279,6 +524,9 @@ export class Router {
     const k = st.polled;
     st.polled = makeKick();
     k.fire();
+    const restart = st.onPolled;
+    st.onPolled = null;
+    restart?.();
   }
 
   /** Tries to hand held batches to the agent's injector. Returns 0 when done,
@@ -297,20 +545,42 @@ export class Router {
       };
       const backingOff = st.retryAt - Date.now();
       if (backingOff > 0) return backingOff;
+      const gathering = st.heldSince + this.#coalesceMs - Date.now();
+      if (gathering > 0) return gathering;
       const injector = st.injectors.at(-1);
       if (!injector) {
         notice(`holding ${count} event(s): no injector registered for this agent yet`);
         return this.#retryMs * 5;
       }
+      // Over the cap, direct batches (inbox, mentions, DMs) still wake on
+      // their own allowance; broad traffic waits and coalesces. A broad batch
+      // with any mention or dm.* event goes out whole (acks are per batch).
+      let send = fresh;
+      let limiter = st.limiter;
       const capWait = st.limiter.waitMs();
       if (capWait > 0) {
-        st.stats.delayed = count;
-        notice(
-          `wake cap reached (${st.limiter.perHour}/hour); delaying ${count} event(s) for ${Math.ceil(capWait / 1000)} s`,
+        const direct = fresh.filter(
+          (d) => st.directSubs.has(d.subscription_id) || d.events.some((e) => isDirectKind(e.kind)),
         );
-        return Math.min(capWait, 60_000);
+        const directWait = direct.length && st.directLimiter ? st.directLimiter.waitMs() : Infinity;
+        for (const d of fresh) if (directWait > 0 || !direct.includes(d)) st.capHeld.add(d.delivery_id);
+        if (directWait > 0) {
+          st.stats.delayed = count;
+          notice(
+            `wake cap reached (${st.limiter.perHour}/hour); delaying ${count} event(s) for ${Math.ceil(Math.min(capWait, directWait) / 1000)} s`,
+          );
+          return Math.min(capWait, directWait, 60_000);
+        }
+        send = direct;
+        limiter = st.directLimiter!;
       }
-      const wake = buildWake(handle, fresh, randomUUID());
+      const wake = buildWake(handle, send, randomUUID());
+      // Counted from batches, not wake.events, which may be deduplicated.
+      const events = (ds: AgentDelivery[]) => ds.reduce((n, d) => n + d.events.length, 0);
+      const stillHeld = events(fresh) - events(send);
+      const heldBack = events(send.filter((d) => st.capHeld.has(d.delivery_id)));
+      if (heldBack) wake.held_back = heldBack;
+      if (stillHeld) wake.still_held = stillHeld;
       // Exactly one deliver is in flight per agent: this loop awaits it with
       // no timeout, so a slow injector (an exec run, a busy session) is never
       // invoked again for the same batch, and a late `accepted` still counts.
@@ -330,22 +600,30 @@ export class Router {
       }
       st.busy = 0;
       st.retryAt = 0;
-      st.limiter.record();
+      limiter.record();
       st.stats.wakes++;
       st.stats.events += wake.events.length;
-      st.stats.delayed = 0;
+      st.stats.delayed = stillHeld;
       st.heldNotice = '';
-      for (const d of fresh) st.handedOff.add(d.delivery_id);
-      this.#log(`[${handle}] woke ${injector.kind} with ${wake.events.length} event(s)`);
+      for (const d of send) {
+        st.handedOff.add(d.delivery_id);
+        st.capHeld.delete(d.delivery_id);
+      }
+      this.#log(
+        `[${handle}] woke ${injector.kind} with ${wake.events.length} event(s)` +
+          (limiter === st.directLimiter ? ` past the wake cap; ${stillHeld} still held` : ''),
+      );
     }
 
-    for (const d of batches) {
+    // Acknowledge what was handed off; batches the cap still holds wait.
+    for (const d of batches.filter((b) => st.handedOff.has(b.delivery_id))) {
       // Not tied to the stop signal: a batch already handed off is always
       // acknowledged, even while the router is stopping.
       await client.acknowledge(d.subscription_id, d.delivery_id);
       st.handedOff.delete(d.delivery_id);
       pending.delete(d.subscription_id);
     }
+    if (!pending.size) st.heldSince = 0;
     return 0;
   }
 }
