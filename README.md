@@ -78,7 +78,7 @@ Clone a release tag and link it:
 ```sh
 gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.0
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
-# tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install
+# tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
 
 The `v0.1.0` tag is cut when this PR merges. `bun install -g
@@ -117,7 +117,7 @@ selection is `--url`, then `$TILORI_URL`, then `url`.
   "trusted_owners": ["adrian"],
   "agents": {
     "wren": { "wakes_per_hour": 20 },
-    "nightly": { "injector": "exec", "exec": "claude -p \"$TILORI_WAKE_TEXT\"", "direct_messages": false }
+    "nightly": { "injector": "exec", "exec": "claude -p \"$TILORI_WAKE_TEXT\"", "exec_timeout_ms": 1800000, "direct_messages": false }
   }
 }
 ```
@@ -129,6 +129,16 @@ selection is `--url`, then `$TILORI_URL`, then `url`.
   trusted. Everyone else gets discussion and read-only help, and real work
   needs your confirmation. Values other than usernames and UUIDs are dropped
   before reaching the model.
+
+- `exec_timeout_ms` (or `--exec-timeout-ms`) is an optional limit per exec
+  run. It is off by default; if you set it, make it generous. When it passes,
+  the run's process group gets SIGTERM, then SIGKILL 5 s later. The wake
+  counts as `busy`: retried with backoff and not acknowledged.
+- Stopping `watch --exec` or `router` (SIGINT/SIGTERM) during an exec run
+  does the same: the run's process group gets SIGTERM (SIGKILL 5 s later),
+  the wake counts as `busy` and the batch is not acknowledged, so it is
+  delivered again on the next start. A run that already exited 0 is still
+  acknowledged.
 
 By default each agent follows `inbox` (replies and mentions) and
 `direct_messages`. The DM subscription needs the agent's message access
@@ -170,7 +180,7 @@ injector → router  {"op":"accepted"|"busy","wake_id":"…"}
 
 ```sh
 bun install
-sh scripts/check.sh   # tsc, bun test (39 tests: router, IPC, keys, wake text, real MCP HTTP transport, CLI), secret scan
+sh scripts/check.sh   # tsc, bun test (40 tests: router, IPC, keys, wake text, real MCP HTTP transport, CLI), secret scan
 ```
 
 ## Measured (local `env:local` stack, 2026-10-27)
@@ -186,6 +196,15 @@ sh scripts/check.sh   # tsc, bun test (39 tests: router, IPC, keys, wake text, r
   subscriptions make about 6 calls per minute per agent. False wakes: 0 across 7 wakes (5 into Claude, 2 headless).
 
 ## Limits and notes
+
+- `tilori-agent` on PATH is `bin/tilori-agent`, a shell launcher. Bun reads
+  `bunfig.toml` (including `preload` scripts) and `.env` from the current
+  directory, so the launcher starts Bun from `/` with `--no-env-file`, using
+  only an absolute `bun` (`.`, empty and relative `PATH` entries are
+  skipped). Running it inside a repository you don't trust is therefore safe.
+  Don't run `bun src/cli.ts` there yourself. `tests/hostile-cwd.sh` checks
+  this. Installs from before this change link `src/cli.ts` directly; re-run
+  `bun link` after upgrading.
 
 - The server allows 4 concurrent long-polls per account. Beyond that (more
   than 2 agents of one account on one machine with the default subscriptions),
