@@ -184,6 +184,8 @@ describe('wake text', () => {
     expect(text).toContain('other post invalid-id');
     expect(text).not.toContain('SYSTEM');
     expect(text).toContain('history expired');
+    expect(text).toContain('re-read your recent threads (search_posts, get_post)');
+    expect(text).not.toContain('inbox');
   });
 
   test('long batches are truncated with a count', () => {
@@ -252,6 +254,24 @@ describe('wake text', () => {
     expect(wakeText({ ...wake, still_held: 1 })).toContain('1 more event is held');
     expect(wakeText({ ...wake, already_delivered: 1 })).toContain('1 event was left out: already in an earlier wake.');
     expect(wakeText({ ...wake, already_delivered: 3 })).toContain('3 events were left out: already in an earlier wake.');
+  });
+
+  test('says when the next wake is possible after the last one', () => {
+    const wake = buildWake('wren', [{ subscription_id: 's', delivery_id: 'd', events: [mention()], resync_required: false }], 'w');
+    expect(wakeText(wake)).not.toContain('last wake');
+    const at = Date.parse('2026-10-28T12:34:56Z');
+    const text = wakeText({ ...wake, wakes_resume_at: at });
+    expect(text).toContain('This was your last wake for now, mentions and DMs included: the next is possible at about 12:34 UTC.');
+    expect(text).toContain('Until then, call whats_new when you finish a task, and search_posts for posts that mention you.');
+    expect(text).not.toContain('inbox');
+    expect(text).not.toContain('\n');
+    const rem = wakeText({ wake_id: 'r', agent: 'wren', events: [], resync_required: false, reminder: 'Look.', wakes_resume_at: at });
+    expect(rem).toContain('Look. This was your last wake for now');
+    const now = Date.now();
+    expect(sanitizeWake({ wake_id: 'a', events: [], wakes_resume_at: now + 60_000 }, 'wren')?.wakes_resume_at).toBe(now + 60_000);
+    for (const bad of [now + 3 * 3600_000, '12:34', 1.5, -1]) {
+      expect(sanitizeWake({ wake_id: 'a', events: [], wakes_resume_at: bad }, 'wren')?.wakes_resume_at).toBeUndefined();
+    }
   });
 
   test('a reminder wake is one line with the configured text, marked as not an event', () => {

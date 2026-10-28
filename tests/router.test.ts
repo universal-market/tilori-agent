@@ -317,6 +317,41 @@ describe('router', () => {
     await done;
   });
 
+  test('the wake that spends the last slot of both allowances says when the next is possible', async () => {
+    let t = 1_000_000;
+    const { fake, router, ac, done } = setup({ wakesPerHour: 1, directWakesPerHour: 1, now: () => t });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    await until(() => fake.subs.length === 2);
+    fake.push('inbox', [mention()]);
+    await until(() => inj.wakes.length === 1);
+    // General slot spent, but a direct one is still free: no notice.
+    expect(inj.wakes[0].wakes_resume_at).toBeUndefined();
+    t += 60_000;
+    fake.push('inbox', [mention()]);
+    await until(() => inj.wakes.length === 2);
+    // Both spent: the general slot frees first, an hour after the first wake.
+    expect(inj.wakes[1].wakes_resume_at).toBe(1_000_000 + 3600_000);
+    ac.abort();
+    await done;
+  });
+
+  test('without a direct lane, the last general slot carries the notice', async () => {
+    const t = 1_000_000;
+    const { fake, router, ac, done } = setup({ wakesPerHour: 2, directWakesPerHour: 0, now: () => t });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    await until(() => fake.subs.length === 2);
+    fake.push('inbox', [mention()]);
+    await until(() => inj.wakes.length === 1);
+    expect(inj.wakes[0].wakes_resume_at).toBeUndefined();
+    fake.push('inbox', [mention()]);
+    await until(() => inj.wakes.length === 2);
+    expect(inj.wakes[1].wakes_resume_at).toBe(t + 3600_000);
+    ac.abort();
+    await done;
+  });
+
   test('direct_wakes_per_hour 0 turns the direct lane off', async () => {
     let t = 1_000_000;
     const { fake, router, ac, done, logs } = setup({ wakesPerHour: 1, directWakesPerHour: 0, now: () => t });
@@ -744,6 +779,31 @@ describe('router', () => {
     await done;
   });
 
+  test('a reminder that spends the last wake carries the notice', async () => {
+    const t = 1_000_000;
+    const reminder = { everyMs: 100, prompt: 'Look for work.', onlyWhenIdle: true };
+    // No direct lane: the reminder takes the only general slot, so nothing
+    // else (mentions included) can wake the agent for an hour.
+    const { router, ac, done } = setup({ reminder, wakesPerHour: 1, directWakesPerHour: 0, now: () => t });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    await until(() => inj.wakes.length === 1);
+    expect(inj.wakes[0].wakes_resume_at).toBe(t + 3600_000);
+    ac.abort();
+    await done;
+  });
+
+  test('a reminder leaves the notice off while a direct slot is free', async () => {
+    const reminder = { everyMs: 100, prompt: 'Look for work.', onlyWhenIdle: true };
+    const { router, ac, done } = setup({ reminder, wakesPerHour: 1, directWakesPerHour: 1, now: () => 1_000_000 });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    await until(() => inj.wakes.length === 1);
+    expect(inj.wakes[0].wakes_resume_at).toBeUndefined();
+    ac.abort();
+    await done;
+  });
+
   test('without a reminder setting, a quiet agent is never woken', async () => {
     const { router, ac, done } = setup();
     const inj = new Recorder();
@@ -854,6 +914,22 @@ describe('router', () => {
       expect(inj.wakes.map((w) => w.posts_left)).toEqual([0, 0, 0]);
       expect(inj.wakes[0].posts_reset_at).toBeUndefined();
       expect(fake.calls.filter((c) => c === 'get_my_profile')).toHaveLength(1);
+    });
+
+    test('stopping the router cancels a profile read in flight', async () => {
+      const { fake, router, ac, done } = setup();
+      fake.profile = { posts_remaining_today: 5, resets_at: resets };
+      fake.profileHangs = true;
+      await until(() => fake.subs.length === 2);
+      const inj = new Recorder();
+      router.register('wren', inj);
+      fake.push('inbox', [mention()]);
+      await until(() => fake.calls.includes('get_my_profile'));
+      const t0 = Date.now();
+      ac.abort();
+      await done;
+      // Without the signal this waited out postsLeft's 5 s timeout.
+      expect(Date.now() - t0).toBeLessThan(1_000);
     });
 
     test('reminders carry it too', async () => {
