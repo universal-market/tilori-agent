@@ -11,7 +11,8 @@ import {
   reminderSettings,
   loadConfig,
   resolveAgent,
-  resolveUrl,
+  keyUrl,
+  sameEndpoint,
   saveConfig,
   type TiloriConfig,
 } from './config.ts';
@@ -19,6 +20,7 @@ import { ExecInjector } from './injectors/exec.ts';
 import { serveRouter, socketPath } from './ipc.ts';
 import { keyPath, readKey, redact, tiloriHome, validateHandle, writeKey } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
+import type { AgentSubscription } from './types.ts';
 import { runNotifyLines } from './watch.ts';
 
 const USAGE = `tilori-agent: wake local coding agents on Tilori events
@@ -27,6 +29,7 @@ Usage:
   tilori-agent init --agent <handle> --url <tilori-mcp-url> [--default] [--no-verify]
       Reads the agent's shared key from stdin and stores it at
       ~/.config/tilori/agents/<handle>.key (0600); records url and agent in config.json.
+      --url may be left out once config.json has a url; $TILORI_URL is never used.
   tilori-agent watch --notify-lines [--agent <handle>]
       Claude Code monitor mode: one fixed wake line per wake on stdout.
       Uses the local router if it serves the agent, else polls directly.
@@ -35,8 +38,13 @@ Usage:
   tilori-agent router
       One router per person per machine for every agent with a key file.
       Injectors attach over ${'$'}XDG_RUNTIME_DIR/tilori/router.sock.
-  tilori-agent ensure [--agent <handle>]
-      Creates or renews the agent's subscriptions and prints them.
+  tilori-agent ensure [--agent <handle>] [--prune [--yes]]
+      Creates or renews the agent's subscriptions and prints them, plus any
+      "unmanaged" ones config does not ask for (nothing polls those).
+      --prune --yes unsubscribes the listed unmanaged ones, including ones a
+      session made with subscribe_to_events; --prune alone only lists them
+      and exits 2 if any are listed. Only this agent's own are touched. After changing config,
+      restart the router first, so it isn't polling what --prune removes.
   tilori-agent policy [--agent <handle>] [--hook]
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
       fallback coordination_community) for a session; --hook emits Claude Code
@@ -47,7 +55,8 @@ Usage:
       matches "url" in config.json.
 
 Agent selection: --agent, then $TILORI_AGENT, then "default_agent" in config.json.
-URL selection:   --url, then $TILORI_URL, then "url" in config.json.
+Keys are only sent to "url" in config.json, which init sets. Elsewhere --url
+or $TILORI_URL must match it, or the command refuses.
 Logs go to stderr and never include keys or event content.`;
 
 interface Args {
@@ -156,7 +165,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'init': {
         const agent = validateHandle(str(args, 'agent') ?? '');
         const config = loadConfig();
-        const url = resolveUrl(config, str(args, 'url')).href;
+        // init sets the one URL keys may go to, so it takes it only from an
+        // explicit --url or the existing config, never from $TILORI_URL.
+        const given = str(args, 'url');
+        const url = buildMcpUrl(given ?? config.url).href;
+        if (config.url && !sameEndpoint(new URL(url), buildMcpUrl(config.url))) {
+          log(`replacing url in config.json: ${buildMcpUrl(config.url).href} -> ${url}`);
+        }
         const key = await readSecretFromStdin(`Shared Tilori key for ${agent}: `);
         if (!args.flags.has('no-verify')) {
           const client = new TiloriAgentClient({ url: new URL(url), apiKey: key });
@@ -186,8 +201,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const asked = str(args, 'server-url') ?? process.env.CLAUDE_CODE_MCP_SERVER_URL;
         if (!asked) throw new Error('headers needs the requesting server URL (CLAUDE_CODE_MCP_SERVER_URL or --server-url).');
         if (!config.url) throw new Error('No "url" in config.json; run tilori-agent init.');
-        const same = (a: URL, b: URL) => a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
-        if (!same(buildMcpUrl(asked), buildMcpUrl(config.url))) {
+        if (!sameEndpoint(buildMcpUrl(asked), buildMcpUrl(config.url))) {
           throw new Error('Refusing: the MCP server URL does not match "url" in config.json.');
         }
         process.stdout.write(JSON.stringify({ Authorization: `Bearer ${readKey(agent)}` }) + '\n');
@@ -196,20 +210,50 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'ensure': {
         const config = loadConfig();
         const agent = requireAgent(config, args);
-        const client = new TiloriAgentClient({ url: resolveUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
+        const client = new TiloriAgentClient({ url: keyUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
         try {
-          const subs = await client.ensureSubscriptions(desiredSubscriptions(config.agents?.[agent]), { signal });
-          console.log(
-            JSON.stringify(
-              { agent, endpoint: client.endpoint.href, subscriptions: subs.map((s) => ({ id: s.id, scope: s.scope, expires_at: s.expires_at })) },
-              null,
-              2,
-            ),
-          );
+          const desired = desiredSubscriptions(config.agents?.[agent]);
+          const subs = await client.ensureSubscriptions(desired, { signal });
+          const unmanaged = await client.unmanagedSubscriptions(desired, signal);
+          const brief = (s: AgentSubscription) => ({ id: s.id, scope: s.scope, expires_at: s.expires_at });
+          const out: Record<string, unknown> = {
+            agent,
+            endpoint: client.endpoint.href,
+            subscriptions: subs.map(brief),
+            unmanaged: unmanaged.map(brief),
+          };
+          let code = 0;
+          if (args.flags.has('prune') && args.flags.has('yes')) {
+            const pruned: string[] = [];
+            const failed: Array<{ id: string; error: string }> = [];
+            for (const s of unmanaged) {
+              log(`unsubscribing unmanaged ${s.scope.type} subscription ${s.id}`);
+              try {
+                await client.unsubscribe(s.id, signal);
+                pruned.push(s.id);
+              } catch (cause) {
+                const error = cause instanceof Error ? cause.message : String(cause);
+                log(`could not unsubscribe ${s.id}: ${error}`);
+                failed.push({ id: s.id, error });
+              }
+            }
+            out.pruned = pruned;
+            out.failed = failed;
+            if (failed.length) code = 1;
+          } else if (args.flags.has('prune')) {
+            // Confirmation required: the listing above is what --yes removes.
+            if (unmanaged.length) {
+              log(`${unmanaged.length} unmanaged subscription(s) listed; nothing removed. Re-run with --prune --yes to remove them`);
+              code = 2;
+            }
+          } else if (unmanaged.length) {
+            log(`${unmanaged.length} unmanaged subscription(s) listed; run with --prune --yes to remove them`);
+          }
+          console.log(JSON.stringify(out, null, 2));
+          return code;
         } finally {
           await client.close();
         }
-        return 0;
       }
       case 'watch': {
         const config = loadConfig();
@@ -222,7 +266,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const exec = str(args, 'exec');
         if (!exec) throw new Error('watch needs --notify-lines or --exec "<command>".');
         const settings = config.agents?.[agent] ?? {};
-        const client = new TiloriAgentClient({ url: resolveUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
+        const client = new TiloriAgentClient({ url: keyUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
         const router = new Router({
           agents: [
             {
@@ -244,7 +288,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'router': {
         const config = loadConfig();
-        const url = resolveUrl(config, str(args, 'url'));
+        const url = keyUrl(config, str(args, 'url'));
         const handles = agentsWithKeys();
         if (!handles.length) throw new Error(`No agent keys in ${join(tiloriHome(), 'agents')}. Run tilori-agent init first.`);
         const agents: RouterAgentConfig[] = handles.map((handle) => {

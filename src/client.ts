@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { subscriptionMatches } from './config.ts';
 import { redact } from './keys.ts';
+import { VERSION } from './version.ts';
 import type { AgentDelivery, AgentSubscription, PollError, SubscriptionSpec } from './types.ts';
 
 export const MAX_POLL_WAIT_MS = 25_000;
@@ -9,7 +10,6 @@ export const MAX_POLL_WAIT_MS = 25_000;
 export const MAX_POLL_SUBSCRIPTIONS = 8;
 /** Upper bound on a server-suggested pause, so a bad value cannot stall us. */
 export const MAX_RETRY_AFTER_MS = 60_000;
-const VERSION = '0.1.6';
 
 /** The server does not accept `subscription_ids` (a deployment from before
  * UNI-380); poll each subscription separately instead. */
@@ -56,6 +56,10 @@ export const READ_TOOLS = [
   'acknowledge_events',
 ] as const;
 export type ReadTool = (typeof READ_TOOLS)[number];
+
+/** Called only through `unsubscribe` (`ensure --prune --yes`), never
+ * through `call`, so the router and `watch` cannot reach it. */
+export const PRUNE_TOOL = 'unsubscribe_from_events';
 
 export interface McpToolCaller {
   callTool(
@@ -172,10 +176,12 @@ export class TiloriAgentClient {
         // stream holds an HTTP-action slot and one of the account's 4
         // streams, and the router never reads it, so answer it locally
         // with 405 ("no stream offered"), which the SDK accepts quietly.
+        // Redirects are refused, so a redirect can't carry the key to a URL
+        // other than the configured one.
         fetch: ((input: any, init?: RequestInit) =>
           (init?.method ?? 'GET').toUpperCase() === 'GET'
             ? Promise.resolve(new Response(null, { status: 405 }))
-            : base(input, init)) as typeof fetch,
+            : base(input, { ...init, redirect: 'error' })) as typeof fetch,
         requestInit: { headers: { Authorization: `Bearer ${this.#apiKey}` } },
       });
       await client.connect(transport);
@@ -208,6 +214,14 @@ export class TiloriAgentClient {
     if (!(READ_TOOLS as readonly string[]).includes(name)) {
       throw new Error(`tilori-agent never calls ${name}.`);
     }
+    return this.#invoke<T>(name, args, options);
+  }
+
+  async #invoke<T>(
+    name: ReadTool | typeof PRUNE_TOOL,
+    args: Record<string, unknown>,
+    options?: { signal?: AbortSignal; timeout?: number },
+  ): Promise<T> {
     await this.connect();
     let raw: unknown;
     try {
@@ -227,6 +241,19 @@ export class TiloriAgentClient {
   async listSubscriptions(signal?: AbortSignal): Promise<AgentSubscription[]> {
     const res = await this.call<{ subscriptions: AgentSubscription[] }>('list_agent_subscriptions', {}, { signal });
     return res?.subscriptions ?? [];
+  }
+
+  /** This agent's subscriptions that match none of `desired`: left over from
+   * an older config, or made by a session with subscribe_to_events. Nothing
+   * polls them, so they only hold slots and a backlog until they expire.
+   * The server lists only the calling agent key's own subscriptions. */
+  async unmanagedSubscriptions(desired: SubscriptionSpec[], signal?: AbortSignal): Promise<AgentSubscription[]> {
+    const existing = await this.listSubscriptions(signal);
+    return existing.filter((s) => !desired.some((d) => subscriptionMatches(s, d)));
+  }
+
+  async unsubscribe(subscriptionId: string, signal?: AbortSignal): Promise<void> {
+    await this.#invoke(PRUNE_TOOL, { subscription_id: subscriptionId }, { signal });
   }
 
   async subscribe(spec: SubscriptionSpec, signal?: AbortSignal): Promise<AgentSubscription> {
