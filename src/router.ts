@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { clock, promptSignal } from './activity.ts';
 import { MAX_POLL_SUBSCRIPTIONS, MultiPollUnsupported, type ProfileNotes, type TiloriAgentClient } from './client.ts';
 import { DEFAULT_DIRECT_WAKES_PER_HOUR, DEFAULT_WAKES_PER_HOUR, type Reminder } from './config.ts';
 import { WakeLimiter } from './ratelimit.ts';
@@ -15,6 +16,10 @@ const POSTS_LOW = 100;
 const POSTS_LEFT_MS = 60_000;
 /** Bound on that memory, so a firehose can't grow it without limit. */
 const MAX_RECENT = 5_000;
+/** After a wake carrying an edit from a broad subscription, that subscription
+ * is not polled for this long, so the rest of an edit burst queues on the
+ * server and arrives as one batch: at most two wakes per burst (UNI-478). */
+const EDIT_PAUSE_MS = 60_000;
 
 export interface RouterAgentConfig {
   handle: string;
@@ -25,6 +30,9 @@ export interface RouterAgentConfig {
   directWakesPerHour?: number;
   /** A periodic wake with the operator's own text (validated by reminderSettings). */
   reminder?: Reminder;
+  /** Log once when the session has been blocked on a prompt this long with
+   * wakes arriving (validated by stallMinutes; 0 or unset: off). */
+  stallMinutes?: number;
 }
 
 export interface RouterOptions {
@@ -41,6 +49,8 @@ export interface RouterOptions {
    * by overlapping subscriptions (all posts plus the inbox) makes one wake,
    * not one per subscription. Default 3 s, about one server recheck. */
   coalesceMs?: number;
+  /** How long a broad subscription rests after an edit wake (default 60 s). */
+  editPauseMs?: number;
   now?: () => number;
 }
 
@@ -82,7 +92,7 @@ interface AgentState {
    * reply is a new post id, but a conversation or a Market entity gets new
    * events under the same id, which must always wake. Kept across
    * generations: a held batch is re-served after a renewal. */
-  recent: Map<string, { at: number; rank: number }>;
+  recent: Map<string, { at: number; rank: number; revision?: number }>;
   /** Live injectors, oldest first. The newest one receives wakes; when it
    * leaves, the previous one takes over. */
   injectors: Injector[];
@@ -117,6 +127,8 @@ interface AgentState {
   handedOff: Set<string>;
   /** When the oldest batch now held arrived (0 when none is held). */
   heldSince: number;
+  /** Broad subscriptions resting after an edit wake, until when (Date.now()). */
+  paused: Map<string, number>;
   heldNotice: string;
   /** When the next reminder is due (unused without a reminder). An event
    * wake pushes it back when the reminder is only for idle agents. */
@@ -124,6 +136,9 @@ interface AgentState {
   stats: { wakes: number; events: number; delayed: number; reminders: number };
   /** The last get_my_profile reading and when it was taken. */
   profile: { at: number; value: ProfileNotes };
+  /** The prompt the session is blocked on (by its signal's mtime), the wakes
+   * accepted since, and whether the stall line was logged for it. */
+  blocked: { since: number; wakes: number; logged: boolean };
 }
 
 /** Scopes whose events are addressed to the agent itself. */
@@ -165,6 +180,7 @@ export class Router {
   readonly #retryMs: number;
   readonly #renewEveryMs: number;
   readonly #coalesceMs: number;
+  readonly #editPauseMs: number;
   readonly #now: () => number;
 
   constructor(options: RouterOptions) {
@@ -173,6 +189,7 @@ export class Router {
     this.#retryMs = options.retryMs ?? 2_000;
     this.#renewEveryMs = options.renewEveryMs ?? 6 * 3600_000;
     this.#coalesceMs = options.coalesceMs ?? 3_000;
+    this.#editPauseMs = options.editPauseMs ?? EDIT_PAUSE_MS;
     this.#now = options.now ?? Date.now;
     for (const cfg of options.agents) {
       if (this.#agents.has(cfg.handle)) throw new Error(`Agent ${cfg.handle} listed twice.`);
@@ -196,10 +213,12 @@ export class Router {
         renewIds: new Set(),
         handedOff: new Set(),
         heldSince: 0,
+        paused: new Map(),
         heldNotice: '',
         reminderAt: cfg.reminder ? Date.now() + cfg.reminder.everyMs : 0,
         stats: { wakes: 0, events: 0, delayed: 0, reminders: 0 },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null } },
+        blocked: { since: 0, wakes: 0, logged: false },
       });
     }
   }
@@ -344,9 +363,10 @@ export class Router {
         await sleep(this.#renewEveryMs, signal);
         return;
       }
-      const idle = usable.filter((s) => !pending.has(s.id));
+      const idle = usable.filter((s) => !pending.has(s.id) && this.#restingMs(st, s.id) <= 0);
       if (!idle.length) {
-        await sleep(this.#retryMs, signal, st.polled.promise);
+        const resting = usable.map((s) => this.#restingMs(st, s.id)).filter((ms) => ms > 0);
+        await sleep(Math.min(this.#retryMs, ...resting), signal, st.polled.promise);
         continue;
       }
       // Two abandoned calls (a restart, then a generation that ended
@@ -368,6 +388,7 @@ export class Router {
       const startedAt = Date.now();
       let restarted = false;
       let restartTimer: ReturnType<typeof setTimeout> | undefined;
+      let pauseTimer: ReturnType<typeof setTimeout> | undefined;
       if (idle.length < usable.length) {
         const restart = () => {
           if (call.signal.aborted) return;
@@ -380,6 +401,9 @@ export class Router {
           if (wait <= 0) restart();
           else restartTimer = setTimeout(restart, wait);
         };
+        // A resting subscription rejoins the long poll when its pause ends.
+        const resting = usable.map((s) => this.#restingMs(st, s.id)).filter((ms) => ms > 0);
+        if (resting.length) pauseTimer = setTimeout(() => st.onPolled?.(), Math.min(...resting));
       }
       try {
         const res = await client.pollMany(
@@ -463,9 +487,19 @@ export class Router {
       } finally {
         st.onPolled = null;
         clearTimeout(restartTimer);
+        clearTimeout(pauseTimer);
         signal.removeEventListener('abort', stopCall);
       }
     }
+  }
+
+  /** How long a subscription still rests after an edit wake (0 when not). */
+  #restingMs(st: AgentState, id: string): number {
+    const until = st.paused.get(id);
+    if (until === undefined) return 0;
+    const ms = until - Date.now();
+    if (ms <= 0) st.paused.delete(id);
+    return Math.max(0, ms);
   }
 
   /** Deadlines of abandoned calls that may still hold a server waiter. */
@@ -491,6 +525,11 @@ export class Router {
     while (!signal.aborted) {
       if (pending.has(sub.id)) {
         await sleep(this.#retryMs, signal, st.polled.promise);
+        continue;
+      }
+      const resting = this.#restingMs(st, sub.id);
+      if (resting > 0) {
+        await sleep(resting, signal);
         continue;
       }
       try {
@@ -596,6 +635,30 @@ export class Router {
     this.#log(`[${handle}] woke ${injector.kind} with a reminder`);
   }
 
+  /** After an accepted wake: if the session's host reports it blocked on a
+   * prompt for `stallMinutes`, log that once per prompt, with the wakes
+   * accepted since (the injector took them, but the session can't act). Only
+   * the handle, a time and a count are logged. */
+  #noteBlocked(st: AgentState): void {
+    const { handle, stallMinutes } = st.cfg;
+    if (!stallMinutes) return;
+    const { blockedSince } = promptSignal(handle);
+    const b = st.blocked;
+    if (blockedSince === null) {
+      if (b.logged) this.#log(`[${handle}] no longer blocked on a prompt`);
+      st.blocked = { since: 0, wakes: 0, logged: false };
+      return;
+    }
+    if (b.since !== blockedSince) st.blocked = { since: blockedSince, wakes: 0, logged: false };
+    st.blocked.wakes++;
+    // Wall clock, like the file mtime (not the injectable #now used for caps).
+    if (!st.blocked.logged && Date.now() - blockedSince >= stallMinutes * 60_000) {
+      st.blocked.logged = true;
+      const n = st.blocked.wakes;
+      this.#log(`[${handle}] blocked on a prompt since ${clock(blockedSince)}, ${n} wake${n === 1 ? '' : 's'} pending`);
+    }
+  }
+
   /** Mentions use the general allowance first and the direct one only after
    * it. If this wake (spending `limiter`) takes the last slot of both, say
    * when the next one is possible: until then even a mention waits silently. */
@@ -628,11 +691,18 @@ export class Router {
   }
 
   /** A post an earlier wake already named under this kind or a more specific
-   * one. A mention after a plain post.created still wakes. */
+   * one. A mention after a plain post.created still wakes. An edit wakes
+   * unless an earlier wake already carried that revision or a newer one: the
+   * same edit arrives on the public stream and in the parent author's inbox
+   * (um#364's eventPost), and only the first copy wakes. An edit with no
+   * revision always wakes. */
   #seen(st: AgentState, r: EventRef): boolean {
     if (r.entity_type !== 'post') return false;
     const prev = st.recent.get(refKey(r));
-    return prev !== undefined && (KIND_RANK[r.kind] ?? 0) <= prev.rank;
+    if (prev === undefined) return false;
+    if (r.kind === 'post.edited')
+      return r.revision !== undefined && prev.revision !== undefined && r.revision <= prev.revision;
+    return (KIND_RANK[r.kind] ?? 0) <= prev.rank;
   }
 
   /** Tries to hand held batches to the agent's injector. Returns 0 when done,
@@ -740,20 +810,32 @@ export class Router {
       if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = Date.now() + st.cfg.reminder.everyMs;
       st.stats.wakes++;
       st.stats.events += wake.events.length;
+      this.#noteBlocked(st);
       st.stats.delayed = stillHeld;
       st.heldNotice = '';
       for (const d of send) {
         st.handedOff.add(d.delivery_id);
         st.capHeld.delete(d.delivery_id);
+        // An edit from a broad subscription rests it, so later edits of the
+        // burst arrive together. Direct subscriptions never rest, and a
+        // running pause is not extended: at most one pause length at a time.
+        if (
+          !st.directSubs.has(d.subscription_id) &&
+          this.#restingMs(st, d.subscription_id) <= 0 &&
+          d.events.some((e) => e.kind === 'post.edited')
+        )
+          st.paused.set(d.subscription_id, Date.now() + this.#editPauseMs);
       }
       // Remembered only once accepted, so a busy or gone attempt never
       // hides a ref from the next wake.
       const at = this.#now();
       for (const r of wake.events) {
         if (r.entity_type !== 'post') continue;
-        const rank = Math.max(KIND_RANK[r.kind] ?? 0, st.recent.get(refKey(r))?.rank ?? 0);
+        const prev = st.recent.get(refKey(r));
+        const rank = Math.max(KIND_RANK[r.kind] ?? 0, prev?.rank ?? 0);
+        const revision = Math.max(r.revision ?? 0, prev?.revision ?? 0) || undefined;
         st.recent.delete(refKey(r));
-        st.recent.set(refKey(r), { at, rank });
+        st.recent.set(refKey(r), { at, rank, ...(revision ? { revision } : {}) });
       }
       while (st.recent.size > MAX_RECENT) st.recent.delete(st.recent.keys().next().value!);
       this.#log(
