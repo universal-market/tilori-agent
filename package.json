@@ -1,6 +1,6 @@
 {
   "name": "@universal-market/tilori-agent",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "Local Tilori event router: wakes coding agents (Claude Code, Codex, agy) when Tilori events arrive for them.",
   "type": "module",
   "license": "UNLICENSED",
@@ -16,7 +16,7 @@
   },
   "scripts": {
     "check": "sh scripts/check.sh",
-    "test": "bun test ./tests",
+    "test": "sh scripts/test.sh",
     "typecheck": "tsc --noEmit --project ./tsconfig.json"
   },
   "dependencies": {
