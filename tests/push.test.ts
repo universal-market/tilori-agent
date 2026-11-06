@@ -144,6 +144,37 @@ describe('push stream', () => {
     expect(r.statuses.at(-1)?.state).toBe('live');
   });
 
+  test('a 401 at stream-ticket mints once more with a replaced key (Don via Keel 5ee56774)', async () => {
+    const b = sseBody();
+    const NEW = 'mcp_sk_replaced_new_key_0123456789ab';
+    const { f, calls } = fakeFetch({ mints: [() => new Response('no', { status: 401 })], opens: [stream(b)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const done = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, rereadKey: () => NEW, fetch: f }, hooks).run(ac.signal);
+    await until(() => r.connected.length === 1);
+    ac.abort();
+    await done;
+    const mints = calls.filter((c) => c.url.endsWith('/stream-ticket'));
+    expect(mints.map((c) => c.headers.authorization)).toEqual([`Bearer ${KEY}`, `Bearer ${NEW}`]);
+    expect(r.logs.join('\n')).toContain('the key file holds a new key');
+    expect(r.logs.join('\n')).not.toContain(NEW);
+  });
+
+  test('a 401 with the same key, or a 403, is still refused without a second mint', async () => {
+    for (const [status, reread] of [[401, () => KEY], [403, () => 'mcp_sk_other_key_0123456789abcdef']] as const) {
+      const { f, calls } = fakeFetch({ mints: [() => new Response('no', { status })] });
+      const { r, hooks } = recorder();
+      const t = fakeTime();
+      const ac = new AbortController();
+      await new PushStream({ endpoint: ENDPOINT, apiKey: KEY, rereadKey: reread, fetch: f, now: t.now, sleep: async (ms, s) => {
+        ac.abort();
+        await t.sleep(ms, s);
+      } }, hooks).run(ac.signal);
+      expect(calls.filter((c) => c.url.endsWith('/stream-ticket'))).toHaveLength(1);
+      expect(r.statuses.at(-1)?.state).not.toBe('live');
+    }
+  });
+
   test('only an https events URL (or loopback http for a loopback endpoint) gets the ticket', () => {
     const https = new URL('https://tilori.example/mcp/tilori/v1');
     expect(eventsUrl('https://gw.example/v1/events', https)?.href).toBe('https://gw.example/v1/events');
@@ -411,7 +442,7 @@ class Recorder implements Injector {
 }
 
 describe('router in push mode', () => {
-  function setupPush(extra = 0) {
+  function setupPush(extra = 0, directPauseMs = 0) {
     const fake = new FakeTilori();
     const bodies: Array<ReturnType<typeof sseBody>> = [];
     const opens: Array<() => Response> = [];
@@ -440,11 +471,36 @@ describe('router in push mode', () => {
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
+      directPauseMs,
     });
     const inj = new Recorder();
     router.register('wren', inj);
     const ac = new AbortController();
     return { fake, router, inj, ac, calls, bodies, openNext, start: () => router.run(ac.signal) };
+  }
+
+  for (const extra of [0, 1]) {
+    test(`events that arrive during a pause wake when it ends, with no further frame (${extra ? 'another subscription idle' : 'only one subscription'})`, async () => {
+      const s = setupPush(extra, 1_500);
+      const b = s.openNext();
+      const done = s.start();
+      await until(() => s.fake.subs.length === 1 + extra && s.fake.waits.length >= 1);
+      const inbox = s.fake.subs.find((x) => x.scope.type === 'inbox')!.id;
+      const frame = (id: string) => b.send(`event: events\ndata: ${JSON.stringify({ subscriptionId: inbox, deliveryId: id, events: [] })}\n\n`);
+      s.fake.push('inbox', [mention()]);
+      frame('d1');
+      await until(() => s.inj.wakes.length === 1, 3000);
+      const t0 = Date.now();
+      // Inbox now rests; this mention's frame is swept without it.
+      s.fake.push('inbox', [mention()]);
+      frame('d2');
+      await new Promise((r) => setTimeout(r, 600));
+      expect(s.inj.wakes).toHaveLength(1);
+      await until(() => s.inj.wakes.length === 2, 4000);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(1_400);
+      s.ac.abort();
+      await done;
+    }, 10_000);
   }
 
   test('with more subscriptions than one poll takes, a sweep reads them all once, and polls stay bounded', async () => {

@@ -1,17 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { clock, promptSignal, touchSignal, writePushSignal, type SignalKind } from './activity.ts';
 import {
+  ACCESS_GATE,
   MAX_POLL_SUBSCRIPTIONS,
   MultiPollUnsupported,
+  ToolRefused,
   type MultiPollResult,
   type ProfileNotes,
   type TiloriAgentClient,
 } from './client.ts';
-import { DEFAULT_DIRECT_WAKES_PER_HOUR, DEFAULT_WAKES_PER_HOUR, type Reminder, unfilteredPostsWarning } from './config.ts';
+import { DEFAULT_PAUSE_SECONDS, DEFAULT_DIRECT_WAKES_PER_HOUR, DEFAULT_WAKES_PER_HOUR, type Reminder, unfilteredPostsWarning } from './config.ts';
 import { PushStream, type PushOptions, type PushStatus } from './push.ts';
 import { WakeLimiter } from './ratelimit.ts';
 import type { LiveSettings } from './settings.ts';
-import type { AgentDelivery, AgentSubscription, DeliverResult, EventRef, Injector, SubscriptionSpec, Wake } from './types.ts';
+import type { AgentDelivery, AgentSubscription, DeliverResult, EventRef, Injector, PollFailReason, SubscriptionSpec, Wake } from './types.ts';
 import { KIND_RANK, buildWake, refKey, toRefs } from './wake.ts';
 
 /** How long a delivered post or conversation is remembered. Longer than the
@@ -28,10 +30,14 @@ const POSTS_LOW = 100;
 const POSTS_LEFT_MS = 60_000;
 /** Bound on that memory, so a firehose can't grow it without limit. */
 const MAX_RECENT = 5_000;
-/** After a wake carrying an edit from a broad subscription, that subscription
- * is not polled for this long, so the rest of an edit burst queues on the
- * server and arrives as one batch: at most two wakes per burst (UNI-478). */
-const EDIT_PAUSE_MS = 60_000;
+/** Efficient wakes §2: after a batch from a direct subscription (inbox,
+ * mentions, DMs) is handed off, that subscription is not polled for this
+ * long, so a follow-up (a correction, the next reply) queues on the server
+ * and arrives with whatever else came in as one batch. */
+const DIRECT_PAUSE_MS = 10_000;
+/** While every subscription rests, `watching-` is refreshed this often, well
+ * inside status's WATCHED_MS. */
+const REST_SIGNAL_MS = 30_000;
 
 export interface RouterAgentConfig {
   handle: string;
@@ -40,6 +46,9 @@ export interface RouterAgentConfig {
   wakesPerHour?: number;
   /** Cap for direct wakes (mentions, DMs, inbox), separate from wakesPerHour. */
   directWakesPerHour?: number;
+  /** Seconds a broad subscription rests after each hand-off (validated by
+   * pauseSeconds; local config only). Unset: the router's `broadPauseMs`. */
+  pauseSeconds?: number;
   /** A periodic wake with the operator's own text (validated by reminderSettings). */
   reminder?: Reminder;
   /** Log once when the session has been blocked on a prompt this long with
@@ -81,12 +90,21 @@ export interface RouterOptions {
    * Fixed from the first held batch, so a stream of new posts never pushes
    * it back. Any direct batch ends the hold at once. */
   plainHoldMs?: number;
-  /** How long a broad subscription rests after an edit wake (default 60 s). */
-  editPauseMs?: number;
+  /** How long a direct subscription rests after a hand-off (default 10 s). */
+  directPauseMs?: number;
+  /** How long a broad subscription rests after a hand-off, for an agent
+   * without `pauseSeconds` (default 60 s). Generalises UNI-478's edit pause:
+   * a burst queues on the server and arrives as one batch. */
+  broadPauseMs?: number;
+  /** While every subscription rests, refresh `watching-` this often (default 30 s). */
+  restSignalMs?: number;
   /** The run directory for `status`'s files (attempting-, watching-, woke-),
    * or unset to write none (tests, or no private run directory). */
   signalDir?: string;
   now?: () => number;
+  /** Test seam: how long polls must fail before the session is told
+   * (default: the agent's stall_minutes; 0 there still turns it off). */
+  pollFailMs?: number;
 }
 
 function sleep(ms: number, signal?: AbortSignal, kick?: Promise<void>): Promise<void> {
@@ -165,8 +183,10 @@ interface AgentState {
   handedOff: Set<string>;
   /** When the oldest batch now held arrived (0 when none is held). */
   heldSince: number;
-  /** Broad subscriptions resting after an edit wake, until when (Date.now()). */
+  /** Subscriptions resting after a hand-off, until when (Date.now()). */
   paused: Map<string, number>;
+  /** When `watching-` was last refreshed for a rest (0: not yet). */
+  restSignalAt: number;
   heldNotice: string;
   /** When the next reminder is due (unused without a reminder). An event
    * wake pushes it back when the reminder is only for idle agents. */
@@ -177,6 +197,9 @@ interface AgentState {
   /** The prompt the session is blocked on (by its signal's mtime), the wakes
    * accepted since, and whether the stall line was logged for it. */
   blocked: { since: number; wakes: number; logged: boolean };
+  /** Since when every poll or subscription setup has failed, why (the last
+   * failure), and whether the session was told. Null while polls work. */
+  pollFail: null | { since: number; reason: PollFailReason; told: boolean };
   /** Push mode only (cfg.push): `seq` counts frames and reconnects, so a
    * poller that saw `seq` knows to poll again once it moves. */
   push: null | {
@@ -203,6 +226,18 @@ function directLimiter(perHour: number | undefined, now: () => number): WakeLimi
   if (n === 0) return null;
   if (!Number.isInteger(n) || n < 0) throw new Error('direct_wakes_per_hour must be a non-negative integer.');
   return new WakeLimiter(n, now);
+}
+
+/** A failure's reason in fixed words, for the session's poll line. */
+export function failReason(cause: unknown): PollFailReason {
+  const name = cause instanceof Error ? cause.name : '';
+  const text = errText(cause);
+  if (text.includes(ACCESS_GATE)) return 'access';
+  if (/\b401\b|unauthori[sz]ed|invalid (api |agent )?key|key (was )?(revoked|refused|invalid)/i.test(text)) return 'auth';
+  if (name === 'TimeoutError' || /timed? ?out|ETIMEDOUT/i.test(text)) return 'timeout';
+  if (cause instanceof ToolRefused) return 'refused';
+  if (/fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket|network|\b50[234]\b/i.test(text)) return 'network';
+  return 'other';
 }
 
 const errText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -234,10 +269,13 @@ export class Router {
   readonly #renewEveryMs: number;
   readonly #coalesceMs: number;
   readonly #plainHoldMs: number;
-  readonly #editPauseMs: number;
+  readonly #directPauseMs: number;
+  readonly #broadPauseMs: number;
+  readonly #restSignalMs: number;
   readonly #now: () => number;
   readonly #signalDir: string | undefined;
   readonly #signalFailed = new Set<string>();
+  readonly #pollFailMs: number | undefined;
 
   constructor(options: RouterOptions) {
     this.#log = options.logger ?? (() => {});
@@ -246,9 +284,12 @@ export class Router {
     this.#renewEveryMs = options.renewEveryMs ?? 6 * 3600_000;
     this.#coalesceMs = options.coalesceMs ?? 3_000;
     this.#plainHoldMs = Math.max(this.#coalesceMs, options.plainHoldMs ?? 30_000);
-    this.#editPauseMs = options.editPauseMs ?? EDIT_PAUSE_MS;
+    this.#directPauseMs = options.directPauseMs ?? DIRECT_PAUSE_MS;
+    this.#broadPauseMs = options.broadPauseMs ?? DEFAULT_PAUSE_SECONDS * 1000;
+    this.#restSignalMs = options.restSignalMs ?? REST_SIGNAL_MS;
     this.#now = options.now ?? Date.now;
     this.#signalDir = options.signalDir;
+    this.#pollFailMs = options.pollFailMs;
     for (const cfg of options.agents) {
       if (this.#agents.has(cfg.handle)) throw new Error(`Agent ${cfg.handle} listed twice.`);
       const broad = unfilteredPostsWarning(cfg.handle, cfg.subscriptions);
@@ -275,11 +316,13 @@ export class Router {
         handedOff: new Set(),
         heldSince: 0,
         paused: new Map(),
+        restSignalAt: 0,
         heldNotice: '',
         reminderAt: cfg.reminder ? Date.now() + cfg.reminder.everyMs : 0,
         stats: { wakes: 0, events: 0, delayed: 0, reminders: 0 },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null } },
         blocked: { since: 0, wakes: 0, logged: false },
+        pollFail: null,
         push: null,
       });
       const st = this.#agents.get(cfg.handle)!;
@@ -346,19 +389,56 @@ export class Router {
   /** A push monitor line ("down", or "back" after the reconnect sweep): to
    * the newest injector, outside the wake caps, never acknowledged. */
   #pushLine(st: AgentState, push: NonNullable<Wake['push']>) {
+    this.#monitorLine(st, { push });
+  }
+
+  /** A monitor line (push or polls) to the newest injector, outside the wake
+   * caps, never acknowledged. False when no injector is registered. */
+  #monitorLine(st: AgentState, line: Pick<Wake, 'push' | 'polls'>): boolean {
     const injector = st.injectors.at(-1);
-    const wake: Wake = { wake_id: randomUUID(), agent: st.cfg.handle, events: [], resync_required: false, push };
-    if (!injector) return;
+    if (!injector) return false;
+    const wake: Wake = { wake_id: randomUUID(), agent: st.cfg.handle, events: [], resync_required: false, ...line };
     void Promise.resolve()
       .then(() => injector.deliver(wake))
       .catch(() => {});
+    return true;
+  }
+
+  /** A poll or subscription setup failed. Once failures have lasted
+   * stall_minutes with no success between, tell the session once: nothing
+   * else would, since no wake can arrive. Only fixed words reach it. */
+  #pollFailed(st: AgentState, cause: unknown): void {
+    const now = Date.now();
+    const f = (st.pollFail ??= { since: now, reason: 'other', told: false });
+    f.reason = failReason(cause);
+    const { handle, stallMinutes } = st.cfg;
+    if (!stallMinutes || f.told) return;
+    if (now - f.since < (this.#pollFailMs ?? stallMinutes * 60_000)) return;
+    // Without an injector there is no session to tell; try at the next failure.
+    if (!this.#monitorLine(st, { polls: { state: 'failing', since: f.since, reason: f.reason } })) return;
+    f.told = true;
+    this.#log(`[${handle}] told the session that polls have failed since ${clock(f.since)} (${f.reason})`);
+  }
+
+  /** A poll succeeded: if the session was told polls fail, say they work again. */
+  #pollOk(st: AgentState): void {
+    const f = st.pollFail;
+    if (!f) return;
+    st.pollFail = null;
+    if (f.told && this.#monitorLine(st, { polls: { state: 'ok' } }))
+      this.#log(`[${st.cfg.handle}] told the session that polls work again`);
   }
 
   /** Push mode: waits until a frame or a reconnect moved `seq` past `seen`,
    * or the generation ends. */
-  async #waitPush(st: AgentState, seen: number, signal: AbortSignal): Promise<void> {
+  /** Waits for a frame or a reconnect, or until `untilMs` from now. Real
+   * time (`Date.now()`), like the pauses that set `untilMs` and the timers
+   * that end them; `this.#now` is a fakeable clock for the wake caps only. */
+  async #waitPush(st: AgentState, seen: number, signal: AbortSignal, untilMs = Infinity): Promise<void> {
     const p = st.push!;
-    while (p.seq === seen && !signal.aborted) await sleep(this.#renewEveryMs, signal, p.kick.promise);
+    const end = Date.now() + untilMs;
+    while (p.seq === seen && !signal.aborted && Date.now() < end)
+      await sleep(Math.min(this.#renewEveryMs, end - Date.now()), signal, p.kick.promise);
   }
 
   get agents(): string[] {
@@ -405,8 +485,9 @@ export class Router {
     };
   }
 
-  /** Applies reloaded settings (live reload, UNI-480): the caps, the reminder
-   * interval and stall_minutes only. Wakes already spent this hour still
+  /** Applies reloaded settings (live reload, UNI-480): the caps,
+   * pause_seconds (from the next hand-off), the reminder interval and
+   * stall_minutes only. Wakes already spent this hour still
    * count. A reminder is never added or removed here, only re-timed; a
    * shorter interval brings the next one forward. Returns what changed, as
    * "key old -> new", for the log. */
@@ -429,6 +510,7 @@ export class Router {
       st.directOff = null;
       st.directLimiter.resize(live.directWakesPerHour);
     }
+    note('pause_seconds', st.cfg.pauseSeconds ?? this.#broadPauseMs / 1000, live.pauseSeconds);
     note('stall_minutes', st.cfg.stallMinutes ?? 0, live.stallMinutes);
     let reminder = st.cfg.reminder;
     if (reminder && live.reminderEveryMs !== undefined && live.reminderEveryMs !== reminder.everyMs) {
@@ -440,6 +522,7 @@ export class Router {
       ...st.cfg,
       wakesPerHour: live.wakesPerHour,
       directWakesPerHour: live.directWakesPerHour,
+      pauseSeconds: live.pauseSeconds,
       stallMinutes: live.stallMinutes,
       reminder,
     };
@@ -510,6 +593,7 @@ export class Router {
         failures++;
         const backoff = Math.min(60_000, 1000 * 2 ** (failures - 1));
         this.#log(`[${handle}] could not set up subscriptions (retry in ${backoff} ms): ${errText(cause)}`);
+        this.#pollFailed(st, cause);
         await sleep(backoff, signal);
         continue;
       }
@@ -574,15 +658,23 @@ export class Router {
         return;
       }
       const idle = usable.filter((s) => !pending.has(s.id) && this.#restingMs(st, s.id) <= 0);
+      const resting = usable.map((s) => this.#restingMs(st, s.id)).filter((ms) => ms > 0);
       if (!idle.length) {
-        const resting = usable.map((s) => this.#restingMs(st, s.id)).filter((ms) => ms > 0);
+        // Resting after a wake is still watched: keep `status` from saying
+        // "not watched" during a pause longer than its window (Iris).
+        if (resting.length && Date.now() - st.restSignalAt >= this.#restSignalMs) {
+          st.restSignalAt = Date.now();
+          this.#signal(handle, 'watching');
+        }
         await sleep(Math.min(this.#retryMs, ...resting), signal, st.polled.promise);
         continue;
       }
       if (st.push && st.push.seq === seen) {
         // Nothing new since the last poll: wait for a frame or a reconnect.
-        // While push is down nothing polls (no long-poll fallback).
-        await this.#waitPush(st, seen, signal);
+        // While push is down nothing polls (no long-poll fallback). A
+        // subscription resting after a hand-off missed the sweeps during its
+        // pause, so its end sweeps once more.
+        await this.#waitPush(st, seen, signal, resting.length ? Math.min(...resting) : Infinity);
         seen = -1;
         continue;
       }
@@ -649,7 +741,10 @@ export class Router {
             );
         // Answered, but nothing can arrive while every polled subscription
         // errored (they are re-subscribed next): not watched yet.
-        if (res.errors.length < idle.length) this.#signal(handle, 'watching');
+        if (res.errors.length < idle.length) {
+          this.#signal(handle, 'watching');
+          this.#pollOk(st);
+        }
         failures = 0;
         let got = false;
         for (const d of res.deliveries) {
@@ -729,6 +824,7 @@ export class Router {
         failures++;
         const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
         this.#log(`[${handle}] Tilori error (attempt ${failures}, retry in ${backoff} ms): ${msg}`);
+        this.#pollFailed(st, cause);
         await sleep(backoff, signal);
       } finally {
         st.onPolled = null;
@@ -779,7 +875,7 @@ export class Router {
     return out;
   }
 
-  /** How long a subscription still rests after an edit wake (0 when not). */
+  /** How long a subscription still rests after a hand-off (0 when not). */
   #restingMs(st: AgentState, id: string): number {
     const until = st.paused.get(id);
     if (until === undefined) return 0;
@@ -823,6 +919,7 @@ export class Router {
         this.#signal(handle, 'attempting');
         const { delivery: d, retryAfterMs } = await client.pollOne(sub.id, this.#waitMs, signal);
         this.#signal(handle, 'watching');
+        this.#pollOk(st);
         failures = 0;
         if (d && (d.events.length > 0 || d.resync_required)) {
           // Only the first held batch starts the hold (see #pollAgent).
@@ -847,6 +944,7 @@ export class Router {
         failures++;
         const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
         this.#log(`[${handle}] Tilori error on ${sub.scope.type} (attempt ${failures}, retry in ${backoff} ms): ${msg}`);
+        this.#pollFailed(st, cause);
         await sleep(backoff, signal);
       }
     }
@@ -1132,15 +1230,19 @@ export class Router {
       for (const d of send) {
         st.handedOff.add(d.delivery_id);
         st.capHeld.delete(d.delivery_id);
-        // An edit from a broad subscription rests it, so later edits of the
-        // burst arrive together. Direct subscriptions never rest, and a
-        // running pause is not extended: at most one pause length at a time.
-        if (
-          !st.directSubs.has(d.subscription_id) &&
-          this.#restingMs(st, d.subscription_id) <= 0 &&
-          d.events.some((e) => e.kind === 'post.edited')
-        )
-          st.paused.set(d.subscription_id, Date.now() + this.#editPauseMs);
+        // Each hand-off rests its subscription, so what arrives next queues
+        // on the server and comes back as one batch: at most one wake per
+        // window per subscription. The pause starts at the hand-off, so a
+        // busy thread can't delay a wake, and a running pause is not
+        // extended.
+        if (this.#restingMs(st, d.subscription_id) <= 0) {
+          const ms = st.directSubs.has(d.subscription_id)
+            ? this.#directPauseMs
+            : st.cfg.pauseSeconds === undefined
+              ? this.#broadPauseMs
+              : st.cfg.pauseSeconds * 1000;
+          if (ms > 0) st.paused.set(d.subscription_id, Date.now() + ms);
+        }
       }
       // Remembered only once accepted, so a busy or gone attempt never
       // hides a ref from the next wake.
