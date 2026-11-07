@@ -196,7 +196,7 @@ Requires [Bun](https://bun.sh) ≥ 1.1 and GitHub access to this private repo.
 Clone a release tag and link it:
 
 ```sh
-gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.27
+gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.28
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -431,7 +431,10 @@ add. tilori-agent never changes or removes a subscription for you.
 ## Router protocol (local IPC)
 
 Newline-delimited JSON over `$XDG_RUNTIME_DIR/tilori/router.sock`, falling
-back to `~/.config/tilori/run/router.sock`:
+back to `~/.config/tilori/run/router.sock`. When `TILORI_HOME` names a home
+other than `~/.config/tilori` (a second instance), the socket is
+`$TILORI_HOME/run/router.sock`, so each home has its own router and run
+files:
 
 ```
 injector → router  {"op":"register","v":1,"agent":"wren","injector":"notify-lines"}
