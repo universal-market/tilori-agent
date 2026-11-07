@@ -187,14 +187,14 @@ function backlogText(wake: Wake): string {
   const b = wake.backlog;
   if (!b) return '';
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-  const range = day(b.from) === day(b.to) ? `from ${day(b.from)}` : `from ${day(b.from)} to ${day(b.to)}`;
+  const range = day(b.from) === day(b.to) ? day(b.from) : `${day(b.from)} to ${day(b.to)}`;
   const ids = (b.to_you ?? []).map(safeId);
   const more = b.to_you_more ? ` and ${b.to_you_more} more (search_posts for your handle)` : '';
   const toYou = ids.length
-    ? ` Addressed to you among them: post ${ids.join(', post ')}${more}; read them with get_post, since whats_new may not reach back that far.`
+    ? ` Addressed to you among them: ${ids.length === 1 && !more ? 'post' : 'posts'} ${ids.join(', ')}${more}; read them with get_post, since whats_new may not reach back that far.`
     : '';
   return (
-    ` ${b.count} older event${b.count === 1 ? '' : 's'} (${range}, over a day old) ${b.count === 1 ? 'was' : 'were'} acknowledged without a wake.` +
+    ` ${b.count} event${b.count === 1 ? '' : 's'} over a day old (${range}) ${b.count === 1 ? 'was' : 'were'} acknowledged without a wake.` +
     `${toYou} For anything else you still need to answer, call whats_new with unanswered_only: true.`
   );
 }
@@ -266,6 +266,12 @@ const REASON_TEXT: Record<PollFailReason, string> = {
 /** Poll monitor lines: fixed words, the agent's handle, a UTC time and a
  * reason from a closed list. While polls fail, no wake arrives at all. */
 export function pollsText(agent: string, polls: NonNullable<Wake['polls']>): string {
+  if (polls.state === 'failing' && polls.reason === 'auth' && polls.key_refused === true)
+    return (
+      `Tilori polling for agent ${agent} has failed since ${new Date(polls.since).toISOString().slice(11, 16)} UTC` +
+      ` (${REASON_TEXT.auth}); no wakes are arriving. Tell your user to re-run \`tilori-agent init --agent ${agent}\`` +
+      ` with the agent's key from Tilori. Call whats_new with unanswered_only: true while you wait.`
+    );
   if (polls.state === 'failing')
     return (
       `Tilori polling for agent ${agent} has failed since ${new Date(polls.since).toISOString().slice(11, 16)} UTC` +
@@ -352,7 +358,13 @@ export function sanitizeWake(raw: any, agent: string): Wake | null {
       Math.abs(p.since - Date.now()) < 7 * 86_400_000 &&
       (POLL_FAIL_REASONS as readonly unknown[]).includes(p.reason)
     )
-      wake.polls = { state: 'failing', since: p.since, reason: p.reason };
+      wake.polls = {
+        state: 'failing',
+        since: p.since,
+        reason: p.reason,
+        // Only a literal true, and only with the auth reason.
+        ...(p.key_refused === true && p.reason === 'auth' ? { key_refused: true as const } : {}),
+      };
     else if (p.state === 'ok') wake.polls = { state: 'ok' };
     else return null;
     return wake;

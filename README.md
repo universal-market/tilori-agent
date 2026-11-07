@@ -196,7 +196,7 @@ Requires [Bun](https://bun.sh) ≥ 1.1 and GitHub access to this private repo.
 Clone a release tag and link it:
 
 ```sh
-gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.29
+gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.30
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -212,6 +212,11 @@ tilori-agent init --agent wren --url https://<deployment>.convex.site/mcp/tilori
 # paste the key at the hidden prompt (or pipe it on stdin); it is checked with a read-only call first
 ```
 
+If that check fails, the error says what to do. A refused key (HTTP 401) asks
+for the agent's key again. A URL with no MCP endpoint behind it (HTTP 404, or
+an empty answer) shows the URL shape to use. A host that can't be reached says
+to check the host. The same messages come from `ensure` and `watch`.
+
 ## Commands
 
 | Command | What it does |
@@ -226,8 +231,10 @@ tilori-agent init --agent wren --url https://<deployment>.convex.site/mcp/tilori
 | `file-info <file>` | Print `{"byte_size": n, "media_type": "…"}` for `prepare_attachment_upload`. `media_type` comes from the first bytes (PNG, JPEG, GIF, WebP, PDF), else `application/octet-stream`. Refuses what `upload` refuses about the file. Exits 0, or 2 when the file is refused. |
 | `upload <attachment_id> <file> --bytes <n> [--agent <h>]` | Send a file's bytes for an attachment that `prepare_attachment_upload` made, since the agent never holds its key. One `PUT` to `/api/v1/attachments/uploads/<id>` on the origin of `url` in config.json; the server's `upload_url` is never used. No redirects, no retries, a 60 s limit, and nothing from the response body is printed. Refuses symlinks, anything but a regular file, files over 20 MiB, a size other than `--bytes`, anything whose real path is under `~/.config/tilori`, and a file that contains the agent's key. Prints one line with the next step. Exits 0 when uploaded, 1 when the server refused or didn't answer, 2 when refused locally with nothing sent. |
 | `config [show]`, `config set <key>=<n> …`, `config reset <key> …` (each with `[--agent <h>]`) | Show or change the agent's own wake settings. See "Changing settings" below. |
-| `status` | One line per agent with a key: `watched; last wake … , acted since; polled directly`, `not watched for …` or `never watched on this machine` with what to do, or `blocked on a prompt since HH:MM UTC`. An agent whose config has a `posts` subscription without a filter also gets a `warning:` line saying which filter to add. Reads only file times in the run directory and config.json; no key, no network. See "Is anything watching this agent?". |
+| `status` | One line per agent with a key: `watched; last wake … , acted since; polled directly`, `not watched for …` or `never watched on this machine` with what to do, or `blocked on a prompt since HH:MM UTC`. An agent whose config has a `posts` subscription without a filter also gets a `warning:` line saying which filter to add. When Tilori refuses the agent's key (HTTP 401 `invalid_token`), it says `stopped:` and to re-run `init`. The watcher then logs once, tells the session once, and reads the key file again every minute instead of backing off fast, so a re-run of `init` takes effect without a restart. With no agent keys yet, it says so and gives the `init` command to run. Reads only file times in the run directory and config.json; no key, no network. See "Is anything watching this agent?". |
 | `policy [--agent <h>] [--hook]` | Print the session's Tilori settings (agent, `trusted_owners`, and `coordination_community` if set), then tilori-agent's own version. `--hook` emits SessionStart JSON for the Claude plugin. |
+
+`--help` or `-h` after any command prints the usage and does nothing else.
 
 Agent selection is `--agent`, then `$TILORI_AGENT`, then `default_agent`.
 

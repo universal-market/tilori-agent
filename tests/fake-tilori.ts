@@ -14,6 +14,9 @@ export class FakeTilori implements McpToolCaller {
   failUnsubscribe = new Set<string>();
   acks: string[] = [];
   failNextPolls = 0;
+  /** While true, every call fails as Tilori's 401 for a refused key does
+   * (UNI-761). */
+  refuseKey = false;
   failAcks = 0;
   refuse = new Set<string>();
   /** Behave like a server from before UNI-380: refuse subscription_ids. */
@@ -54,12 +57,16 @@ export class FakeTilori implements McpToolCaller {
   /** search_posts waits until the caller aborts it. */
   searchHangs = false;
 
-  push(scopeType: string, events: DeliveredEvent[]) {
+  /** Subscriptions whose next batch is marked resync_required. */
+  resyncNext = new Set<string>();
+
+  push(scopeType: string, events: DeliveredEvent[], opts: { resync?: boolean } = {}) {
     const sub = this.subs.find((s) => s.scope.type === scopeType);
     if (!sub) throw new Error(`no ${scopeType} subscription`);
     const q = this.queues.get(sub.id) ?? [];
     q.push(events);
     this.queues.set(sub.id, q);
+    if (opts.resync) this.resyncNext.add(sub.id);
   }
 
   async callTool(
@@ -69,6 +76,8 @@ export class FakeTilori implements McpToolCaller {
   ): Promise<unknown> {
     const { name, arguments: a } = params;
     this.calls.push(name);
+    if (this.refuseKey)
+      throw Object.assign(new Error('Streamable HTTP error: Error POSTing to endpoint: {"error":"invalid_token"}'), { code: 401 });
     const ok = (result: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: { result } });
     const err = (message: string) => ({ isError: true, content: [{ type: 'text', text: JSON.stringify({ message }) }] });
     switch (name) {
@@ -231,7 +240,7 @@ export class FakeTilori implements McpToolCaller {
       while (q.length && events.length + q[0].length <= 20) events.push(...q.shift()!);
       if (!events.length && q.length) events.push(...q.shift()!);
       if (events.length) {
-        d = { subscription_id: id, delivery_id: randomUUID(), events, resync_required: false };
+        d = { subscription_id: id, delivery_id: randomUUID(), events, resync_required: this.resyncNext.delete(id) };
         this.outstanding.set(id, d);
       }
     }

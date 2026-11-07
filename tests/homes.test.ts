@@ -303,6 +303,47 @@ describe('the homes allow-list (Don, 11-07)', () => {
     expect(help.stdout.toString()).toContain('tilori-agent claude --home');
   });
 
+  test('status with no keys says to run init, and exits 0 (UNI-763)', () => {
+    const home = join(dir, 'fresh-user');
+    mkdirSync(home, { recursive: true });
+    const env = envWith({ HOME: home });
+    delete env.TILORI_HOME;
+    const p = Bun.spawnSync(['bun', cli, 'status'], { env, stdin: 'ignore' });
+    expect(p.exitCode).toBe(0);
+    const out = p.stdout.toString();
+    expect(out).toContain(`No agents on this machine yet: no keys in ${join(home, '.config', 'tilori', 'agents')}.`);
+    expect(out).toContain('Run tilori-agent init --agent <handle> --url https://<deployment>.convex.site/mcp/tilori/v1');
+    expect(p.stderr.toString()).toBe('');
+  });
+
+  test('--help and -h print the usage from any command and read no home (UNI-762)', () => {
+    // An unlisted home: anything that read it would refuse with exit 1.
+    const h = join(dir, 'unlisted-help');
+    withEnv({ TILORI_HOME: h }, () => {
+      writeKey('wren', KEY);
+      saveConfig({ url, default_agent: 'wren' });
+    });
+    for (const argv of [
+      ['init', '--help'],
+      ['init', '-h'],
+      ['init', '--agent', '--help'],
+      ['init', '--agent', 'wren', '--url', url, '--help'],
+      ['status', '-h'],
+      ['watch', '--notify-lines', '--help'],
+      ['config', 'set', '-h'],
+      ['get-post', '--help'],
+      ['--help'],
+      ['-h'],
+    ]) {
+      const p = Bun.spawnSync(['bun', cli, ...argv], { env: envWith({ TILORI_HOME: h }), stdin: 'ignore' });
+      expect({ argv, code: p.exitCode }).toEqual({ argv, code: 0 });
+      expect(p.stdout.toString()).toContain('tilori-agent init --agent <handle>');
+      expect(p.stderr.toString()).toBe('');
+      expect(p.stdout.toString() + p.stderr.toString()).not.toContain(KEY);
+    }
+    // Ten CLI processes in a row: the 5 s default timed out on a loaded box.
+  }, 20000);
+
   describe('tilori-agent claude --home', () => {
     let bin: string;
     let record: string;
