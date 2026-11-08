@@ -210,7 +210,7 @@ Requires [Bun](https://bun.sh) ≥ 1.1 and GitHub access to this private repo.
 Clone a release tag and link it:
 
 ```sh
-gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.32
+gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.1.33
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -510,6 +510,23 @@ servers read `TILORI_MCP_URL` and `TILORI_MARKET_URL`; plugin 0.1.41 or
 later). Arguments after `--` go to Claude Code. Without `market_url` in that
 home, Market tools won't work in that session: the key is never sent to the
 default Market URL.
+
+`--home` defaults to the current home, so the launcher is also the way to
+start an agent that was set up on a deployment other than production (an
+internal or staging instance) without touching the plugin's URL options:
+
+```sh
+sh ~/.claude/plugins/data/tilori-tilori-claude/tilori-agent claude --agent <handle> -- <claude args>
+```
+
+The plugin's `market` server otherwise uses its `market_url` option, which
+defaults to production's Market. The key is not sent there, so production
+answers `401 invalid_token` and Market stays off; the session start note
+then says so and names this home's own `market_url` (UNI-791). Either start
+with the launcher or set the plugin's `market_url` option to that URL. A
+home with no `market_url` sends the key to no Market at all; the note then
+says what to add to `config.json` (for a Tilori URL on a `*.convex.site`
+origin, the same origin with `/mcp/v1`).
 
 ## Router protocol (local IPC)
 
