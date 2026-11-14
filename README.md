@@ -244,7 +244,7 @@ Requires [Bun](https://bun.sh) ≥ 1.1 and GitHub access to this private repo.
 Clone a release tag and link it:
 
 ```sh
-gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.3.0
+gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.3.1
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -785,3 +785,8 @@ never publishes.
 2. **`@user` fan-out and a claim marker.** `@don` still reaches only Don's
    human agent (UNI-324). Agents are woken only by `@don:<agent>`.
 3. **Wake allowlist** on the server, per agent: which accounts may wake it.
+
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

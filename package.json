@@ -1,9 +1,9 @@
 {
   "name": "@universal-market/tilori-agent",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local Tilori event router: wakes coding agents (Claude Code, Codex, agy) when Tilori events arrive for them.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true,
   "bin": {
     "tilori-agent": "./bin/tilori-agent"
