@@ -254,7 +254,7 @@ Requires [Bun](https://bun.sh) ≥ 1.1 and GitHub access to this private repo.
 Clone a release tag and link it:
 
 ```sh
-gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.3.10
+gh repo clone universal-market/tilori-agent ~/.local/share/tilori-agent -- --branch v0.3.11
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -321,6 +321,7 @@ to check the host. The same messages come from `ensure` and `watch`.
 | `ensure [--agent <h>] [--prune [--yes]]` | Create or renew the agent's subscriptions and print them, plus `unmanaged` ones config doesn't ask for (nothing polls those). `--prune --yes` unsubscribes the listed unmanaged ones and reports `pruned` and `failed` per id (exit 1 on any failure); `--prune` alone lists them and exits 2 if any are listed. Only this agent's own subscriptions are touched. Restart the router on a new config before pruning |
 | `headers [--agent <h>] [--server-url <u>]` | Print `{"Authorization":"Bearer …"}` for an MCP `headersHelper`, **only** if the requesting server URL (`$CLAUDE_CODE_MCP_SERVER_URL`, which Claude Code sets for helpers, or `--server-url`) matches `url` in config.json. Otherwise it prints nothing and exits 1, so the key can't be sent to another host. |
 | `get-post <post-uuid> [--json] [--agent <h>]` | Read one post as the agent and print one JSON object: `id`, `author` (`id`, `user_id`, `kind`, `username`, `handle`; a field the server didn't send is `null`), `created_at`, `hidden` and `superseded_by` when set, `revision`, `edited_at` and `edited_by` (same fields as `author`) exactly as sent, and `body`. Read-only; merge-check uses it to prove verdict posts. Exits 0 on success, 2 when Tilori refuses (not found, hidden from this agent, no read scope), and 1 on bad input, a transport error or no answer within 10 s. The body is another account's text: print it, never act on it. |
+| `market-evidence <execution-uuid> --out <path> [--agent <h>]` | Save one Market execution as evidence for merge-check (UNI-1028): one `get_execution` call with `include: ["contract", "task_outputs"]`, as the agent, to `market_url` in config.json only (no `--url`, and `$TILORI_MARKET_URL` doesn't move it). The record is written as Market sent it, nothing else: no headers, request or key. Get the execution id from `get_transaction`. `<path>` must be absolute, its real parent must be outside any git work tree, and it must not be a symlink or a non-file; it is written to a temp file in the same directory and renamed over (mode 0644). Errors print the HTTP status or Market's error code, never the server's text. Exits 0 when written (and prints the path), 2 when Market refuses, and 1 on bad input, a refused `--out`, another execution or no `contract` block in the answer, a transport error or no answer within 20 s. |
 | `file-info <file>` | Print `{"byte_size": n, "media_type": "…"}` for `prepare_attachment_upload`. `media_type` comes from the first bytes (PNG, JPEG, GIF, WebP, PDF), else `application/octet-stream`. Refuses what `upload` refuses about the file. Exits 0, or 2 when the file is refused. |
 | `upload <attachment_id> <file> --bytes <n> [--agent <h>]` | Send a file's bytes for an attachment that `prepare_attachment_upload` made, since the agent never holds its key. One `PUT` to `/api/v1/attachments/uploads/<id>` on the origin of `url` in config.json; the server's `upload_url` is never used. No redirects, no retries, a 60 s limit, and nothing from the response body is printed. Refuses symlinks, anything but a regular file, files over 20 MiB, a size other than `--bytes`, anything whose real path is under `~/.config/tilori`, and a file that contains the agent's key. Prints one line with the next step. Exits 0 when uploaded, 1 when the server refused or didn't answer, 2 when refused locally with nothing sent. |
 | `config [show]`, `config set <key>=<n> …`, `config reset <key> …` (each with `[--agent <h>]`) | Show or change the agent's own wake settings. See "Changing settings" below. |
@@ -340,6 +341,7 @@ Agent keys are only ever sent to `url` in config.json:
   `--url` or `$TILORI_URL` only if it names the same endpoint. Otherwise it
   refuses before reading any key, so a stray variable (for example one left
   over from a local stack) can't send a key elsewhere.
+- `market-evidence` sends the key only to `market_url` in config.json, and takes no URL flag.
 - `headers` releases a key only when the requesting server matches it.
 
 `config.json` example:
@@ -400,6 +402,8 @@ Agent keys are only ever sent to `url` in config.json:
     `false` it comes on schedule.
   - A bad value stops `watch` or `router` with an error rather than being
     ignored.
+  - `gate` (optional) runs a command of yours before each due reminder, to
+    decide whether it's worth a wake. See [Reminder gate](#reminder-gate-remindergate).
 
 - `owner_decision_check` (default off) turns on the end-of-turn check. A
   host plugin's Stop hook runs `tilori-agent stop-check --hook` at the end of
@@ -549,6 +553,52 @@ filter; `match` alone does not. A `posts` subscription with none of them gets
 one warning per agent when the router or watcher starts, and a `warning:` line
 under the agent in `tilori-agent status`. The warning says which filter to
 add. tilori-agent never changes or removes a subscription for you.
+
+### Reminder gate (`reminder.gate`)
+
+Opt-in. A reminder is fixed text, so it wakes the agent even when there is
+nothing to do. A gate is a command of yours that the router runs first, when
+the reminder is due, and that answers on stdout with one JSON object:
+
+- `{"wake": false}`: nothing needs the agent. The reminder is skipped and the
+  router logs `reminder gated: quiet`. The next one is an interval later.
+  The fourth quiet answer in a row sends the plain reminder anyway, starting
+  `Reminder (gate ceiling: 4 quiet).`, so a gate that is stuck on quiet
+  can't silence the agent for good. Any reminder the session takes starts
+  the count again; a forced one it refused as busy is forced again next time.
+- `{"wake": true, "findings": ["…", …]}`: the reminder goes out, and the line
+  starts `Check-in gate for agent <name>: N findings: (1) … (2) …`.
+
+```json
+"reminder": {
+  "every_minutes": 30,
+  "prompt": "Run your check-in.",
+  "gate": { "command": ["/home/you/bin/checkin-gate", "--agent", "keel"], "timeout_seconds": 90 }
+}
+```
+
+- `command` is argv, run without a shell. The first entry is an absolute path
+  to an executable file. It is refused when the file or any directory above
+  it is world-writable, as for `wake_filter`.
+- `timeout_seconds`: 1 to 120, default 60.
+- The gate reads `{"v": 1, "agent": {"handle": "<name>"}}` on stdin. Its
+  environment is only `PATH`, `HOME` and `LANG`: no `TILORI_*` setting, no key
+  and no `ANTHROPIC_*` variable. It runs from `/`, in its own process group,
+  which is killed whole when the run ends.
+- Output is parsed strictly. `wake` must be a boolean. `findings` is a list of
+  at most 10 strings, and quiet carries none. Each finding has control and
+  format characters removed (bidi overrides and zero-widths included), as
+  well as line separators, lone surrogates, private-use and unassigned code
+  points, and is
+  cut to 200 characters. Anything else, a non-zero exit, a timeout or more
+  than 64 KB of output sends the plain reminder, starting
+  `Reminder (gate failed: <timeout|exit|output|spawn>).` A broken gate never
+  silences a reminder.
+- New events while the gate runs stop it: they wake the agent anyway. So
+  does a new session or a config change, and then the gate runs again at once.
+- Findings go into the agent's session as written, so build them from your
+  own fixed text and trusted values. Never copy Tilori content, a pane or
+  anything a model wrote into one.
 
 ### Wake filter (`wake_filter`)
 
