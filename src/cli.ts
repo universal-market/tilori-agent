@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 import { checkRules } from './rule-check.ts';
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { activityDir, promptSignal, readPushSignal, stallMinutes, statusLine, watchSignal } from './activity.ts';
 import { TiloriAgentClient, ToolRefused } from './client.ts';
 import { checkOut, writeAtomically } from './evidence.ts';
+import { buildPrWorkOpen, buildPrWorkTake } from './pr-work-open.ts';
+import { buildPrWorkListing, buildPrWorkProposal, parseAgents } from './pr-work.ts';
 import {
   buildMcpUrl,
   configPath,
@@ -194,6 +196,24 @@ Usage:
       exactly as Tilori sent them (absent if it didn't), and body. Read-only. Exits 0 on success, 2 when Tilori refuses
       (not found, hidden from this agent, no read scope), 1 on bad input, a
       transport error or no answer within 10 s.
+  tilori-agent pr-work listing --repo <owner/repo> --pr <number> --agents <file> [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
+      Prints one JSON line with a Market create_listing payload and its selected
+      reviewers. Reads the repository's merge-check defaults and the JSON agents
+      file locally. Default review kinds are code and security; --docs-only
+      selects docs. Makes no Market call and reads no key or agent config.
+  tilori-agent pr-work propose --repo <owner/repo> --pr <number> --agents <file> [--txs <file>] [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
+      Prints one JSON line with a universal-market/pr-review proposal for each
+      selected reviewer and a parent proposal, or null until --txs supplies the
+      review transaction UUIDs by kind. Uses the same local files and reviewer
+      selection as listing. Makes no Market call and reads no key or agent config.
+  tilori-agent pr-work open --building <uuid> --txn <uuid> [--body <file>]
+      Prints one JSON line { header, body? } with the Building: and Market:
+      header lines for a PR body, optionally prepended to --body <file>.
+      Makes no Market call and reads no key or agent config.
+  tilori-agent pr-work take --role implementer|reviewer --listing <uuid> [--txn <uuid>]
+      Prints one JSON line { role, steps } naming the Market and Tilori tool
+      calls for taking pr-work. Makes no Market call and reads no key or
+      agent config.
   tilori-agent market-evidence <execution-uuid> --out <path> [--agent <handle>]
       Saves one Market execution as evidence for merge-check (UNI-1028):
       get_execution with the contract block and completed Task outputs,
@@ -262,9 +282,21 @@ export function parseArgs(argv: string[]): Args {
     'url-origin',
     'name',
     'out',
+    'defaults',
+    'repo-dir',
+    'repo',
+    'pr',
+    'agents',
+    'acceptance',
+    'txs',
+    'building',
+    'txn',
+    'body',
+    'role',
+    'listing',
   ]);
   let rest: string[] = [];
-  const takes: Record<string, number> = { 'get-post': 1, 'search-posts': 1, 'market-evidence': 1, upload: 2, 'file-info': 1, setup: 1 };
+  const takes: Record<string, number> = { 'get-post': 1, 'search-posts': 1, 'market-evidence': 1, 'pr-work': 1, upload: 2, 'file-info': 1, setup: 1 };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     // `claude` passes everything after `--` to Claude Code unread.
@@ -299,6 +331,11 @@ export function parseArgs(argv: string[]): Args {
       flags.set(name, v);
     } else flags.set(name, true);
   }
+  // --out names a file to write; only market-evidence writes one, so any
+  // other command refuses it rather than ignoring it (Wren on #140).
+  if (flags.has('out') && argv[0] !== 'market-evidence') throw new Error('--out is only for market-evidence.');
+  for (const name of ['defaults', 'repo-dir', 'repo', 'pr', 'docs-only', 'agents', 'acceptance', 'txs', 'building', 'txn', 'body', 'role', 'listing'])
+    if (flags.has(name) && argv[0] !== 'pr-work') throw new Error(`--${name} is only for pr-work.`);
   return { cmd: argv[0] ?? 'help', flags, positionals, rest };
 }
 
@@ -384,8 +421,8 @@ function requireAgent(config: TiloriConfig, a: Args): string {
 }
 
 /** Commands that never read a Tilori home, so a refused TILORI_HOME doesn't
- * hide the usage text. */
-const HOMELESS = new Set(['help', '--help', '-h']);
+ * hide the usage text or the local PR-work builder. */
+const HOMELESS = new Set(['help', '--help', '-h', 'pr-work']);
 
 /** The variables `claude` sets; any inherited value is dropped first. */
 const LAUNCH_VARS = ['TILORI_HOME', 'TILORI_MCP_URL', 'TILORI_MARKET_URL', 'TILORI_AGENT', 'TILORI_SOCKET', 'TILORI_URL', 'TILORI_LAUNCH_CWD'];
@@ -698,6 +735,76 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           await client.close();
         }
       }
+      case 'pr-work': {
+        const subcommand = args.positionals[0];
+        if (subcommand === 'open') {
+          const allowed = new Set(['building', 'txn', 'body']);
+          for (const name of args.flags.keys())
+            if (!allowed.has(name)) throw new Error(`pr-work open: does not take --${name}.`);
+          const building = str(args, 'building');
+          const txn = str(args, 'txn');
+          if (!building) throw new Error('pr-work open: needs --building <uuid>.');
+          if (!txn) throw new Error('pr-work open: needs --txn <uuid>.');
+          process.stdout.write(JSON.stringify(buildPrWorkOpen({ building, txn, bodyPath: str(args, 'body') })) + '\n');
+          return 0;
+        }
+        if (subcommand === 'take') {
+          const allowed = new Set(['role', 'listing', 'txn']);
+          for (const name of args.flags.keys())
+            if (!allowed.has(name)) throw new Error(`pr-work take: does not take --${name}.`);
+          const role = str(args, 'role');
+          const listing = str(args, 'listing');
+          if (!role) throw new Error('pr-work take: needs --role implementer|reviewer.');
+          if (!listing) throw new Error('pr-work take: needs --listing <uuid>.');
+          process.stdout.write(JSON.stringify(buildPrWorkTake({ role, listing, txn: str(args, 'txn') })) + '\n');
+          return 0;
+        }
+        if (subcommand !== 'listing' && subcommand !== 'propose')
+          throw new Error(
+            'pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...',
+          );
+        const fail = (message: string) => new Error(`pr-work ${subcommand}${subcommand === 'propose' ? ':' : ''} ${message}`);
+        const allowed = new Set(['repo', 'pr', 'agents', 'docs-only', 'acceptance', 'defaults', 'repo-dir']);
+        if (subcommand === 'propose') allowed.add('txs');
+        for (const name of args.flags.keys()) if (!allowed.has(name)) throw fail(`does not take --${name}.`);
+        const repo = str(args, 'repo');
+        const pr = str(args, 'pr');
+        const agentsPath = str(args, 'agents');
+        if (!repo) throw fail('needs --repo <owner/repo>.');
+        if (!pr) throw fail('needs --pr <number>.');
+        if (!agentsPath) throw fail('needs --agents <file>.');
+        const readJson = (path: string, name: string): unknown => {
+          let text: string;
+          try {
+            text = readFileSync(path, 'utf8');
+          } catch {
+            throw new Error(`pr-work ${subcommand}: could not read ${name} file ${path}.`);
+          }
+          try {
+            return JSON.parse(text);
+          } catch {
+            throw new Error(`pr-work ${subcommand}: ${name} file is not valid JSON: ${path}.`);
+          }
+        };
+        const options = {
+          repo,
+          pr,
+          docsOnly: args.flags.has('docs-only'),
+          defaultsPath: str(args, 'defaults'),
+          repoDir: str(args, 'repo-dir'),
+          agents: parseAgents(readJson(agentsPath, 'agents')),
+          acceptance: str(args, 'acceptance'),
+        };
+        if (subcommand === 'listing') {
+          process.stdout.write(JSON.stringify(buildPrWorkListing(options)) + '\n');
+          return 0;
+        }
+        const txsPath = str(args, 'txs');
+        if (args.flags.has('txs') && !txsPath) throw fail('needs a file path after --txs.');
+        const txs = txsPath ? (readJson(txsPath, 'txs') as Record<string, string>) : undefined;
+        process.stdout.write(JSON.stringify(buildPrWorkProposal({ ...options, txs })) + '\n');
+        return 0;
+      }
       case 'market-evidence': {
         // UNI-1028 step 3, under Bastion's build conditions (8dd99af1): one
         // read (get_execution), only to market_url from config.json, and the
@@ -718,20 +825,21 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const client = new TiloriAgentClient({ url: market, apiKey: readKey(agent) });
         const timeout = AbortSignal.timeout(MARKET_EVIDENCE_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
+        // Ctrl-C or SIGTERM is not a slow Market: say which one it was.
+        const stopped = () =>
+          new Error(signal.aborted ? 'market-evidence: interrupted; nothing written.' : 'market-evidence: no answer in time.');
         let record: any;
         try {
           record = await Promise.race([
             client.getExecutionEvidence(id, { signal: abort, timeout: MARKET_EVIDENCE_TIMEOUT_MS }),
-            new Promise<never>((_, reject) =>
-              abort.addEventListener('abort', () => reject(new Error('market-evidence: no answer in time.')), { once: true }),
-            ),
+            new Promise<never>((_, reject) => abort.addEventListener('abort', () => reject(stopped()), { once: true })),
           ]);
         } catch (cause) {
           if (cause instanceof ToolRefused) {
             log(`market-evidence: Market refused the read (${cause.code ?? 'no error code'}).`);
             return 2;
           }
-          if (abort.aborted) throw new Error('market-evidence: no answer in time.');
+          if (abort.aborted) throw stopped();
           const status = (cause as { status?: unknown }).status;
           throw new Error(
             typeof status === 'number' ? `market-evidence: Market answered HTTP ${status}.` : 'market-evidence: could not read from Market.',
