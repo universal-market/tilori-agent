@@ -23,9 +23,12 @@ class Recorder implements Injector {
   attempts = 0;
   next: DeliverResult[] = [];
   onAttempt: ((wake: Wake) => void) | null = null;
+  /** Set to block deliver until it resolves, like an exec injector's turn. */
+  hold: Promise<void> | null = null;
   async deliver(wake: Wake): Promise<DeliverResult> {
     this.attempts++;
     this.onAttempt?.(wake);
+    if (this.hold) await this.hold;
     const r = this.next.shift() ?? 'accepted';
     if (r === 'accepted') this.wakes.push(wake);
     return r;
@@ -464,6 +467,27 @@ describe('the owed check', () => {
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
     await until(() => heldToday(s.router) === 1);
     expect(s.rec.real).toHaveLength(1);
+    await s.stop();
+  });
+
+  test('a blocking injector: an item owed during the turn still wakes for a later quiet batch (Bastion #177)', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.owed = owedItems(['task', 'X']);
+    let release!: () => void;
+    s.rec.hold = new Promise<void>((r) => (release = r));
+    const calls = s.market.owedCalls;
+    s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
+    await until(() => s.rec.attempts === 1 && s.market.owedCalls === calls + 1);
+    s.market.owed = owedItems(['task', 'X'], ['task', 'Y']);
+    s.rec.hold = null;
+    release();
+    await until(() => s.rec.real.length === 1);
+    await until(() => loadOwed(s.dir!, 'wren').has('task:X'));
+    expect(loadOwed(s.dir!, 'wren').has('task:Y')).toBe(false);
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 2);
+    expect(s.rec.real[1]!.owed_new).toBe(1);
     await s.stop();
   });
 
