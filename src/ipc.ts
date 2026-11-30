@@ -319,6 +319,17 @@ export function routerUsage(agent: string, path = socketPath()): Promise<AgentUs
           digest_held: n[4]!,
           dropped_ids: Array.isArray(f.dropped_ids) ? f.dropped_ids.filter(isUuid).slice(0, 50) : [],
         };
+      // UNI-1232: Market counts and the last held time, re-checked here.
+      const m = msg.market;
+      const mh = count(m?.held);
+      const mc = count(m?.checks);
+      if (m && typeof m === 'object' && typeof m.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.day) && mh !== null && mc !== null)
+        usage.market = {
+          day: m.day,
+          held: mh,
+          checks: mc,
+          last_held_at: typeof m.last_held_at === 'number' && Number.isFinite(m.last_held_at) ? m.last_held_at : null,
+        };
       done(usage);
     });
   });

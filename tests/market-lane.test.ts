@@ -265,7 +265,7 @@ describe('Market lane', () => {
     await sleep(50);
     expect(rec.wakes).toEqual([]);
     const tx = randomUUID();
-    market.push('inbox', [ev('transaction.joined', 'transaction', tx)]);
+    market.push('inbox', [ev('transaction.something_new', 'transaction', tx)]);
     await until(() => rec.events.length === 1);
     expect(wakeText(rec.events[0])).toStartWith(`Market: 1 new item for agent wren (Market item, transaction ${tx}).`);
     await stop();
@@ -599,7 +599,7 @@ describe('Market wake text', () => {
       'transaction.contract_accepted',
       'transaction.contract_committed',
       'transaction.closed',
-      'transaction.joined',
+      'transaction.something_new',
       'transaction.message',
     ];
     const text = wakeText({
