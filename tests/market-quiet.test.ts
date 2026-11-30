@@ -223,6 +223,18 @@ describe('quiet Market kinds', () => {
     expect(s.market.owedCalls).toBe(0);
     await s.stop();
   });
+
+  test('past the held cap (200) quiet batches wake instead of being held', async () => {
+    const s = setup();
+    await s.ready();
+    const tx = randomUUID();
+    s.market.push('inbox', Array.from({ length: 150 }, () => ev('execution.changed', 'execution', tx)));
+    await until(() => heldToday(s.router) === 150);
+    s.market.push('inbox', Array.from({ length: 51 }, () => ev('execution.changed', 'execution', tx)));
+    await until(() => s.rec.real.length === 1);
+    expect(heldToday(s.router)).toBe(150);
+    await s.stop();
+  });
 });
 
 describe('the owed check', () => {
