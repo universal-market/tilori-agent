@@ -1,7 +1,7 @@
 import './setup.ts';
 // Shared helpers for the S0 characterization tests (UNI-1178). Not a test
 // file itself. Every S0 test file imports ./setup.ts first, like all tests.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect } from 'bun:test';
@@ -30,10 +30,25 @@ export function renderCases(cases: Array<[string, string]>): string {
   return cases.map(([n, v]) => `### ${n}\n${v}\n`).join('\n');
 }
 
-/** A fresh private temp dir (real path, so normalising is exact). */
+const made: string[] = [];
+
+/**
+ * A fresh private temp dir (real path, so normalising is exact). Each test
+ * file that calls this runs afterAll(removeTempDirs), and the exit handler
+ * below catches the rest, so no s0-* dir outlives the run (UNI-1236).
+ */
 export function tempDir(prefix = 's0-'): string {
-  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  made.push(dir);
+  return dir;
 }
+
+/** Removes every dir tempDir made in this process so far. */
+export function removeTempDirs(): void {
+  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+}
+
+process.on('exit', removeTempDirs);
 
 /** Replaces every occurrence of each (path -> label) pair, longest first. */
 export function normalise(text: string, pairs: Array<[string, string]>): string {
@@ -63,7 +78,9 @@ export async function runCli(
   const cli = process.env.S0_CLI ?? join(import.meta.dir, '..', 'src', 'cli.ts');
   const proc = Bun.spawn([process.env.S0_RUNTIME ?? process.execPath, cli, ...argv], {
     cwd: o.cwd ?? o.home,
-    env: { HOME: o.home, PATH: '/usr/bin:/bin', ...o.env },
+    // No runtime transpiler cache: bun would write ~3.6k files into
+    // <home>/.bun for every temp HOME (UNI-1236). node ignores the variable.
+    env: { HOME: o.home, PATH: '/usr/bin:/bin', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0', ...o.env },
     stdin: o.stdin === undefined ? 'ignore' : new Blob([o.stdin]),
     stdout: 'pipe',
     stderr: 'pipe',
