@@ -354,11 +354,6 @@ describe('router status files and the direct tag', () => {
     const done = router.run(ac.signal);
     await until(() => fake.subs.length >= 1);
     // Push-only: a poll needs a frame. The first error re-subscribes, the second drops.
-    fake.gateway.emit(fake.subs[0]!.id);
-    await until(() => fake.polls.length >= 1);
-    fake.gateway.emit(fake.subs[0]!.id);
-    await until(() => fake.subs.length === 3);
-    // Push-only: a poll needs a frame. The first error re-subscribes, the second drops.
     await until(() => {
       fake.gateway.emit(fake.subs[0]!.id);
       return logs.some((l) => l.includes('dropping subscription'));

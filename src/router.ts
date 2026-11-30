@@ -282,6 +282,10 @@ interface Lane {
      * when this lane's next catch-up poll is due while it lasts. */
     lostAt: number;
     catchUpAt: number;
+    /** The last poll had a subscription that didn't error. A live stream is
+     * "watched" only then: with every subscription erroring, nothing can
+     * arrive (Tilori lane's copy only). */
+    answered: boolean;
   };
 }
 
@@ -580,7 +584,7 @@ export class Router {
       // One stream for the agent; each lane keeps its own frame count.
       const stream = this.#pushStream(st, cfg.push);
       for (const lane of this.#laneList(st))
-        lane.push = { stream, seq: 0, kick: makeKick(), back: false, aliveAt: 0, polledAt: 0, lostAt: 0, catchUpAt: 0 };
+        lane.push = { stream, seq: 0, kick: makeKick(), back: false, aliveAt: 0, polledAt: 0, lostAt: 0, catchUpAt: 0, answered: false };
     }
   }
 
@@ -670,7 +674,7 @@ export class Router {
         // Push mode polls only on a frame, so the stream being alive is
         // what "watched" means; at most one file touch per 30 s.
         const now = Date.now();
-        if (now - lane.push!.aliveAt < 30_000) return;
+        if (!lane.push!.answered || now - lane.push!.aliveAt < 30_000) return;
         lane.push!.aliveAt = now;
         this.#signal(handle, 'watching');
         // Keeps `push-` fresh for `status` while nothing changes.
@@ -1240,7 +1244,8 @@ export class Router {
         const res = await this.#pollNow(st, lane, idle, signal);
         // Answered, but nothing can arrive while every polled subscription
         // errored (they are re-subscribed next): not watched yet.
-        if (res.errors.length < idle.length) {
+        push.answered = res.errors.length < idle.length;
+        if (push.answered) {
           if (tilori) this.#signal(handle, 'watching');
           this.#pollOk(st, lane);
         }
