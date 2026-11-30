@@ -10,6 +10,7 @@ chmod 700 "$t"
 # exactly this run's leftovers; HOME stays inside it for tests/setup.ts.
 mkdir "$t/home"
 env -u TILORI_HOME -u TILORI_AGENT -u TILORI_URL HOME="$t/home" TMPDIR="$t" PATH="$(dirname "$BUN"):$PATH" "$BUN" test ./tests "$@"
-# UNI-1236: the s0 tests remove the temp homes they make (tests/s0-util.ts).
-left=$(find "$t" -maxdepth 1 -name 's0-*' | wc -l)
-[ "$left" -eq 0 ] || { echo "$left s0-* temp dir(s) left after the tests: tempDir() callers must run afterAll(removeTempDirs) (UNI-1236)" >&2; exit 1; }
+# UNI-1236: tests remove the temp dirs they make (tests/temp.ts).
+# Anything but the test HOME left in $t is a temp dir a test did not remove.
+left=$(find "$t" -mindepth 1 -maxdepth 1 ! -name home | sed 's|.*/||' | sort)
+[ -z "$left" ] || { printf '%s\n' "$left" >&2; echo "$(printf '%s\n' "$left" | wc -l) temp dir(s) above left after the tests: make them with tempDir() from tests/temp.ts and run afterAll(removeTempDirs) (UNI-1236)" >&2; exit 1; }

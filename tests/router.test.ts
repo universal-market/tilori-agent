@@ -1,15 +1,17 @@
 import './setup.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { readSubsSignal } from '../src/activity.ts';
 import { desiredSubscriptions } from '../src/config.ts';
 import { ExecInjector } from '../src/injectors/exec.ts';
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, SubscriptionSpec, Wake } from '../src/types.ts';
 import { FakeTilori, dm, edited, mention, post, until } from './fake-tilori.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
+
+afterAll(removeTempDirs);
 
 class Recorder implements Injector {
   readonly kind = 'test';
@@ -203,7 +205,7 @@ describe('router', () => {
 
   test('record_decisions: a wake and a cap hold are recorded as ids and kinds only (UNI-1097)', async () => {
     const t = 1_000_000;
-    const dir = join(mkdtempSync(join(tmpdir(), 'tilori-rec-')), 'recordings');
+    const dir = join(tempDir('tilori-rec-'), 'recordings');
     const { fake, router, ac, done } = setup({ wakesPerHour: 1, posts: true, now: () => t, recordDecisions: true, recordingsDir: dir });
     const inj = new Recorder();
     router.register('wren', inj);
@@ -224,7 +226,7 @@ describe('router', () => {
   });
 
   test('record_decisions off, or no recordings dir: nothing is written (UNI-1097)', async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), 'tilori-rec-')), 'recordings');
+    const dir = join(tempDir('tilori-rec-'), 'recordings');
     const off = setup({ posts: true, recordingsDir: dir });
     const a = new Recorder();
     off.router.register('wren', a);
@@ -883,7 +885,7 @@ describe('router', () => {
   });
 
   test('subs- records each desired scope: active, or refused (UNI-1106)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tilori-subs-'));
+    const dir = tempDir('tilori-subs-');
     const fake = new FakeTilori();
     fake.refuse.add('direct_messages');
     const router = new Router({
@@ -908,7 +910,7 @@ describe('router', () => {
   });
 
   test('subs- reads back only strict shapes, so no free text can be printed (UNI-1106)', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tilori-subs-'));
+    const dir = tempDir('tilori-subs-');
     writeFileSync(
       join(dir, 'subs-wren'),
       JSON.stringify({
