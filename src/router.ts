@@ -1480,6 +1480,7 @@ export class Router {
     // runs in the flush loop, so new events stop it at once (they wake the
     // agent anyway) rather than wait behind it.
     let gate: Wake['gate'];
+    let read: OwedRead | undefined;
     if (reminder!.gate) {
       const stop = new AbortController();
       const onOuter = () => stop.abort();
@@ -1501,7 +1502,15 @@ export class Router {
         st.reminderAt = Date.now();
         return;
       }
-      if (r.ok && !r.wake) {
+      if (r.ok && !r.wake && st.lanes.market) {
+        // A quiet gate doesn't know what Market owes: anything newly owed
+        // sends the reminder anyway (Pax #177).
+        read = await this.#mqRead(st, signal);
+        if (signal?.aborted) return;
+      }
+      const owedNew = read?.ok ? this.#mqNew(st, read.ids) : 0;
+      if (r.ok && !r.wake && owedNew) this.#log(`[${handle}] reminder gate said quiet; sending it for ${owedNew} newly owed Market item(s)`);
+      else if (r.ok && !r.wake) {
         // A ceiling, so a gate that always says quiet can't silence the
         // agent for good (Bastion 717eab5e, Keel 017467ac).
         if (++st.gateQuiet < GATE_QUIET_CEILING) {
@@ -1522,8 +1531,10 @@ export class Router {
     // arrived before it was readable still reaches the agent.
     let mqAttached: HeldItem[] = [];
     if (st.lanes.market) {
-      const read = await this.#mqRead(st, signal);
-      if (signal?.aborted) return;
+      if (!read) {
+        read = await this.#mqRead(st, signal);
+        if (signal?.aborted) return;
+      }
       if (read.ok) {
         const n = this.#mqNew(st, read.ids);
         if (n) wake.owed_new = n;
@@ -2111,7 +2122,10 @@ export class Router {
       st.heldNotice = '';
       if (wake.backlog) st.backlog = null;
       if (st.cfg.wakeFilter) this.#filterSent(st, attached, wake);
-      this.#mqSent(st, mqAttached, wake, marketSend.length > 0 && pointsAtOwed(wake));
+      const owedWake = marketSend.length > 0 && pointsAtOwed(wake);
+      const hadLatest = st.mq.latest !== null;
+      this.#mqSent(st, mqAttached, wake, owedWake);
+      if (owedWake && !hadLatest && this.#signalDir !== undefined) this.#mqRefresh(st, signal);
       for (const d of send) {
         st.handedOff.add(d.delivery_id);
         st.capHeld.delete(d.delivery_id);
@@ -2180,10 +2194,11 @@ export class Router {
     return this.#signalDir !== undefined && saveHeld(this.#signalDir, st.cfg.handle, st.mq.held);
   }
 
-  /** Drops held updates over a day old, counting and logging them. */
+  /** Drops held updates over a day old, counting and logging them. Pending
+   * ones stay: their owed check still decides (Pax #177). */
   #mqPrune(st: AgentState): void {
     const cutoff = Date.now() - MARKET_HELD_MS;
-    const kept = st.mq.held.filter((it) => it.at >= cutoff);
+    const kept = st.mq.held.filter((it) => it.p || it.at >= cutoff);
     const n = st.mq.held.length - kept.length;
     if (!n) return;
     st.mq.held = kept;
@@ -2229,9 +2244,10 @@ export class Router {
    * parseable answer is ok; an error, refusal, rate limit, bad shape or
    * truncation is not. A good read prunes the handed set to what is still
    * owed (an id that left and returns is new again). */
-  #mqRead(st: AgentState, signal?: AbortSignal): Promise<OwedRead> {
+  #mqRead(st: AgentState, signal?: AbortSignal, refresh = false): Promise<OwedRead> {
     const run = st.mq.chain.then(async (): Promise<OwedRead> => {
-      st.mq.latest = null;
+      // A refresh leaves `latest` to the settle or reminder that set it.
+      if (!refresh) st.mq.latest = null;
       this.#mqDay(st).checks++;
       let result: OwedRead;
       try {
@@ -2239,7 +2255,10 @@ export class Router {
       } catch {
         result = { ok: false, why: 'read failed' };
       }
-      if (result.ok) {
+      if (result.ok && refresh) {
+        st.mq.handed = result.ids;
+        this.#mqSaveOwed(st);
+      } else if (result.ok) {
         const kept = new Set([...st.mq.handed].filter((k) => (result as { ids: Set<string> }).ids.has(k)));
         if (kept.size !== st.mq.handed.size) {
           st.mq.handed = kept;
@@ -2250,6 +2269,14 @@ export class Router {
     });
     st.mq.chain = run.catch(() => {});
     return run;
+  }
+
+  /** After an ordinary Market wake that pointed at whats_owed: what is owed
+   * now counts as shown, so a later quiet batch doesn't wake again for a Task
+   * that wake already named (Pax #177). Runs in the read chain, so the next
+   * owed check sees it; a failed read leaves the handed set as it was. */
+  #mqRefresh(st: AgentState, signal?: AbortSignal): void {
+    this.#mqRead(st, signal, true).catch(() => {});
   }
 
   #mqSaveOwed(st: AgentState): void {
@@ -2306,8 +2333,12 @@ export class Router {
       st.mq.windowEnd = 0;
       return 0;
     }
+    // Read only when a wake could follow: no session or a reached cap would
+    // otherwise read whats_owed every retry for nothing (Pax #177).
     const injector = st.injectors.at(-1);
+    if (!injector) return this.#retryMs * 5;
     const cap = st.policy.waitMs('normal');
+    if (cap > 0) return cap;
     const read = await this.#mqRead(st, signal);
     if (signal?.aborted) return 0;
     const fresh = read.ok ? this.#mqNew(st, read.ids) : 0;
@@ -2328,8 +2359,6 @@ export class Router {
     this.#log(
       `[${handle}] Market: waking for ${waiting.length} quiet update(s) (${kindList}); ${read.ok ? `${fresh} newly owed` : `owed check gave no answer (${read.why})`}`,
     );
-    if (!injector) return this.#retryMs * 5;
-    if (cap > 0) return cap;
     const wake: Wake = {
       wake_id: randomUUID(),
       agent: handle,

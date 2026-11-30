@@ -1,11 +1,12 @@
 import './setup.ts';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { TiloriAgentClient } from '../src/client.ts';
 import { desiredSubscriptions } from '../src/config.ts';
-import { loadHeld, loadOwed, parseOwed, quietRef, saveHeld } from '../src/market-quiet.ts';
+import { loadHeld, loadOwed, MAX_MARKET_HELD, parseOwed, quietBatch, quietRef, saveHeld } from '../src/market-quiet.ts';
+import type { ReminderGate } from '../src/reminder-gate.ts';
 import { Router } from '../src/router.ts';
 import { showText } from '../src/settings.ts';
 import type { DeliveredEvent, DeliverResult, Injector, Wake } from '../src/types.ts';
@@ -21,10 +22,10 @@ class Recorder implements Injector {
   wakes: Wake[] = [];
   attempts = 0;
   next: DeliverResult[] = [];
-  onAttempt: (() => void) | null = null;
+  onAttempt: ((wake: Wake) => void) | null = null;
   async deliver(wake: Wake): Promise<DeliverResult> {
     this.attempts++;
-    this.onAttempt?.();
+    this.onAttempt?.(wake);
     const r = this.next.shift() ?? 'accepted';
     if (r === 'accepted') this.wakes.push(wake);
     return r;
@@ -81,7 +82,17 @@ function scratch(): string {
   return dir;
 }
 
-function setup(opts: { dir?: string | null; windowMs?: number; reminderMs?: number } = {}) {
+/** A reminder gate that always prints `json`. */
+function gatePrinting(json: unknown): ReminderGate {
+  const path = join(scratch(), 'gate');
+  writeFileSync(path, `#!/bin/sh\ncat >/dev/null\necho '${JSON.stringify(json)}'\n`);
+  chmodSync(path, 0o755);
+  return { argv: [path], timeoutMs: 5_000 };
+}
+
+function setup(
+  opts: { dir?: string | null; windowMs?: number; reminderMs?: number; gate?: ReminderGate; noInjector?: boolean; wakesPerHour?: number } = {},
+) {
   const tilori = new FakeTilori();
   const market = new OwedFake();
   market.gateway = tilori.gateway;
@@ -96,7 +107,10 @@ function setup(opts: { dir?: string | null; windowMs?: number; reminderMs?: numb
         push: tilori.gateway.options(),
         subscriptions: desiredSubscriptions({}),
         market: { client: market.marketClient() },
-        ...(opts.reminderMs ? { reminder: { everyMs: opts.reminderMs, prompt: 'Run the check-in.', onlyWhenIdle: false } } : {}),
+        ...(opts.reminderMs
+          ? { reminder: { everyMs: opts.reminderMs, prompt: 'Run the check-in.', onlyWhenIdle: false, ...(opts.gate ? { gate: opts.gate } : {}) } }
+          : {}),
+        ...(opts.wakesPerHour !== undefined ? { wakesPerHour: opts.wakesPerHour } : {}),
       },
     ],
     logger: (m) => logs.push(m),
@@ -112,7 +126,13 @@ function setup(opts: { dir?: string | null; windowMs?: number; reminderMs?: numb
     signalDir: dir ?? undefined,
   });
   const rec = new Recorder();
-  router.register('wren', rec);
+  if (!opts.noInjector) router.register('wren', rec);
+  // whats_owed reads made before the first delivery attempt.
+  let readsAtWake = -1;
+  rec.onAttempt = (w) => {
+    const real = w.market_off === undefined && w.polls === undefined && w.push === undefined;
+    if (real && readsAtWake < 0) readsAtWake = market.owedCalls;
+  };
   const ac = new AbortController();
   const done = router.run(ac.signal);
   const stop = async () => {
@@ -120,7 +140,7 @@ function setup(opts: { dir?: string | null; windowMs?: number; reminderMs?: numb
     await done;
   };
   const ready = () => until(() => market.subs.length >= 1 && tilori.subs.length >= 1);
-  return { tilori, market, router, rec, logs, stop, dir, ready };
+  return { tilori, market, router, rec, logs, stop, dir, ready, readsAtWake: () => readsAtWake };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -176,7 +196,7 @@ describe('quiet Market kinds', () => {
       await s.ready();
       s.market.push('inbox', [ev('transaction.closed', 'transaction', randomUUID(), { data: data as never })]);
       await until(() => s.rec.real.length === 1);
-      expect(s.market.owedCalls).toBe(0);
+      expect(s.readsAtWake()).toBe(0);
       await s.stop();
     });
   }
@@ -197,7 +217,7 @@ describe('quiet Market kinds', () => {
       await s.ready();
       s.market.push('inbox', [ev(kind, type, randomUUID())]);
       await until(() => s.rec.real.length === 1);
-      expect(s.market.owedCalls).toBe(0);
+      expect(s.readsAtWake()).toBe(0);
       expect(heldToday(s.router)).toBe(0);
       await s.stop();
     });
@@ -211,7 +231,7 @@ describe('quiet Market kinds', () => {
     const text = wakeText(s.rec.real[0]!);
     expect(text).toContain('task ready for you');
     expect(text).toContain('execution changed');
-    expect(s.market.owedCalls).toBe(0);
+    expect(s.readsAtWake()).toBe(0);
     await s.stop();
   });
 
@@ -233,6 +253,54 @@ describe('quiet Market kinds', () => {
     s.market.push('inbox', Array.from({ length: 51 }, () => ev('execution.changed', 'execution', tx)));
     await until(() => s.rec.real.length === 1);
     expect(heldToday(s.router)).toBe(150);
+    await s.stop();
+  });
+
+  test('exactly the held cap (200) is still held', async () => {
+    const s = setup();
+    await s.ready();
+    const tx = randomUUID();
+    s.market.push('inbox', Array.from({ length: 150 }, () => ev('execution.changed', 'execution', tx)));
+    await until(() => heldToday(s.router) === 150);
+    s.market.push('inbox', Array.from({ length: MAX_MARKET_HELD - 150 }, () => ev('execution.changed', 'execution', tx)));
+    await until(() => heldToday(s.router) === MAX_MARKET_HELD);
+    expect(s.rec.real).toHaveLength(0);
+    await s.stop();
+  });
+
+  test('a quiet batch that needs a resync wakes, with no read', async () => {
+    expect(quietBatch({ events: [ev('execution.changed', 'execution', randomUUID())], resync_required: true })).toBeNull();
+    const s = setup();
+    await s.ready();
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())], { resync: true });
+    await until(() => s.rec.real.length === 1);
+    expect(s.readsAtWake()).toBe(0);
+    expect(heldToday(s.router)).toBe(0);
+    await s.stop();
+  });
+
+  test('a quiet kind with a non-UUID entity id wakes, with no read', async () => {
+    expect(quietRef(ev('execution.changed', 'execution', 'not-a-uuid'))).toBeNull();
+    const s = setup();
+    await s.ready();
+    s.market.push('inbox', [ev('execution.changed', 'execution', 'not-a-uuid')]);
+    await until(() => s.rec.real.length === 1);
+    expect(s.readsAtWake()).toBe(0);
+    expect(heldToday(s.router)).toBe(0);
+    await s.stop();
+  });
+
+  test('a held list that cannot be saved wakes instead', async () => {
+    const dir = scratch();
+    // A directory where the held file goes: every save fails.
+    mkdirSync(join(dir, 'market-held-wren.json'));
+    const s = setup({ dir });
+    await s.ready();
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    expect(s.readsAtWake()).toBe(0);
+    expect(heldToday(s.router)).toBe(0);
+    expect(s.logs.some((l) => l.includes('could not save the held Market updates; waking for them instead'))).toBe(true);
     await s.stop();
   });
 });
@@ -354,6 +422,109 @@ describe('the owed check', () => {
     s.market.owed = owedItems(['review', 'r1']);
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
     await until(() => s.rec.real.length === 2);
+    await s.stop();
+  });
+
+  test('with no session the window makes no read until one registers (Pax #177)', async () => {
+    const s = setup({ noInjector: true });
+    await s.ready();
+    s.market.owed = owedItems(['review', 'r1']);
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.market.acks.length === 1);
+    await sleep(400);
+    expect(s.market.owedCalls).toBe(0);
+    s.router.register('wren', s.rec);
+    await until(() => s.rec.real.length === 1);
+    expect(s.market.owedCalls).toBe(1);
+    await s.stop();
+  });
+
+  test('with the wake cap reached the window makes no read (Pax #177)', async () => {
+    const s = setup({ wakesPerHour: 1 });
+    await s.ready();
+    s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    // The owed refresh after that wake.
+    await until(() => s.market.owedCalls === 1);
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.market.acks.length === 2);
+    await sleep(400);
+    expect(s.market.owedCalls).toBe(1);
+    expect(s.rec.real).toHaveLength(1);
+    await s.stop();
+  });
+
+  test('an ordinary Market wake hands what is owed: a later quiet batch for the same Task is held (Pax #177)', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.owed = owedItems(['task', 'X']);
+    s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    await until(() => loadOwed(s.dir!, 'wren').has('task:X'));
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => heldToday(s.router) === 1);
+    expect(s.rec.real).toHaveLength(1);
+    await s.stop();
+  });
+
+  test('a failed owed refresh leaves the handed set as it was', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.owed = owedItems(['review', 'r1']);
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
+    s.market.toolErrors.set('whats_owed', { message: 'boom' });
+    const calls = s.market.owedCalls;
+    s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 2);
+    await until(() => s.market.owedCalls === calls + 1);
+    await sleep(50);
+    expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
+    await s.stop();
+  });
+
+  test('updates pending their check when the router stopped are checked after a restart', async () => {
+    const dir = scratch();
+    saveHeld(dir, 'wren', [{ kind: 'execution.changed', entity_type: 'execution', entity_id: randomUUID(), at: Date.now(), p: true }]);
+    const s = setup({ dir });
+    await s.ready();
+    await until(() => heldToday(s.router) === 1);
+    expect(s.market.owedCalls).toBe(1);
+    expect(s.rec.real).toHaveLength(0);
+    expect(loadHeld(dir, 'wren')[0]!.p).toBeUndefined();
+    await s.stop();
+  });
+
+  test('a pending update over a day old is not dropped before its check (Pax #177)', async () => {
+    const dir = scratch();
+    const old = Date.now() - 25 * 3600_000;
+    saveHeld(dir, 'wren', [{ kind: 'execution.changed', entity_type: 'execution', entity_id: randomUUID(), at: old, p: true }]);
+    const s = setup({ dir, windowMs: 1_000 });
+    await s.ready();
+    // A wake inside the window prunes the list.
+    s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    expect(wakeText(s.rec.real[0]!)).not.toContain('over a day old');
+    expect(loadHeld(dir, 'wren')).toHaveLength(1);
+    await until(() => heldToday(s.router) === 1, 5000);
+    expect(s.logs.some((l) => l.includes('over a day old dropped'))).toBe(false);
+    await s.stop();
+  });
+
+  test('a quiet gate still sends the reminder when something is newly owed (Pax #177)', async () => {
+    const s = setup({ reminderMs: 200, gate: gatePrinting({ wake: false }) });
+    await s.ready();
+    s.market.owed = owedItems(['review', 'r1']);
+    await until(() => s.rec.real.some((w) => w.reminder !== undefined), 5000);
+    const w = s.rec.real.find((x) => x.reminder !== undefined)!;
+    expect(w.owed_new).toBe(1);
+    expect(w.gate).toBeUndefined();
+    expect(s.logs.some((l) => l.includes('reminder gated: quiet'))).toBe(false);
+    expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
+    // Nothing new now: the gate's quiet holds.
+    await until(() => s.logs.some((l) => l.includes('reminder gated: quiet')), 5000);
+    expect(s.rec.real.filter((x) => x.reminder !== undefined)).toHaveLength(1);
     await s.stop();
   });
 });
