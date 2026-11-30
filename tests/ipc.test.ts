@@ -21,8 +21,8 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 function routerWith(fake: FakeTilori) {
   return new Router({
-    agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
-    waitMs: 10,
+    agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+    pushPollGapMs: 0,
     retryMs: 10,
     coalesceMs: 0,
   });

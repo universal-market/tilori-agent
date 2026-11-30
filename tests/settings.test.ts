@@ -245,6 +245,12 @@ describe('config command', () => {
     for (const s of ['example.convex.site', 'claude -p', 'adrian', 'Check the review queue']) expect(r.out).not.toContain(s);
   });
 
+  test('show prints the push line: always on, setting unused', () => {
+    expect(showText('wren', {}, { wakes: { used: 0, limit: 20 }, direct: null, held: 0 })).toContain(
+      'push: always on (the push setting is no longer used)',
+    );
+  });
+
   test('show formats usage counts', () => {
     expect(showText('wren', {}, { wakes: { used: 12, limit: 35 }, direct: { used: 2, limit: 10 }, held: 3 })).toContain(
       'this hour: wakes 12 of 35 used, 3 events held, direct 2 of 10',
@@ -273,8 +279,8 @@ describe('live reload', () => {
     writeConfig(FULL);
     const fake = new FakeTilori();
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions(), wakesPerHour: 20, postWakeMinutes: 10, stallMinutes: 10 }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions(), wakesPerHour: 20, postWakeMinutes: 10, stallMinutes: 10 }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
     });
@@ -310,8 +316,8 @@ describe('live reload', () => {
     writeConfig(FULL);
     const fake = new FakeTilori();
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions(), wakesPerHour: 20, postWakeMinutes: 10, stallMinutes: 10 }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions(), wakesPerHour: 20, postWakeMinutes: 10, stallMinutes: 10 }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
     });

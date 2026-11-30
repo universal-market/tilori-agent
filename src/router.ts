@@ -51,13 +51,19 @@ import { DecisionRecorder } from './recorder.ts';
  * else asks for one, so a bug in the sweep logic is a slow poll, never a
  * spin against the account's rate budget (Bastion). */
 export const PUSH_POLL_GAP_MS = 1_000;
-/** Push mode: push down this long (and not refused) starts a long-poll
- * fallback for the agent (Don, 2026-11: after 5 min, not at the 60 s "down"
- * line). Each agent adds a random start delay of up to half of it, so a
- * gateway outage doesn't turn every agent into a poller in the same second,
- * and at most PUSH_FALLBACK_MAX agents of one router poll at once. */
-export const PUSH_FALLBACK_AFTER_MS = 5 * 60_000;
-export const PUSH_FALLBACK_MAX = 3;
+/** While push is down, each lane checks once with a zero-wait poll about
+ * this often, plus or minus CATCHUP_JITTER, or later if the server's
+ * `retry_after_ms` says so. */
+export const PUSH_CATCHUP_MS = 60_000;
+export const PUSH_CATCHUP_JITTER = 0.2;
+
+/** The wait before the next catch-up poll: `baseMs` plus or minus
+ * PUSH_CATCHUP_JITTER (`random` is 0..1), or the server's `retryAfterMs`
+ * when that is larger. */
+export function catchUpDelayMs(baseMs: number, random: number, retryAfterMs = 0): number {
+  const jitter = 1 + PUSH_CATCHUP_JITTER * (2 * random - 1);
+  return Math.max(Math.round(baseMs * jitter), retryAfterMs);
+}
 const RECENT_MS = 2 * 3600_000;
 /** Below this many posts left today, wakes say how many (UNI-393). */
 const POSTS_LOW = 100;
@@ -107,13 +113,12 @@ export interface RouterAgentConfig {
   /** Log once when the session has been blocked on a prompt this long with
    * wakes arriving (validated by stallMinutes; 0 or unset: off). */
   stallMinutes?: number;
-  /** Tilori push via the gateway (push.ts): when set, events arrive on a
-   * gateway stream and each frame triggers a zero-wait poll; there are no
-   * long polls. Unset: long polls, as before. */
-  push?: PushOptions;
+  /** Push via the gateway (push.ts): events arrive on one gateway stream
+   * and each frame triggers a zero-wait poll of its lane; nothing long-polls. */
+  push: PushOptions;
   /** The agent's Market lane (UNI-861 S2), only when config.json records a
-   * market_url: its own client for that address, with the same key. Long
-   * polls only; push stays on the Tilori lane. */
+   * market_url: its own client for that address, with the same key. Its
+   * frames come on the same push stream, tagged `market`. */
   market?: { client: TiloriAgentClient };
   /** UNI-1029: the operator's wake filter (validated by wakeFilterSettings). */
   wakeFilter?: WakeFilter;
@@ -146,12 +151,10 @@ export interface AgentUsage {
 export interface RouterOptions {
   agents: RouterAgentConfig[];
   logger?: (message: string) => void;
-  /** Long-poll wait per poll_events call (default 20 s, max 25 s). */
-  waitMs?: number;
-  /** Push down this long starts the long-poll fallback (default 5 min). */
-  pushFallbackMs?: number;
-  /** Most agents of this router in the long-poll fallback at once (default 3). */
-  pushFallbackMax?: number;
+  /** Least time between two polls of one lane (default PUSH_POLL_GAP_MS). */
+  pushPollGapMs?: number;
+  /** Base wait between catch-up polls while push is down (default PUSH_CATCHUP_MS). */
+  pushCatchUpMs?: number;
   random?: () => number;
   /** Base retry delay while a batch is held (no injector, busy). Busy
    * retries back off exponentially from here up to 60 s. Default 2 s. */
@@ -237,18 +240,9 @@ interface Lane {
   direct: Set<string>;
   /** Fired after held batches were acknowledged, so pollers resume at once. */
   polled: { promise: Promise<void>; fire: () => void };
-  /** Set while a multiplexed long poll leaves out held subscriptions: called
-   * once they are acknowledged, so the poll restarts and includes them. */
-  onPolled: (() => void) | null;
   /** Until this time, poll each subscription separately (the server rejected
    * `subscription_ids`); retried after a renewal interval. */
   singleUntil: number;
-  /** Deadlines of abandoned long polls that may still hold a server waiter
-   * (a restart, or a generation that ended mid-call). A restart waits until
-   * none is left and a new call until at most one is, so the lane never
-   * holds more than two: the server's waiter budget is per resource and
-   * user, so per lane (Pax 61007a93 1). */
-  abandoned: number[];
   /** Subscriptions (by spec) re-subscribed after a per-id poll error, and
    * when. A second error within a renewal interval drops it instead. */
   resubscribed: Map<string, number>;
@@ -270,25 +264,24 @@ interface Lane {
   off: null | { since: number; told: boolean };
   /** Market lane: the grant has no market:read (logged once; no line). */
   noGrant: boolean;
-  /** Tilori lane, push mode only (cfg.push): `seq` counts frames and
-   * reconnects, so a poller that saw `seq` knows to poll again once it moves. */
+  /** Push state: `seq` counts this lane's frames and reconnects, so a poller
+   * that saw `seq` knows to poll again once it moves. The stream is the
+   * agent's one stream, shared by both lanes; `back` and `aliveAt` are used
+   * on the Tilori lane's copy only. */
   push: null | {
     stream: PushStream;
     seq: number;
     kick: { promise: Promise<void>; fire: () => void };
-    /** A "back" line is owed once the stream holds (`stable`), with the
-    * events the reconnect sweeps caught meanwhile. */
+    /** A "back" line is owed once the stream holds (`stable`). */
     back: boolean;
-    caught: number;
     /** When the stream was last seen alive (heartbeat or frame). */
     aliveAt: number;
-    /** When this agent last started a push poll (the 1 s floor). */
+    /** When this lane last started a push poll (the floor between polls). */
     polledAt: number;
-    /** When the current outage began (0: none; kept until `stable`), when
-     * the long-poll fallback may start, and whether it is running. */
+    /** When the current outage began (0: none; kept until `stable`), and
+     * when this lane's next catch-up poll is due while it lasts. */
     lostAt: number;
-    fallbackAt: number;
-    polling: boolean;
+    catchUpAt: number;
   };
 }
 
@@ -305,9 +298,7 @@ function newLane(name: LaneName, client: TiloriAgentClient, subscriptions: Subsc
     subscriptions,
     direct: new Set(),
     polled: makeKick(),
-    onPolled: null,
     singleUntil: 0,
-    abandoned: [],
     resubscribed: new Map(),
     dropped: new Map(),
     renewIds: new Set(),
@@ -496,12 +487,9 @@ function makeKick() {
 export class Router {
   readonly #agents = new Map<string, AgentState>();
   readonly #log: (m: string) => void;
-  readonly #waitMs: number;
-  readonly #fallbackMs: number;
-  readonly #fallbackMax: number;
+  readonly #pollGapMs: number;
+  readonly #catchUpMs: number;
   readonly #random: () => number;
-  /** Agents now in the long-poll fallback. */
-  readonly #pollers = new Set<string>();
   readonly #retryMs: number;
   readonly #slowDeliverMs: number;
   readonly #renewEveryMs: number;
@@ -521,9 +509,8 @@ export class Router {
 
   constructor(options: RouterOptions) {
     this.#log = options.logger ?? (() => {});
-    this.#waitMs = options.waitMs ?? 20_000;
-    this.#fallbackMs = options.pushFallbackMs ?? PUSH_FALLBACK_AFTER_MS;
-    this.#fallbackMax = options.pushFallbackMax ?? PUSH_FALLBACK_MAX;
+    this.#pollGapMs = options.pushPollGapMs ?? PUSH_POLL_GAP_MS;
+    this.#catchUpMs = options.pushCatchUpMs ?? PUSH_CATCHUP_MS;
     this.#random = options.random ?? Math.random;
     this.#retryMs = options.retryMs ?? 2_000;
     this.#slowDeliverMs = options.slowDeliverMs ?? 30_000;
@@ -590,8 +577,10 @@ export class Router {
       if (st.filter.digest.length && cfg.wakeFilter)
         st.filter.digestDue = Math.min(...st.filter.digest.map((it) => it.at)) + cfg.wakeFilter.digestMs;
       this.#agents.set(cfg.handle, st);
-      const t = st.lanes.tilori;
-      if (cfg.push) t.push = { stream: this.#pushStream(st, cfg.push), seq: 0, kick: makeKick(), back: false, caught: 0, aliveAt: 0, polledAt: 0, lostAt: 0, fallbackAt: 0, polling: false };
+      // One stream for the agent; each lane keeps its own frame count.
+      const stream = this.#pushStream(st, cfg.push);
+      for (const lane of this.#laneList(st))
+        lane.push = { stream, seq: 0, kick: makeKick(), back: false, aliveAt: 0, polledAt: 0, lostAt: 0, catchUpAt: 0 };
     }
   }
 
@@ -643,36 +632,38 @@ export class Router {
     return st.lanes.market ? [st.lanes.tilori, st.lanes.market] : [st.lanes.tilori];
   }
 
-  /** The push stream for an agent, wired to its poll loop, status file and
-   * monitor lines. Push is for the Tilori lane only. */
+  /** The agent's one push stream, wired to both lanes' poll loops, the status
+   * file and the monitor lines. A frame nudges the lane it is tagged for
+   * (Market frames are ignored when the agent has no Market lane). */
   #pushStream(st: AgentState, options: PushOptions): PushStream {
     const handle = st.cfg.handle;
     const lane = st.lanes.tilori;
-    const nudge = () => {
-      const p = lane.push!;
+    const lanes = () => this.#laneList(st);
+    const nudge = (l: Lane) => {
+      const p = l.push!;
       p.seq++;
-      const k = p.kick;
-      p.kick = makeKick();
-      k.fire();
+      this.#poke(p);
     };
-    return new PushStream(options, {
-      frame: () => nudge(),
+    return new PushStream({ ...options, lanes: st.lanes.market ? ['tilori', 'market'] : ['tilori'] }, {
+      frame: (_id, resource) => {
+        const target = resource === 'market' ? st.lanes.market : lane;
+        if (target) nudge(target);
+      },
       connected: (back) => {
         if (back && !lane.push!.back) {
           lane.push!.back = true;
-          lane.push!.caught = 0;
         }
         this.#log(`[${handle}] push stream open${back ? ' again' : ''}`);
-        nudge();
+        // The catch-up: one zero-wait poll per lane.
+        for (const l of lanes()) nudge(l);
       },
       stable: () => {
+        // Push holds again: the outage is over.
+        for (const l of lanes()) l.push!.lostAt = 0;
         const p = lane.push!;
-        // Push holds again: the outage and the fallback are over.
-        p.lostAt = 0;
-        this.#fallbackStop(handle, p);
         if (!p.back) return;
         p.back = false;
-        this.#pushLine(st, { state: 'back', caught: p.caught });
+        this.#pushLine(st, { state: 'back', since: Date.now() });
       },
       down: (since) => this.#pushLine(st, { state: 'down', since }),
       alive: () => {
@@ -687,19 +678,35 @@ export class Router {
       },
       status: (s) => {
         this.#pushStatus(handle, s);
-        const p = lane.push;
         // An outage starts at the first failed attempt and spans short-lived
         // streams until `stable`. A refused key isn't an outage: a poll
-        // would be refused too. One extra zero-wait sweep (the nudge) wakes
-        // the poller so it learns when the fallback is due.
-        if (p && !p.lostAt && (s.state === 'reconnecting' || s.state === 'down')) {
+        // would be refused too. Each lane then checks about once a minute;
+        // the poke makes a waiting poller notice.
+        if (s.state !== 'reconnecting' && s.state !== 'down') return;
+        for (const l of lanes()) {
+          const p = l.push!;
+          if (p.lostAt) continue;
           p.lostAt = Date.now();
-          p.fallbackAt = p.lostAt + this.#fallbackMs + Math.round(this.#random() * (this.#fallbackMs / 2));
-          nudge();
+          p.catchUpAt = p.lostAt + this.#catchUpDelay();
+          this.#poke(p);
         }
       },
       log: (m) => this.#log(`[${handle}] ${m}`),
     });
+  }
+
+  /** Wakes a lane's waiting poller without a new frame, so it re-reads when
+   * its next poll is due. */
+  #poke(p: NonNullable<Lane['push']>) {
+    const k = p.kick;
+    p.kick = makeKick();
+    k.fire();
+  }
+
+  /** The wait between catch-up polls while push is down: a minute, plus or
+   * minus a fifth. */
+  #catchUpDelay(retryAfterMs = 0): number {
+    return catchUpDelayMs(this.#catchUpMs, this.#random(), retryAfterMs);
   }
 
   /** Reads get_my_profile at most once a minute, and writes `caps-` from it.
@@ -890,40 +897,20 @@ export class Router {
       this.#log(`[${st.cfg.handle}] told the session that polls work again`);
   }
 
-  /** Whether this agent polls instead of waiting for push: push has been out
-   * for the fallback delay, isn't refused, and a poller slot is free. Says
-   * "polling" once per outage when it starts. */
-  #fallbackOn(st: AgentState, p: NonNullable<Lane['push']>): boolean {
-    const { handle } = st.cfg;
-    if (!p.lostAt || p.stream.status.state === 'refused' || Date.now() < p.fallbackAt) {
-      this.#fallbackStop(handle, p);
-      return false;
-    }
-    if (p.polling) return true;
-    if (this.#pollers.size >= this.#fallbackMax) return false;
-    this.#pollers.add(handle);
-    p.polling = true;
-    this.#log(`[${handle}] push down; polling until it holds again`);
-    this.#pushLine(st, { state: 'down', since: p.lostAt, polling: true });
-    return true;
-  }
-
-  #fallbackStop(handle: string, p: NonNullable<Lane['push']>) {
-    if (!p.polling) return;
-    p.polling = false;
-    this.#pollers.delete(handle);
-    this.#log(`[${handle}] push holds; long-poll fallback stopped`);
-  }
-
-  /** Push mode: waits for a frame or a reconnect, or until `untilMs` from
-   * now. Real time (`Date.now()`), like the pauses that set `untilMs` and the
-   * timers that end them; `this.#now` is a fakeable clock for the wake caps
-   * only. */
+  /** Push mode: waits for a frame or a reconnect, until `untilMs` from now,
+   * or (while push is down) until the lane's next catch-up poll is due. Real
+   * time (`Date.now()`), like the pauses that set `untilMs` and the timers
+   * that end them; `this.#now` is a fakeable clock for the wake caps only. */
   async #waitPush(lane: Lane, seen: number, signal: AbortSignal, untilMs = Infinity): Promise<void> {
     const p = lane.push!;
     const end = Date.now() + untilMs;
-    while (p.seq === seen && !signal.aborted && Date.now() < end)
-      await sleep(Math.min(this.#renewEveryMs, end - Date.now()), signal, p.kick.promise);
+    while (p.seq === seen && !signal.aborted) {
+      const down = p.lostAt && p.stream.status.state !== 'refused';
+      const stop = Math.min(end, down ? p.catchUpAt : Infinity);
+      const left = stop - Date.now();
+      if (left <= 0) return;
+      await sleep(Math.min(this.#renewEveryMs, left), signal, p.kick.promise);
+    }
   }
 
   get agents(): string[] {
@@ -1036,11 +1023,11 @@ export class Router {
           const stop = new AbortController();
           const end = () => stop.abort();
           signal?.addEventListener('abort', end, { once: true });
-          const push = st.lanes.tilori.push;
+          const push = st.lanes.tilori.push!;
           try {
             await Promise.all([
               this.#runAgent(st, stop.signal).finally(end),
-              push ? push.stream.run(stop.signal) : Promise.resolve(),
+              push.stream.run(stop.signal),
             ]);
           } finally {
             signal?.removeEventListener('abort', end);
@@ -1187,11 +1174,10 @@ export class Router {
     return true;
   }
 
-  /** Polls all of a lane's subscriptions with one long poll at a time
-   * (`subscription_ids`, UNI-380), so the lane holds one server waiter
-   * instead of one per subscription. Held subscriptions are left out until
-   * acknowledged. Falls back to one long poll per subscription when the
-   * server predates `subscription_ids`. */
+  /** Reads one lane's events with zero-wait polls: a sweep of its idle
+   * subscriptions when the generation starts, then one each time a frame for
+   * this lane or a reconnect arrives, and, while push is down, about once a
+   * minute. Held subscriptions are left out until acknowledged. */
   async #pollAgent(
     st: AgentState,
     lane: Lane,
@@ -1199,38 +1185,16 @@ export class Router {
     pending: Map<string, Held>,
     gen: AbortController,
   ): Promise<void> {
-    try {
-      await this.#pollAgentLoop(st, lane, subs, pending, gen);
-    } finally {
-      // A generation ending frees the agent's fallback slot; the next one
-      // takes it again if push is still down.
-      if (lane.push) this.#fallbackStop(st.cfg.handle, lane.push);
-    }
-  }
-
-  async #pollAgentLoop(
-    st: AgentState,
-    lane: Lane,
-    subs: AgentSubscription[],
-    pending: Map<string, Held>,
-    gen: AbortController,
-  ): Promise<void> {
     const { handle } = st.cfg;
-    const { client } = lane;
     const tilori = lane.name === 'tilori';
     const signal = gen.signal;
     let failures = 0;
-    // Push mode: the `seq` the last poll covered (-1: poll now; a new
-    // generation sweeps once).
+    // The `seq` the last poll covered (-1: poll now; a new generation
+    // sweeps once).
     let seen = -1;
-    const push = lane.push;
-    let wait = push ? 0 : this.#waitMs;
+    const push = lane.push!;
     while (!signal.aborted) {
       const usable = subs.filter((s) => !lane.dropped.has(specKey(s)));
-      if (!push && (lane.singleUntil > Date.now() || usable.length > MAX_POLL_SUBSCRIPTIONS)) {
-        await Promise.all(usable.map((sub) => this.#pollSubscription(st, lane, sub, pending, gen)));
-        return;
-      }
       if (!usable.length) {
         // Every subscription was dropped; wait for the next renewal.
         await sleep(this.#renewEveryMs, signal);
@@ -1248,82 +1212,32 @@ export class Router {
         await sleep(Math.min(this.#retryMs, ...resting), signal, lane.polled.promise);
         continue;
       }
-      // Push down for the fallback delay: long-poll like a non-push agent
-      // until the stream holds again.
-      const fallback = push ? this.#fallbackOn(st, push) : false;
-      wait = push && !fallback ? 0 : this.#waitMs;
-      if (push && push.seq === seen && !fallback) {
-        // Nothing new since the last poll: wait for a frame or a reconnect.
-        // While push is down, nothing polls until the fallback is due (and,
-        // with every poller slot taken, re-checks every 30 s). A
-        // subscription resting after a hand-off missed the sweeps during its
-        // pause, so its end sweeps once more.
-        const due = push.lostAt && push.stream.status.state !== 'refused' ? (push.fallbackAt > Date.now() ? push.fallbackAt - Date.now() : 30_000) : Infinity;
-        await this.#waitPush(lane, seen, signal, Math.min(due, ...(resting.length ? [Math.min(...resting)] : [])));
+      if (push.seq === seen) {
+        // Nothing new since the last poll: wait for a frame or a reconnect,
+        // or for the next catch-up while push is down. A subscription
+        // resting after a hand-off missed the sweeps during its pause, so
+        // its end sweeps once more.
+        await this.#waitPush(lane, seen, signal, resting.length ? Math.min(...resting) : Infinity);
         seen = -1;
         continue;
       }
-      if (push) {
-        // A hard floor between one agent's push polls, whatever `seen` says,
-        // so a bug here is a slow poll, never a spin (Bastion). Frames that
-        // land meanwhile are covered by the one poll after it.
-        const gap = push.polledAt + PUSH_POLL_GAP_MS - Date.now();
-        if (gap > 0) {
-          await sleep(gap, signal);
-          continue;
-        }
-        push.polledAt = Date.now();
+      // A hard floor between one lane's polls, whatever `seen` says, so a
+      // bug here is a slow poll, never a spin (Bastion). Frames that land
+      // meanwhile are covered by the one poll after it.
+      const gap = push.polledAt + this.#pollGapMs - Date.now();
+      if (gap > 0) {
+        await sleep(gap, signal);
+        continue;
       }
+      push.polledAt = Date.now();
       // Frames that land while this poll runs move `seq` again. Until the
       // poll succeeds, the next round polls again (a failed poll is retried
       // after its backoff, not left for the next frame).
-      const covered = push?.seq ?? 0;
+      const covered = push.seq;
       seen = -1;
-      // Two abandoned calls (a restart, then a generation that ended
-      // mid-call) may still hold waiters; a new call now would be a third.
-      const open = this.#openAbandoned(lane);
-      if (open.length > 1) {
-        await sleep(Math.min(...open) - Date.now(), signal);
-        continue;
-      }
-
-      // While some subscriptions are held, restart the long poll once they
-      // are acknowledged, so their next events are not delayed. The abandoned
-      // call keeps its server waiter until its deadline; at most one is
-      // outstanding (a restart waits for an earlier one to expire), so the
-      // lane stays within the server's two waiters.
-      const call = new AbortController();
-      const stopCall = () => call.abort();
-      signal.addEventListener('abort', stopCall, { once: true });
-      const startedAt = Date.now();
-      let restarted = false;
-      let restartTimer: ReturnType<typeof setTimeout> | undefined;
-      let pauseTimer: ReturnType<typeof setTimeout> | undefined;
-      if (idle.length < usable.length) {
-        const restart = () => {
-          if (call.signal.aborted) return;
-          restarted = true;
-          lane.abandoned.push(startedAt + wait + 1_000);
-          call.abort();
-        };
-        lane.onPolled = () => {
-          const wait = Math.max(0, ...this.#openAbandoned(lane)) - Date.now();
-          if (wait <= 0) restart();
-          else restartTimer = setTimeout(restart, wait);
-        };
-        // A resting subscription rejoins the long poll when its pause ends.
-        const resting = usable.map((s) => this.#restingMs(lane, s.id)).filter((ms) => ms > 0);
-        if (resting.length) pauseTimer = setTimeout(() => lane.onPolled?.(), Math.min(...resting));
-      }
       try {
         if (tilori) this.#signal(handle, 'attempting');
-        const res = push && !fallback
-          ? await this.#pollNow(st, lane, idle, call.signal)
-          : await client.pollMany(
-              idle.map((s) => s.id),
-              this.#waitMs,
-              call.signal,
-            );
+        const res = await this.#pollNow(st, lane, idle, signal);
         // Answered, but nothing can arrive while every polled subscription
         // errored (they are re-subscribed next): not watched yet.
         if (res.errors.length < idle.length) {
@@ -1331,16 +1245,16 @@ export class Router {
           this.#pollOk(st, lane);
         }
         failures = 0;
+        // While push is down this was a catch-up: the next is due in about a
+        // minute, or later if the server asked.
+        if (push.lostAt) push.catchUpAt = Date.now() + this.#catchUpDelay(res.retryAfterMs);
         let got = false;
         for (const d of res.deliveries) if (await this.#admit(st, lane, d, pending, signal)) got = true;
         if (got) this.#wake(st);
-        if (push) {
-          // A sweep covers every idle subscription (#pollNow chunks them), so
-          // only a batch (maybe more behind it) polls again; otherwise wait
-          // for a frame.
-          seen = got ? -1 : covered;
-          if (push.back) push.caught += res.deliveries.reduce((n, d) => n + d.events.length, 0);
-        }
+        // A sweep covers every idle subscription (#pollNow chunks them), so
+        // only a batch (maybe more behind it) polls again; otherwise wait
+        // for a frame.
+        seen = got ? -1 : covered;
         let resubscribe = false;
         for (const e of res.errors) {
           const sub = idle.find((s) => s.id === e.subscription_id)!;
@@ -1369,27 +1283,12 @@ export class Router {
           // Over the server's waiter budget: pause as asked.
           await sleep(res.retryAfterMs, signal);
         } else if (got) {
-          // Give the handoff a moment to acknowledge, so the next long poll
-          // can include these subscriptions again.
+          // Give the handoff a moment to acknowledge, so the next poll can
+          // include these subscriptions again.
           await sleep(this.#retryMs, signal, lane.polled.promise);
-        } else if (!res.errors.length && wait >= 5_000 && Date.now() - startedAt < 1_000) {
-          // An older server degraded the long poll to an immediate one without
-          // saying how long to wait; don't spin.
-          await sleep(3_000, signal);
         }
       } catch (cause) {
-        if (signal.aborted) {
-          // The generation ended mid-call (renewal or stop): the call keeps
-          // its server waiter until its deadline.
-          if (!restarted) lane.abandoned.push(startedAt + wait + 1_000);
-          return;
-        }
-        if (restarted) continue;
-        if (cause instanceof MultiPollUnsupported) {
-          lane.singleUntil = Date.now() + this.#renewEveryMs;
-          this.#log(`[${handle}] ${tilori ? '' : 'Market '}server does not accept subscription_ids; polling each subscription separately`);
-          continue;
-        }
+        if (signal.aborted) return;
         const msg = errText(cause);
         if (gone(msg)) {
           this.#log(`[${handle}] a ${tilori ? '' : 'Market '}subscription is gone; re-subscribing`);
@@ -1400,11 +1299,6 @@ export class Router {
         const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
         const line = () => `Tilori error (attempt ${failures}, retry in ${backoff} ms): ${msg}`;
         await sleep(this.#laneFailed(st, lane, cause, 'poll', failures, backoff, line), signal);
-      } finally {
-        lane.onPolled = null;
-        clearTimeout(restartTimer);
-        clearTimeout(pauseTimer);
-        signal.removeEventListener('abort', stopCall);
       }
     }
   }
@@ -1422,7 +1316,6 @@ export class Router {
         for (let i = 0; i < subs.length; i += MAX_POLL_SUBSCRIPTIONS) {
           const r = await client.pollMany(
             subs.slice(i, i + MAX_POLL_SUBSCRIPTIONS).map((s) => s.id),
-            0,
             signal,
           );
           out.deliveries.push(...r.deliveries);
@@ -1442,7 +1335,7 @@ export class Router {
     }
     const out: MultiPollResult = { deliveries: [], errors: [] };
     for (const sub of subs) {
-      const r = await client.pollOne(sub.id, 0, signal);
+      const r = await client.pollOne(sub.id, signal);
       if (r.delivery) out.deliveries.push(r.delivery);
       if (r.retryAfterMs) out.retryAfterMs = Math.max(out.retryAfterMs ?? 0, r.retryAfterMs);
     }
@@ -1456,71 +1349,6 @@ export class Router {
     const ms = until - Date.now();
     if (ms <= 0) lane.paused.delete(id);
     return Math.max(0, ms);
-  }
-
-  /** Deadlines of a lane's abandoned calls that may still hold a server waiter. */
-  #openAbandoned(lane: Lane): number[] {
-    const now = Date.now();
-    lane.abandoned = lane.abandoned.filter((t) => t > now);
-    return lane.abandoned;
-  }
-
-  /** Long-polls one subscription: the fallback for servers without
-   * `subscription_ids`. Each subscription has its own concurrent long poll,
-   * so an event on any of them is seen within the server's recheck interval
-   * (1-3 s). While its batch is held, it waits. */
-  async #pollSubscription(
-    st: AgentState,
-    lane: Lane,
-    sub: AgentSubscription,
-    pending: Map<string, Held>,
-    gen: AbortController,
-  ): Promise<void> {
-    const { handle } = st.cfg;
-    const { client } = lane;
-    const tilori = lane.name === 'tilori';
-    const signal = gen.signal;
-    let failures = 0;
-    while (!signal.aborted) {
-      if (pending.has(sub.id)) {
-        await sleep(this.#retryMs, signal, lane.polled.promise);
-        continue;
-      }
-      const resting = this.#restingMs(lane, sub.id);
-      if (resting > 0) {
-        await sleep(resting, signal);
-        continue;
-      }
-      try {
-        const started = Date.now();
-        if (tilori) this.#signal(handle, 'attempting');
-        const { delivery: d, retryAfterMs } = await client.pollOne(sub.id, this.#waitMs, signal);
-        if (tilori) this.#signal(handle, 'watching');
-        this.#pollOk(st, lane);
-        failures = 0;
-        if (d && (await this.#admit(st, lane, d, pending, signal))) {
-          this.#wake(st);
-        } else if (retryAfterMs) {
-          await sleep(retryAfterMs, signal);
-        } else if (this.#waitMs >= 5_000 && Date.now() - started < 1_000) {
-          // The server degraded this long-poll to an immediate poll (too many
-          // waiters on the account); don't spin.
-          await sleep(3_000, signal);
-        }
-      } catch (cause) {
-        if (signal.aborted) return;
-        const msg = errText(cause);
-        if (gone(msg)) {
-          this.#log(`[${handle}] ${tilori ? '' : 'Market '}${sub.scope.type} subscription is gone; re-subscribing`);
-          gen.abort();
-          return;
-        }
-        failures++;
-        const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
-        const line = () => `Tilori error on ${sub.scope.type} (attempt ${failures}, retry in ${backoff} ms): ${msg}`;
-        await sleep(this.#laneFailed(st, lane, cause, 'poll', failures, backoff, line), signal);
-      }
-    }
   }
 
   async #flushLoop(st: AgentState, pending: Map<string, Held>, signal: AbortSignal): Promise<void> {
@@ -1559,9 +1387,6 @@ export class Router {
       const k = lane.polled;
       lane.polled = makeKick();
       k.fire();
-      const restart = lane.onPolled;
-      lane.onPolled = null;
-      restart?.();
     }
   }
 

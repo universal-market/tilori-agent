@@ -10,9 +10,10 @@
  * The key goes only to Tilori's own MCP endpoint, never to the gateway: the
  * gateway gets the ticket, in its header, and nothing else. The stream is
  * retried with jittered backoff from 5 s to 5 min, and each reconnect is
- * followed by one zero-wait sweep. This class never polls: once push has been
- * down for 5 min the router starts a long-poll fallback (router.ts) and stops
- * it when `stable` fires.
+ * followed by one zero-wait sweep. This class never polls: while push is down
+ * the router checks once a minute per lane (router.ts).
+ * One stream carries both lanes: a Market lane's frames are tagged
+ * `"resource": "market"`, and the ticket asks for them with `lanes`.
  */
 
 /** The header a ticket travels in; never Authorization, never the URL. */
@@ -49,9 +50,12 @@ export interface PushStatus {
   next?: number;
 }
 
+export type PushResource = 'tilori' | 'market';
+
 export interface PushHooks {
-  /** A frame named this subscription: poll it now. */
-  frame(subscriptionId: string): void;
+  /** A frame named this subscription on this lane's feed: poll that lane
+   * now. Market frames say `"resource": "market"`; Tilori frames say nothing. */
+  frame(subscriptionId: string, resource: PushResource): void;
   /** The stream is open: sweep every subscription once. `back` is set when
    * a "down" line was said and no "back" line yet (one is owed once the
    * stream holds, see `stable`). */
@@ -74,6 +78,9 @@ export interface PushOptions {
   /** Reads the key file again: on a 401 at stream-ticket, a key that was
    * replaced is used and the mint retried once (see TiloriClientOptions). */
   rereadKey?: () => string;
+  /** Lanes the ticket asks for. Only a list with 'market' in it sends a
+   * body; otherwise the request has none and the ticket is Tilori's. */
+  lanes?: PushResource[];
   fetch?: typeof fetch;
   now?: () => number;
   random?: () => number;
@@ -136,7 +143,8 @@ export function eventsUrl(raw: unknown, endpoint: URL): URL | null {
  * every outcome is a state, a log line or a hook call.
  */
 export class PushStream {
-  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey'>> & { fetch: typeof fetch };
+  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey' | 'lanes'>> & { fetch: typeof fetch };
+  readonly #lanes: PushResource[];
   readonly #rereadKey?: () => string;
   #status: PushStatus;
   /** When push was last lost (0 while live or before the first open). */
@@ -160,6 +168,7 @@ export class PushStream {
       sleep: options.sleep ?? defaultSleep,
     };
     this.#rereadKey = options.rereadKey;
+    this.#lanes = options.lanes ?? ['tilori'];
     this.#status = { state: 'connecting', since: this.#o.now() };
   }
 
@@ -309,7 +318,12 @@ export class PushStream {
       try {
         res = await this.#o.fetch(at, {
           method: 'POST',
-          headers: { authorization: `Bearer ${this.#o.apiKey}`, accept: 'application/json' },
+          headers: {
+            authorization: `Bearer ${this.#o.apiKey}`,
+            accept: 'application/json',
+            ...(this.#lanes.includes('market') ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(this.#lanes.includes('market') ? { body: JSON.stringify({ lanes: this.#lanes }) } : {}),
           // A redirect must not carry the key anywhere else.
           redirect: 'error',
           signal,
@@ -402,17 +416,21 @@ export class PushStream {
     this.hooks.stable();
   }
 
-  /** A frame's only use is its subscription id; everything else is ignored. */
+  /** A frame's only uses are its subscription id and which feed it is for
+   * (`"resource": "market"`, else Tilori); everything else is ignored. */
   #frame(data: string) {
     let id: unknown;
+    let resource: PushResource;
     try {
-      id = JSON.parse(data)?.subscriptionId;
+      const frame = JSON.parse(data);
+      id = frame?.subscriptionId;
+      resource = frame?.resource === 'market' ? 'market' : 'tilori';
     } catch {
       return;
     }
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
     this.hooks.alive();
     this.#steady();
-    this.hooks.frame(id);
+    this.hooks.frame(id, resource);
   }
 }
