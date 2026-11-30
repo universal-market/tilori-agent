@@ -566,7 +566,12 @@ describe('the digest', () => {
     }, 'wren')!;
     const text = marketHeldText(wake);
     expect(text.match(/Also since your last wake/g)).toHaveLength(3);
-    expect(text).toContain('and 2 more transactions (nothing owed on any)');
+    expect(text).toContain('get_transaction has the details. Also 2 more items had updates; nothing is owed on any. 4 Market updates');
+    const offer = randomUUID();
+    const offerText = marketHeldText(
+      sanitizeWake({ wake_id: randomUUID(), agent: 'wren', events: [], resync_required: false, market_held: { items: [{ kind: 'pr_work_offer.closed', entity_type: 'pr_work_offer', entity_id: offer }] } }, 'wren')!,
+    );
+    expect(offerText).toContain(`on group offer ${offer} (`);
     expect(text).toContain('4 Market updates over a day old were acknowledged without a wake.');
     expect(text).toContain(txs[0]!);
     expect(text).not.toContain(txs[3]!);

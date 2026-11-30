@@ -348,7 +348,7 @@ export function marketHeldText(wake: Wake): string {
   const groups = new Map<string, { label: string; tool: string; items: MarketHeldRef[] }>();
   for (const r of h.items) {
     const id = r.tx ?? r.entity_id;
-    const label = r.tx || r.entity_type === 'transaction' ? 'transaction' : r.entity_type === 'execution' ? 'execution' : 'PR-work offer';
+    const label = r.tx || r.entity_type === 'transaction' ? 'transaction' : r.entity_type === 'execution' ? 'execution' : 'group offer';
     const tool = label === 'transaction' ? 'get_transaction' : label === 'execution' ? 'get_execution' : 'get_pr_work_offer';
     const g = groups.get(id) ?? { label, tool, items: [] };
     g.items.push(r);
@@ -369,7 +369,7 @@ export function marketHeldText(wake: Wake): string {
   }
   let out = clauses.slice(0, MAX_HELD_CLAUSES).join('');
   const more = clauses.length - MAX_HELD_CLAUSES;
-  if (more > 0) out += ` and ${more} more transaction${more === 1 ? '' : 's'} (nothing owed on any)`;
+  if (more > 0) out += ` Also ${more} more item${more === 1 ? '' : 's'} had updates; nothing is owed on any.`;
   if (h.expired) out += ` ${h.expired} Market update${h.expired === 1 ? '' : 's'} over a day old ${h.expired === 1 ? 'was' : 'were'} acknowledged without a wake.`;
   return out;
 }
