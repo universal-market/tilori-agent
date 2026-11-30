@@ -313,6 +313,34 @@ describe('the owed check', () => {
     await s.stop();
   });
 
+  test('an outcome-only wake during a busy retry does not hand the owed ids (Bastion #177)', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.owed = owedItems(['review', 'r1']);
+    s.rec.next = ['busy'];
+    s.rec.onAttempt = () => {
+      if (s.rec.attempts === 1)
+        s.market.push('inbox', [ev('transaction.contract_acceptance_retracted', 'transaction', randomUUID())]);
+    };
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.some((w) => wakeText(w).includes('whats_owed')));
+    expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
+    expect(heldToday(s.router)).toBe(0);
+    await s.stop();
+  });
+
+  test('a settle wake with only outcome updates still points at whats_owed when something is newly owed', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.owed = owedItems(['review', 'r1']);
+    s.market.push('inbox', [ev('execution.closed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 1);
+    const text = wakeText(s.rec.real[0]!);
+    expect(text).toContain('whats_owed');
+    expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
+    await s.stop();
+  });
+
   test('owed, gone, owed again wakes again (handed is pruned to what is still owed)', async () => {
     const s = setup();
     await s.ready();
@@ -453,6 +481,8 @@ describe('persistence', () => {
     expect(loadOwed(dir, 'wren').size).toBe(0);
     writeFileSync(join(dir, 'owed-wren.json'), JSON.stringify({ v: 1, items: [{ kind: 'x', id: '../../etc' }, { kind: 'review', id: 'ok' }] }));
     expect([...loadOwed(dir, 'wren')]).toEqual(['review:ok']);
+    writeFileSync(join(dir, 'owed-wren.json'), JSON.stringify({ v: 1, items: [{ kind: 'review' }, { kind: 'task', id: 7 }, { kind: 'task', id: 'b' }] }));
+    expect([...loadOwed(dir, 'wren')]).toEqual(['task:b']);
     expect(existsSync(join(dir, 'owed-wren.json'))).toBe(true);
   });
 });
@@ -486,5 +516,10 @@ describe('classification helpers', () => {
     expect(parseOwed({ items: [], truncated: true }).ok).toBe(false);
     expect(parseOwed(null).ok).toBe(false);
     expect(parseOwed({ items: 'x' }).ok).toBe(false);
+    // Kind and id must be strings: no coercion to 'review:undefined' or 'task:7'.
+    expect(parseOwed({ items: [{ kind: 'review' }] }).ok).toBe(false);
+    expect(parseOwed({ items: [{ kind: 'task', id: 7 }] }).ok).toBe(false);
+    expect(parseOwed({ items: [{ kind: ['task'], id: 'a' }] }).ok).toBe(false);
+    expect(parseOwed({ items: [['task', 'a']] }).ok).toBe(false);
   });
 });

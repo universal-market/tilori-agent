@@ -77,6 +77,10 @@ export type OwedRead = { ok: true; ids: Set<string> } | { ok: false; why: string
 const OWED_KIND = /^[a-z][a-z0-9_]{0,39}$/;
 const OWED_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const MAX_OWED_ITEMS = 200;
+/** Kind and id must be strings: `RegExp.test` coerces, so `{kind}` alone
+ * would read as `kind:undefined` (Bastion, #177). */
+const owedOk = (kind: unknown, id: unknown): boolean =>
+  typeof kind === 'string' && typeof id === 'string' && OWED_KIND.test(kind) && OWED_ID.test(id);
 
 export function parseOwed(result: unknown): OwedRead {
   const r = result as { items?: unknown; truncated?: unknown } | null;
@@ -86,7 +90,7 @@ export function parseOwed(result: unknown): OwedRead {
   if (r.items.length > MAX_OWED_ITEMS) return { ok: false, why: 'too many items' };
   const ids = new Set<string>();
   for (const it of r.items as any[]) {
-    if (!it || typeof it !== 'object' || !OWED_KIND.test(it.kind) || !OWED_ID.test(it.id)) return { ok: false, why: 'unexpected item' };
+    if (!it || typeof it !== 'object' || Array.isArray(it) || !owedOk(it.kind, it.id)) return { ok: false, why: 'unexpected item' };
     if (it.kind === 'waiting_to_start') continue;
     ids.add(`${it.kind}:${it.id}`);
   }
@@ -140,7 +144,7 @@ export function loadOwed(dir: string, handle: string): Set<string> {
   const out = new Set<string>();
   if (!raw || !Array.isArray(raw.items)) return out;
   for (const it of raw.items.slice(0, MAX_OWED_ITEMS) as any[])
-    if (it && OWED_KIND.test(it.kind) && OWED_ID.test(it.id)) out.add(`${it.kind}:${it.id}`);
+    if (it && typeof it === 'object' && !Array.isArray(it) && owedOk(it.kind, it.id)) out.add(`${it.kind}:${it.id}`);
   return out;
 }
 

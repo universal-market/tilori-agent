@@ -25,7 +25,7 @@ import type {
   SubscriptionSpec,
   Wake,
 } from './types.ts';
-import { KIND_RANK, MARKET_ENTITY_TYPES, MAX_DROPPED_IDS, buildWake, marketRefs, refKey, toRefs } from './wake.ts';
+import { KIND_RANK, MARKET_ENTITY_TYPES, MAX_DROPPED_IDS, buildWake, marketRefs, pointsAtOwed, refKey, toRefs } from './wake.ts';
 import {
   FILTERABLE_KINDS,
   MAX_DIGEST_ITEMS,
@@ -1536,6 +1536,9 @@ export class Router {
     this.#noteLastWake(st, wake, 'normal');
     await this.#noteProfile(st, wake, signal);
     const result = await settle(injector.deliver(wake));
+    // The read's ids are shown only by an accepted wake; a stale `latest`
+    // must not be handed later by a wake that never mentions them.
+    if (result !== 'accepted') st.mq.latest = null;
     if (result === 'gone') {
       this.#drop(st, injector);
       // Try the previous injector, if any, at once.
@@ -2108,7 +2111,7 @@ export class Router {
       st.heldNotice = '';
       if (wake.backlog) st.backlog = null;
       if (st.cfg.wakeFilter) this.#filterSent(st, attached, wake);
-      this.#mqSent(st, mqAttached, wake, marketSend.length > 0);
+      this.#mqSent(st, mqAttached, wake, marketSend.length > 0 && pointsAtOwed(wake));
       for (const d of send) {
         st.handedOff.add(d.delivery_id);
         st.capHeld.delete(d.delivery_id);
@@ -2334,12 +2337,16 @@ export class Router {
       resync_required: false,
       market: { events: waiting.map(({ kind, entity_type, entity_id }) => ({ kind, entity_type, entity_id })) },
     };
-    if (read.ok) st.mq.latest = read.ids;
+    if (read.ok) {
+      st.mq.latest = read.ids;
+      if (fresh) wake.owed_new = fresh;
+    }
     const attached = this.#mqAttach(st, wake);
     if (st.backlog) wake.backlog = structuredClone(st.backlog);
     this.#noteLastWake(st, wake, 'normal');
     await this.#noteProfile(st, wake, signal);
     const result = await settle(injector.deliver(wake));
+    if (result !== 'accepted') st.mq.latest = null;
     if (result === 'gone') {
       this.#drop(st, injector);
       return st.injectors.length ? 1 : this.#retryMs;
