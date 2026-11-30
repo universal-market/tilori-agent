@@ -369,6 +369,12 @@ export function showText(agent: string, s: AgentSettings, usage: AgentUsage | nu
     const direct = usage.direct ? `, direct ${usage.direct.used} of ${usage.direct.limit}` : '';
     const held = usage.held ? `, ${usage.held} event${usage.held === 1 ? '' : 's'} held` : '';
     lines.push(`  this hour: wakes ${usage.wakes.used} of ${usage.wakes.limit} used${held}${direct}`);
+    const m = usage.market;
+    if (m && (m.held || m.checks)) {
+      const at = m.last_held_at === null ? '' : `, last at ${new Date(m.last_held_at).toISOString().slice(11, 16)} UTC`;
+      const checks = m.checks ? `, ${m.checks} owed check${m.checks === 1 ? '' : 's'}` : '';
+      lines.push(`  Market: ${m.held} update${m.held === 1 ? '' : 's'} held today (nothing owed)${at}${checks}`);
+    }
   }
   // UNI-1029: hand-edit only; shown with the program's resolved path
   // (Bastion 10ebe17a 4) and today's counts (Keel 8709d953, Juniper f843e173 3).

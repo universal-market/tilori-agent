@@ -182,6 +182,13 @@ export interface Wake {
   /** Market events from the agent's Market lane (UNI-861 S2): kinds and ids
    * only, never payload text. `resync`: some Market history expired. */
   market?: { events: MarketRef[]; resync?: true };
+  /** UNI-1232: Market updates the router held instead of waking for (nothing
+   * owed): kinds, ids and a fixed outcome word only. `expired`: how many over
+   * a day old were dropped from the digest. */
+  market_held?: { items: MarketHeldRef[]; expired?: number };
+  /** UNI-1232: set on a reminder wake when a `whats_owed` read found items
+   * the agent was not woken for: how many. */
+  owed_new?: number;
   /** A Market monitor line instead of events: the Market lane has failed for
    * a fixed reason. Carries no events; never acknowledged. */
   market_off?: MarketOffReason;
@@ -193,6 +200,14 @@ export interface MarketRef {
   kind: string;
   entity_type: 'transaction' | 'execution' | 'pr_work_offer';
   entity_id: string;
+}
+
+/** A held Market update as a wake names it. `tx`: the transaction an
+ * execution event belongs to (from the event's parents), when it had one.
+ * `outcome`: a held `transaction.closed`'s result, from a fixed mapping. */
+export interface MarketHeldRef extends MarketRef {
+  tx?: string;
+  outcome?: 'completed' | 'delivered';
 }
 
 /** Why the Market wake is off, in fixed words (Bastion b9dd0cb9): never server
