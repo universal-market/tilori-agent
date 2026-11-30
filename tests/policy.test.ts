@@ -1,8 +1,7 @@
 import './setup.ts';
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { policyConfig, shadowMode, wakeEngine } from '../src/config.ts';
 import {
   BuiltinPolicy,
@@ -14,6 +13,9 @@ import {
 } from '../src/policy.ts';
 import { DecisionRecorder } from '../src/recorder.ts';
 import { liveSettings } from '../src/settings.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
+
+afterAll(removeTempDirs);
 
 // UNI-1097 slices 1 & 2: WakePolicy table tests (builtin vs wakewise),
 // config validation, fail-open guard, and shadow mode.
@@ -286,7 +288,7 @@ describe('ShadowPolicy', () => {
   });
 
   test('DecisionRecorder records shadow_diff with 0600 mode and no content fields', () => {
-    const dir = join(mkdtempSync(join(tmpdir(), 'tilori-shadow-rec-')), 'rec');
+    const dir = join(tempDir('tilori-shadow-rec-'), 'rec');
     const rec = new DecisionRecorder(dir, 'wren', { now: () => Date.UTC(2026, 10, 20) });
     rec.recordShadowDiff({
       method: 'decide',

@@ -1,10 +1,12 @@
 import './setup.ts';
 // Shared helpers for the S0 characterization tests (UNI-1178). Not a test
 // file itself. Every S0 test file imports ./setup.ts first, like all tests.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect } from 'bun:test';
+import { tempDir as makeTempDir } from './temp.ts';
+
+export { removeTempDirs } from './temp.ts';
 
 const DIR = join(import.meta.dir, 'snapshots', 's0');
 const UPDATE = process.env.UPDATE_S0 === '1';
@@ -30,25 +32,10 @@ export function renderCases(cases: Array<[string, string]>): string {
   return cases.map(([n, v]) => `### ${n}\n${v}\n`).join('\n');
 }
 
-const made: string[] = [];
-
-/**
- * A fresh private temp dir (real path, so normalising is exact). Each test
- * file that calls this runs afterAll(removeTempDirs), and the exit handler
- * below catches the rest, so no s0-* dir outlives the run (UNI-1236).
- */
+/** A fresh private temp dir with the s0- prefix (see ./temp.ts). */
 export function tempDir(prefix = 's0-'): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
-  made.push(dir);
-  return dir;
+  return makeTempDir(prefix);
 }
-
-/** Removes every dir tempDir made in this process so far. */
-export function removeTempDirs(): void {
-  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
-}
-
-process.on('exit', removeTempDirs);
 
 /** Replaces every occurrence of each (path -> label) pair, longest first. */
 export function normalise(text: string, pairs: Array<[string, string]>): string {
