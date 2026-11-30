@@ -641,7 +641,30 @@ describe('router over push', () => {
     for (const g of gaps.slice(1)) expect(g).toBeGreaterThanOrEqual(580);
   }, 10_000);
 
-  test('the catch-up wait is a minute, plus or minus a fifth, or the server\'s retry_after_ms when larger', () => {
+  test('retry_after_ms is honoured in the single-id fallback too', async () => {
+    const s = setupPush();
+    s.fake.legacy = true;
+    const done = s.start();
+    await until(() => s.fake.gateway.open === 1 && s.fake.polls.some((p) => !p.multi));
+    // The server now asks for a pause on every answer.
+    s.fake.retryAfterMs = 400;
+    const singles = () => s.fake.polls.filter((p) => !p.multi).length;
+    let n = singles();
+    s.fake.gateway.emit(s.fake.subs[0]!.id);
+    await until(() => singles() > n);
+    const at = Date.now();
+    n = singles();
+    // Frames keep coming, but the lane waits out the server's pause.
+    await until(() => {
+      s.fake.gateway.emit(s.fake.subs[0]!.id);
+      return singles() > n;
+    }, 3000);
+    expect(Date.now() - at).toBeGreaterThanOrEqual(350);
+    s.ac.abort();
+    await done;
+  });
+
+  test('the catch-up wait is a minute, plus or minus a fifth', () => {
     expect(PUSH_CATCHUP_MS).toBe(60_000);
     expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0.5)).toBe(60_000);
     expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0)).toBe(48_000);
@@ -651,8 +674,6 @@ describe('router over push', () => {
       expect(d).toBeGreaterThanOrEqual(48_000);
       expect(d).toBeLessThanOrEqual(72_000);
     }
-    expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0.5, 90_000)).toBe(90_000);
-    expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0.5, 5_000)).toBe(60_000);
   });
 
   test('a refused key does not start the catch-up polls', async () => {

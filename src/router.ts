@@ -52,17 +52,16 @@ import { DecisionRecorder } from './recorder.ts';
  * spin against the account's rate budget (Bastion). */
 export const PUSH_POLL_GAP_MS = 1_000;
 /** While push is down, each lane checks once with a zero-wait poll about
- * this often, plus or minus CATCHUP_JITTER, or later if the server's
- * `retry_after_ms` says so. */
+ * this often, plus or minus CATCHUP_JITTER. A larger `retry_after_ms` from
+ * the server is honoured by the pause after the poll that returned it. */
 export const PUSH_CATCHUP_MS = 60_000;
 export const PUSH_CATCHUP_JITTER = 0.2;
 
 /** The wait before the next catch-up poll: `baseMs` plus or minus
- * PUSH_CATCHUP_JITTER (`random` is 0..1), or the server's `retryAfterMs`
- * when that is larger. */
-export function catchUpDelayMs(baseMs: number, random: number, retryAfterMs = 0): number {
+ * PUSH_CATCHUP_JITTER (`random` is 0..1). */
+export function catchUpDelayMs(baseMs: number, random: number): number {
   const jitter = 1 + PUSH_CATCHUP_JITTER * (2 * random - 1);
-  return Math.max(Math.round(baseMs * jitter), retryAfterMs);
+  return Math.round(baseMs * jitter);
 }
 const RECENT_MS = 2 * 3600_000;
 /** Below this many posts left today, wakes say how many (UNI-393). */
@@ -480,8 +479,8 @@ function makeKick() {
 
 /**
  * One router per person per machine. For each local agent it holds that
- * agent's subscriptions (inbox + direct messages by default), long-polls
- * poll_events, and hands each batch to the injector registered for the agent.
+ * agent's subscriptions (inbox + direct messages by default), polls
+ * poll_events with no wait when a push frame or a catch-up says to, and hands each batch to the injector registered for the agent.
  * A batch is acknowledged on Tilori only after the injector reports
  * `accepted`; until then it stays pending server-side and is re-served.
  * An agent with a Market address also has a Market lane: one inbox
@@ -709,8 +708,8 @@ export class Router {
 
   /** The wait between catch-up polls while push is down: a minute, plus or
    * minus a fifth. */
-  #catchUpDelay(retryAfterMs = 0): number {
-    return catchUpDelayMs(this.#catchUpMs, this.#random(), retryAfterMs);
+  #catchUpDelay(): number {
+    return catchUpDelayMs(this.#catchUpMs, this.#random());
   }
 
   /** Reads get_my_profile at most once a minute, and writes `caps-` from it.
@@ -1037,7 +1036,7 @@ export class Router {
             signal?.removeEventListener('abort', end);
           }
         } finally {
-          // End the MCP sessions; a cancelled long poll leaves one open.
+          // End the MCP sessions; a cancelled poll can leave one open.
           st.recorder?.close();
           await Promise.all(this.#laneList(st).map((lane) => lane.client.close()));
         }
@@ -1251,8 +1250,9 @@ export class Router {
         }
         failures = 0;
         // While push is down this was a catch-up: the next is due in about a
-        // minute, or later if the server asked.
-        if (push.lostAt) push.catchUpAt = Date.now() + this.#catchUpDelay(res.retryAfterMs);
+        // minute. A larger retry_after_ms is the pause below, which this
+        // lane takes before it can poll again.
+        if (push.lostAt) push.catchUpAt = Date.now() + this.#catchUpDelay();
         let got = false;
         for (const d of res.deliveries) if (await this.#admit(st, lane, d, pending, signal)) got = true;
         if (got) this.#wake(st);
@@ -1285,7 +1285,8 @@ export class Router {
           return;
         }
         if (res.retryAfterMs) {
-          // Over the server's waiter budget: pause as asked.
+          // The server asked this lane to wait (a catch-up while push is
+          // down, or a rate limit): pause as asked, frames or not.
           await sleep(res.retryAfterMs, signal);
         } else if (got) {
           // Give the handoff a moment to acknowledge, so the next poll can
@@ -1294,6 +1295,8 @@ export class Router {
         }
       } catch (cause) {
         if (signal.aborted) return;
+        // A failed poll answered nothing: a live stream isn't "watched".
+        push.answered = false;
         const msg = errText(cause);
         if (gone(msg)) {
           this.#log(`[${handle}] a ${tilori ? '' : 'Market '}subscription is gone; re-subscribing`);
