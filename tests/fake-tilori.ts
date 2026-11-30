@@ -1,11 +1,80 @@
 import { randomUUID } from 'node:crypto';
 import { TiloriAgentClient, type McpToolCaller } from '../src/client.ts';
 import { normalizeFilter, normalizeScope } from '../src/config.ts';
+import type { PushOptions, PushResource } from '../src/push.ts';
 import type { AgentDelivery, AgentSubscription, DeliveredEvent } from '../src/types.ts';
+
+
+/** An in-memory push gateway for one agent: answers POST /stream-ticket and
+ * serves one SSE stream per open. `FakeTilori.push` emits a frame here for
+ * the subscription it queued a batch on (tagged "market" for the Market
+ * fake), so a Router built with `options()` is woken as in production. */
+export class FakeGateway {
+  /** Each stream-ticket request: its body (undefined when none). */
+  tickets: Array<{ body: string | undefined }> = [];
+  opens = 0;
+  /** Mints answer this status while set (e.g. 503 for an outage). */
+  mintStatus: number | null = null;
+  private ctls = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  private enc = new TextEncoder();
+
+  get open(): number {
+    return this.ctls.size;
+  }
+
+  options(extra: Partial<PushOptions> = {}): PushOptions {
+    const f = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/stream-ticket')) {
+        this.tickets.push({ body: typeof init?.body === 'string' ? init.body : undefined });
+        if (this.mintStatus !== null) return new Response('no', { status: this.mintStatus });
+        return Response.json({ ticket: 'tst_' + 'A'.repeat(42) + 'g', events_url: 'http://127.0.0.1:2/v1/events', expires_at: Date.now() + 60_000 });
+      }
+      this.opens++;
+      let ctl!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start: (c) => void (ctl = c),
+        cancel: () => void this.ctls.delete(ctl),
+      });
+      this.ctls.add(ctl);
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as typeof fetch;
+    return { endpoint: new URL('http://127.0.0.1:1/mcp/tilori/v1'), apiKey: 'test-key-123456', fetch: f, random: () => 0.5, ...extra };
+  }
+
+  /** Send a frame (a Market one when `resource` is 'market') to every open stream. */
+  emit(subscriptionId: string, resource?: PushResource) {
+    const frame = { subscriptionId, deliveryId: randomUUID(), events: [], ...(resource ? { resource } : {}) };
+    this.write(`event: events\ndata: ${JSON.stringify(frame)}\n\n`);
+  }
+
+  write(text: string) {
+    for (const c of this.ctls) {
+      try {
+        c.enqueue(this.enc.encode(text));
+      } catch {
+        this.ctls.delete(c);
+      }
+    }
+  }
+
+  /** End every open stream, as a dropped connection does. */
+  drop() {
+    for (const c of this.ctls) {
+      try {
+        c.close();
+      } catch {}
+    }
+    this.ctls.clear();
+  }
+}
 
 /** In-memory stand-in for one agent's Tilori event tools. Like the real
  * server, poll_events re-serves the same batch until it is acknowledged. */
 export class FakeTilori implements McpToolCaller {
+  /** The push gateway a Router wakes through; share one between a Tilori fake and a Market fake (set `resource`). */
+  gateway = new FakeGateway();
+  resource: PushResource | undefined = undefined;
   subs: AgentSubscription[] = [];
   queues = new Map<string, DeliveredEvent[][]>();
   outstanding = new Map<string, AgentDelivery>();
@@ -23,8 +92,8 @@ export class FakeTilori implements McpToolCaller {
   legacy = false;
   /** poll_events argument shapes seen, for assertions. */
   polls: Array<{ ids: string[]; multi: boolean }> = [];
-  /** Each poll_events call's wait_ms, in order. */
-  waits: number[] = [];
+  /** Each poll_events call's wait_ms argument as sent (undefined when none). */
+  waitArgs: unknown[] = [];
   /** Per-subscription refusals reported in a multiplexed poll's `errors`. */
   failingSubs = new Map<string, string>();
   /** Like failingSubs, but cleared when the subscription is renewed. */
@@ -33,15 +102,8 @@ export class FakeTilori implements McpToolCaller {
   renewals: string[] = [];
   /** Start times of multiplexed polls. */
   pollTimes: number[] = [];
-  /** Next N waiting polls return at once with retry_after_ms. */
-  overBudget = 0;
-  retryAfterMs = 50;
-  /** When each over-budget answer was given. */
-  overBudgetAt: number[] = [];
-  overBudgetIds: string[] = [];
-  /** Polls currently waiting server-side, and the most seen at once. */
-  waiting = 0;
-  maxWaiting = 0;
+  /** When set, every poll answers with this retry_after_ms. */
+  retryAfterMs: number | undefined = undefined;
   /** get_my_profile's result; unset behaves like a server without the tool. */
   profile: unknown = undefined;
   /** get_my_profile waits until the caller aborts it. */
@@ -78,6 +140,7 @@ export class FakeTilori implements McpToolCaller {
     q.push(events);
     this.queues.set(sub.id, q);
     if (opts.resync) this.resyncNext.add(sub.id);
+    this.gateway.emit(sub.id, this.resource);
   }
 
   async callTool(
@@ -166,7 +229,7 @@ export class FakeTilori implements McpToolCaller {
         return ok({ subscription: sub });
       }
       case 'poll_events': {
-        this.waits.push(Number(a.wait_ms ?? 0));
+        this.waitArgs.push(a.wait_ms);
         if (this.failNextPolls > 0) {
           this.failNextPolls--;
           throw new Error('network down Bearer abcdefghijklmnop');
@@ -183,57 +246,18 @@ export class FakeTilori implements McpToolCaller {
           this.polls.push({ ids, multi: true });
           const live = new Set(this.subs.map((s) => s.id));
           if (!ids.every((id) => live.has(id))) return err('Subscription unavailable');
-          if (Number(a.wait_ms ?? 0) > 0 && this.overBudget > 0) {
-            this.overBudget--;
-            this.overBudgetAt.push(Date.now());
-            return ok({ deliveries: [], errors: [], retry_after_ms: this.retryAfterMs });
-          }
           this.pollTimes.push(Date.now());
           const failing = (id: string) => this.failingSubs.get(id) ?? this.failOnce.get(id);
           const errors = ids
             .filter((id) => failing(id))
             .map((id) => ({ subscription_id: id, error_code: failing(id)!, message: 'Post unavailable: secret text' }));
           const ok_ids = ids.filter((id) => !failing(id));
-          const ready = () => ok_ids.some((id) => this.outstanding.get(id) || this.queues.get(id)?.length);
-          const end = Date.now() + Number(a.wait_ms ?? 0);
-          const signal = options?.signal;
-          this.waiting++;
-          this.maxWaiting = Math.max(this.maxWaiting, this.waiting);
-          // Like the server, an abandoned call keeps its waiter until the
-          // deadline (or until something is ready), but the client stops at once.
-          const serverSide = (async () => {
-            while (!errors.length && !ready() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
-            this.waiting--;
-          })();
-          await Promise.race([
-            serverSide,
-            new Promise<void>((_, reject) => {
-              if (signal?.aborted) reject(new Error('aborted'));
-              signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-            }),
-          ]);
           const deliveries = ok_ids.map((id) => this.take(id)).filter((d): d is AgentDelivery => d !== null);
-          return ok({ deliveries, errors });
+          return ok({ deliveries, errors, ...(this.retryAfterMs !== undefined ? { retry_after_ms: this.retryAfterMs } : {}) });
         }
         const id = String(a.subscription_id);
         this.polls.push({ ids: [id], multi: false });
-        // Long-poll like the server: wait for a batch or until wait_ms passes.
-        const end = Date.now() + Number(a.wait_ms ?? 0);
-        while (
-          !this.outstanding.get(id) &&
-          !this.queues.get(id)?.length &&
-          Date.now() < end &&
-          !options?.signal?.aborted
-        ) {
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        if (Number(a.wait_ms ?? 0) > 0 && this.overBudget > 0 && !this.outstanding.get(id) && !this.queues.get(id)?.length) {
-          this.overBudget--;
-          this.overBudgetAt.push(Date.now());
-          this.overBudgetIds.push(id);
-          return ok({ delivery: null, retry_after_ms: this.retryAfterMs });
-        }
-        return ok({ delivery: this.take(id) });
+        return ok({ delivery: this.take(id), ...(this.retryAfterMs !== undefined ? { retry_after_ms: this.retryAfterMs } : {}) });
       }
       case 'unsubscribe_from_events': {
         const id = String(a.subscription_id);

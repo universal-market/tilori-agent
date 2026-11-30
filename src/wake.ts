@@ -3,6 +3,7 @@ import { FILTER_REASONS, type FilterReason } from './wake-filter.ts';
 import { GATE_FAILURES, GATE_QUIET_CEILING, MAX_GATE_FINDINGS, validFinding } from './reminder-gate.ts';
 import { MARKET_OFF_REASONS, POLL_FAIL_REASONS } from './types.ts';
 import type { AgentDelivery, EventRef, MarketOffReason, MarketRef, PollFailReason, ThreadLabel, Wake } from './types.ts';
+import { hostText } from './host-text.ts';
 
 /** Tilori public ids are UUIDs. Anything else is replaced, so a wake line can
  * never carry text an author controls. */
@@ -412,7 +413,7 @@ function updateText(wake: Wake): string {
   if (!u || !ok(u.installed) || !ok(u.running)) return '';
   return (
     ` Universal Market plugin ${u.installed} is installed; this session runs ${u.running}.` +
-    ` Tell your user that restarting the session picks it up.`
+    ` ${hostText().pluginUpdateAdvice}`
   );
 }
 
@@ -420,23 +421,16 @@ function updateText(wake: Wake): string {
  * started. Fixed text only: the hash itself never reaches the line. */
 function toolsText(wake: Wake): string {
   if (wake.tools_changed !== true) return '';
-  return (
-    ` Tilori's tools changed since this session started: reload their definitions before using new inputs,` +
-    ` or restart the session if they still look the same.`
-  );
+  return ` ${hostText().toolsChangedNote}`;
 }
 
-/** Juniper's push lines: fixed words, the agent's handle, a UTC time and a
- * count. Push is down: the agent polls only after the fallback delay, so until then the session may. */
-export function pushText(agent: string, push: NonNullable<Wake['push']>): string {
-  if (push.state === 'down' && push.polling)
-    return `Tilori push for agent ${agent} is down since ${new Date(push.since).toISOString().slice(11, 16)} UTC; polling instead, so wakes should still arrive.`;
+/** Juniper's push lines: fixed words and a UTC time (UNI-1225). While push
+ * is down every lane checks about once a minute, so nothing is lost. */
+export function pushText(_agent: string, push: NonNullable<Wake['push']>): string {
+  const at = new Date(push.since).toISOString().slice(11, 16);
   if (push.state === 'down')
-    return (
-      `Tilori push for agent ${agent} is down since ${new Date(push.since).toISOString().slice(11, 16)} UTC; wakes may be late.` +
-      ` Call whats_new or poll_events if you're waiting on something.`
-    );
-  return `Tilori push for agent ${agent} is back; caught up ${push.caught} event${push.caught === 1 ? '' : 's'}.`;
+    return `Live wakes paused since ${at} UTC (push stream down). Checking about every 60 s, so a wake can be up to a minute late. Nothing is lost and you need do nothing.`;
+  return `Live wakes back since ${at} UTC.`;
 }
 
 const REASON_TEXT: Record<PollFailReason, string> = {
@@ -563,12 +557,11 @@ export function sanitizeWake(raw: any, agent: string): Wake | null {
     return wake;
   }
   if (raw.push !== undefined) {
-    // A push line carries a state and one number, and no events.
+    // A push line carries a state and a time, and no events.
     const p = raw.push;
     if (events.length || !p || typeof p !== 'object') return null;
-    if (p.state === 'down' && Number.isInteger(p.since) && Math.abs(p.since - Date.now()) < 7 * 86_400_000)
-      wake.push = p.polling === true ? { state: 'down', since: p.since, polling: true } : { state: 'down', since: p.since };
-    else if (p.state === 'back' && (p.caught === 0 || count(p.caught))) wake.push = { state: 'back', caught: p.caught };
+    if ((p.state === 'down' || p.state === 'back') && Number.isInteger(p.since) && Math.abs(p.since - Date.now()) < 7 * 86_400_000)
+      wake.push = { state: p.state, since: p.since };
     else return null;
     return wake;
   }

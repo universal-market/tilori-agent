@@ -137,20 +137,20 @@ describe('router socket per home', () => {
       return box;
     };
     try {
-      const routerA = Bun.spawn(['bun', cli, 'router', '--wait-ms', '50'], { env: envFor(a), stdout: 'ignore', stderr: 'pipe' });
+      const routerA = Bun.spawn(['bun', cli, 'router'], { env: envFor(a), stdout: 'ignore', stderr: 'pipe' });
       spawned.push(routerA);
       await until(() => existsSync(join(a, 'run', 'router.sock')), 8000);
       expect(existsSync(join(runtime, 'tilori', 'router.sock'))).toBe(false);
 
       // Home B has no router: its watcher must poll directly, not join A's.
-      const watchB = Bun.spawn(['bun', cli, 'watch', '--notify-lines', '--wait-ms', '50'], { env: envFor(b), stdout: 'ignore', stderr: 'pipe' });
+      const watchB = Bun.spawn(['bun', cli, 'watch', '--notify-lines'], { env: envFor(b), stdout: 'ignore', stderr: 'pipe' });
       spawned.push(watchB);
       const errB = errOf(watchB);
       await until(() => errB.text.includes('watching Tilori directly'), 8000);
       expect(errB.text).not.toContain('attached to router');
 
       // Home A's watcher does attach to A's router.
-      const watchA = Bun.spawn(['bun', cli, 'watch', '--notify-lines', '--wait-ms', '50'], { env: envFor(a), stdout: 'ignore', stderr: 'pipe' });
+      const watchA = Bun.spawn(['bun', cli, 'watch', '--notify-lines'], { env: envFor(a), stdout: 'ignore', stderr: 'pipe' });
       spawned.push(watchA);
       const errA = errOf(watchA);
       await until(() => errA.text.includes('attached to router'), 8000);

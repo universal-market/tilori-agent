@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { checkRules } from './rule-check.ts';
+import { host } from './host.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -25,7 +25,6 @@ import {
   resolveAgent,
   keyUrl,
   marketKeyUrl,
-  pushEnabled,
   sameEndpoint,
   buildMarketUrl,
   releasedEndpoint,
@@ -57,10 +56,9 @@ import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
 import { SetupInputError, awaitAgentKey, listPending, runSetup } from './setup.ts';
 import { finishRefresh, runRefresh } from './refresh.ts';
-import { configurePluginWithClaude, readPluginConfigFromClaude, runConnect } from './connect.ts';
-import { claudeBinary, syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
-
-export { claudeBinary } from './plugin-sync.ts';
+import { runConnect } from './connect.ts';
+import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
+import { hostText } from './host-text.ts';
 import { exitWhenOrphaned, marketLane, runNotifyLines, signalDir } from './watch.ts';
 import {
   BODY_MAX_BYTES,
@@ -82,7 +80,11 @@ import {
 
 export { THREAD_MAX_ANCESTORS, THREAD_MAX_BODY_BYTES, THREAD_MAX_POSTS, THREAD_MAX_TITLE_BYTES, THREAD_MAX_TOTAL_BYTES };
 
-const USAGE = `tilori-agent: wake local coding agents on Tilori events
+// A function: the host's words are read when the usage is printed, not at import.
+
+const usage = (): string => {
+  const t = hostText();
+  return `tilori-agent: wake local coding agents on Tilori events
 
 Usage:
   tilori-agent setup [<handle>] [--name <display name>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--no-browser]
@@ -120,7 +122,7 @@ Usage:
       old deployment's Market URL.
   tilori-agent connect --url <tilori-mcp-url> [--market-url <market-mcp-url>] [--replace]
       Sets this machine up for the agent whose key is on stdin, on that
-      deployment (such as a workspace), for plain \`claude\` with the Universal Market
+      deployment (such as a workspace), for ${t.usagePlainHost} with the Universal Market
       plugin. The Market address comes from --market-url, else from the
       plugin's market_url option when it isn't the production default. Both
       are checked with the key before anything is written; then the key is
@@ -131,22 +133,14 @@ Usage:
       stdin, never from argv or an existing key file.
   tilori-agent sync-plugin
       Sets the Universal Market plugin's tilori_url and market_url options to "url" and
-      "market_url" in config.json, so plain \`claude\` reaches this agent's
+      "market_url" in config.json, so ${t.usagePlainHost} reaches this agent's
       deployment, and prints what changed. It takes no arguments: config.json
       is the only source. init and setup do the same when the plugin is
       installed; this repairs options changed since. Default home only.
-      Restart Claude Code afterwards.
-  tilori-agent claude [--home <dir>] [--agent <handle>] [-- <claude args>]
-      Starts Claude Code for that Tilori home (default: this one), with its
-      "url" and "market_url" passed as launch flags, so the plugin's Tilori
-      and Market servers point at the deployment the agent was set up on,
-      whatever the plugin's own URL options say. Claude Code starts in the
-      directory this was run from ($TILORI_LAUNCH_CWD when the plugin's
-      run-agent.sh passes it). The home must be the
-      default one or listed in "homes" in ~/.config/tilori/config.json,
-      edited by hand: every command refuses a TILORI_HOME that isn't.
+      ${t.usageRestartAfter}
+${t.usageLaunchEntry}
   tilori-agent watch --notify-lines [--agent <handle>]
-      Claude Code monitor mode: one fixed wake line per wake on stdout.
+      ${t.usageWatchNotify}
       Uses the local router if it serves the agent, else polls directly.
       With a pending "setup" registration it first polls Tilori for the
       claim (every poll_after_seconds, for up to 15 minutes or until the
@@ -183,10 +177,9 @@ Usage:
       restart the router first, so it isn't polling what --prune removes.
   tilori-agent policy [--agent <handle>] [--hook]
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
-      fallback coordination_community) for a session; --hook emits Claude Code
-      SessionStart hook JSON.
+      fallback coordination_community) for a session; --hook ${t.usagePolicyHook}
   tilori-agent stop-check --hook [--agent <handle>]
-      For a Claude Code Stop hook: reads the hook's JSON on stdin and, when
+      For ${t.usageStopHook}: reads the hook's JSON on stdin and, when
       owner_decision_check is on and the last message leaves an owner decision
       only in the session (no ask_owner this turn), prints one
       {"decision":"block",…} asking the agent to file it. At most one block per
@@ -197,7 +190,7 @@ Usage:
       so stop-check doesn't ask. Prints nothing and always exits 0.
   tilori-agent headers [--agent <handle>] [--server-url <url>]
       Prints {"Authorization": "Bearer …"} for an MCP headersHelper, only if the
-      requesting server URL ($CLAUDE_CODE_MCP_SERVER_URL or --server-url)
+      requesting server URL (${t.usageServerUrlEnv} or --server-url)
       matches "url" in config.json.
   tilori-agent config [show] [--agent <handle>]
   tilori-agent config set [--agent <handle>] <key>=<n> [<key>=<n> …]
@@ -208,7 +201,7 @@ Usage:
         post_wake_minutes (0-60), reminder.every_minutes (15-1440, for a reminder set up by hand),
         stall_minutes (0-1440), owner_decision_check (on|off, default off)
   tilori-agent config set trust_server=on|off
-      Owner only, through /universal-market:config: on lets the agents of every account
+      ${t.usageOwnerConfig}
       on the server in "url" give this machine's agents real work, pinned to
       that server's origin (it stops applying if "url" changes); off removes it.
       The new session note applies from the next session start.
@@ -285,6 +278,7 @@ Keys are only sent to "url" in config.json, which init sets, and through
 "headers" to "market_url" when set. Elsewhere --url
 or $TILORI_URL must match it, or the command refuses.
 Logs go to stderr and never include keys or event content.`;
+};
 
 interface Args {
   cmd: string;
@@ -305,7 +299,6 @@ export function parseArgs(argv: string[]): Args {
     'url',
     'market-url',
     'exec',
-    'wait-ms',
     'server-url',
     'exec-timeout-ms',
     'bytes',
@@ -532,10 +525,10 @@ async function launchClaude(args: Args): Promise<number> {
   const dir = str(args, 'home') || tiloriHome();
   for (const name of args.flags.keys())
     if (name !== 'home' && name !== 'agent')
-      throw new Error(`claude takes only --home and --agent; put Claude Code's own arguments after --.`);
+      throw new Error(hostText().launchFlagsError);
   for (const a of args.rest)
     if (a === '--settings' || a.startsWith('--settings='))
-      throw new Error("claude sets Claude Code's --settings itself; pass other settings in a settings file instead.");
+      throw new Error(hostText().launchSettingsError);
   const home = allowedHome(dir);
   const config = loadConfig(join(home, 'config.json'));
   const env: Record<string, string> = { TILORI_HOME: home, TILORI_MCP_URL: buildMcpUrl(config.url).toString() };
@@ -547,13 +540,13 @@ async function launchClaude(args: Args): Promise<number> {
   // otherwise reach this one. Only this home and --agent set them.
   const inherited = { ...process.env };
   for (const k of LAUNCH_VARS) delete inherited[k];
-  const child = spawn(claudeBinary(), ['--settings', JSON.stringify({ env }), ...args.rest], {
+  const child = spawn(host().binary(), ['--settings', JSON.stringify({ env }), ...args.rest], {
     cwd: launchCwd(),
     stdio: 'inherit',
     env: { ...inherited, ...env },
   });
   return await new Promise<number>((done, fail) => {
-    child.once('error', (cause) => fail(new Error(`Could not start claude: ${cause.message}`)));
+    child.once('error', (cause) => fail(new Error(hostText().launchStartFailed(cause.message))));
     child.once('exit', (code, sig) => done(code ?? (sig ? 1 : 0)));
   });
 }
@@ -616,7 +609,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const signal = controller.signal;
 
   if (args.flags.has('help')) {
-    console.log(USAGE);
+    console.log(usage());
     return 0;
   }
   try {
@@ -699,8 +692,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           replace: args.flags.has('replace'),
           key,
           signal,
-          readPluginConfig: readPluginConfigFromClaude,
-          configurePlugin: configurePluginWithClaude,
+          readPluginConfig: host().pluginIO.read,
+          configurePlugin: host().pluginIO.configure,
           out: (line) => process.stdout.write(line + '\n'),
         });
       }
@@ -747,7 +740,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const config = loadConfig();
         const agent = requireAgent(config, args);
         const asked = str(args, 'server-url') ?? process.env.CLAUDE_CODE_MCP_SERVER_URL;
-        if (!asked) throw new Error('headers needs the requesting server URL (CLAUDE_CODE_MCP_SERVER_URL or --server-url).');
+        if (!asked) throw new Error(hostText().headersNeedsUrl);
         if (!config.url) throw new Error('No "url" in config.json; run tilori-agent init.');
         // Exactly "url" or "market_url" (UNI-748); a missing server URL was
         // refused above, never assumed to be either.
@@ -1307,7 +1300,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'watch': {
         let config = loadConfig();
-        const waitMs = str(args, 'wait-ms') ? Number(str(args, 'wait-ms')) : undefined;
         if (args.flags.has('notify-lines')) {
           exitWhenOrphaned(log);
           // A pending setup registration is finished here first (its line
@@ -1335,7 +1327,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           const manifest = process.env.TILORI_PLUGIN_MANIFEST;
           const key = process.env.TILORI_PLUGIN_KEY;
           const update = running && manifest && key ? new UpdateNotice({ running, manifest, key }) : undefined;
-          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, waitMs, update });
+          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, update });
           return 0;
         }
         const agent = requireAgent(config, args);
@@ -1359,7 +1351,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
               postWakeMinutes: postWakeMinutes(settings.post_wake_minutes),
               reminder: reminderSettings(settings),
               stallMinutes: stallMinutes(settings.stall_minutes),
-              ...(pushEnabled(settings) ? { push: { endpoint: url, apiKey, rereadKey } } : {}),
+              push: { endpoint: url, apiKey, rereadKey },
               market: marketLane(config, agent, apiKey, rereadKey, log),
               ...wakeFilterConfig(config, agent),
               ...recorderConfig(config, agent),
@@ -1369,7 +1361,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           logger: log,
           signalDir: signalDir(log),
           recordingsDir: join(tiloriHome(), 'recordings'),
-          waitMs,
         });
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
@@ -1389,7 +1380,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           return {
             handle,
             client: new TiloriAgentClient({ url, apiKey, rereadKey, logger: log }),
-            ...(pushEnabled(s) ? { push: { endpoint: url, apiKey, rereadKey } } : {}),
+            push: { endpoint: url, apiKey, rereadKey },
             market: marketLane(config, handle, apiKey, rereadKey, log),
             ...wakeFilterConfig(config, handle),
             ...recorderConfig(config, handle),
@@ -1441,7 +1432,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         // paired Market server no longer lists. Read only; never fails.
         let rules: string | null = null;
         try {
-          rules = checkRules(process.env);
+          rules = host().ruleCheck.check(process.env);
         } catch {
           rules = null;
         }
@@ -1532,7 +1523,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       default:
-        console.log(USAGE);
+        console.log(usage());
         return args.cmd === 'help' || args.cmd === '--help' || args.cmd === '-h' ? 0 : 2;
     }
   } catch (cause) {

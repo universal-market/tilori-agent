@@ -218,9 +218,9 @@ function routerWith(stall: number) {
   const fake = new FakeTilori();
   const logs: string[] = [];
   const router = new Router({
-    agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({}), stallMinutes: stall }],
+    agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({}), stallMinutes: stall }],
     logger: (m) => logs.push(m),
-    waitMs: 10,
+    pushPollGapMs: 0,
     retryMs: 10,
     coalesceMs: 0,
     plainHoldMs: 0,
@@ -277,8 +277,8 @@ describe('router status files and the direct tag', () => {
   function run(signalDir?: string, subscriptions = desiredSubscriptions({ subscriptions: [{ scope: { type: 'posts' } }] })) {
     const fake = new FakeTilori();
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
@@ -306,8 +306,8 @@ describe('router status files and the direct tag', () => {
   test('a long pause on broad-only subscriptions keeps status "watched" (Iris)', async () => {
     const fake = new FakeTilori();
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({ inbox: false, direct_messages: false, subscriptions: [{ scope: { type: 'posts' } }] }) }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({ inbox: false, direct_messages: false, subscriptions: [{ scope: { type: 'posts' } }] }) }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
@@ -336,9 +336,9 @@ describe('router status files and the direct tag', () => {
     const fake = new FakeTilori();
     const logs: string[] = [];
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({}) }],
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({}) }],
       logger: (m) => logs.push(m),
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
@@ -352,7 +352,12 @@ describe('router status files and the direct tag', () => {
     })();
     const ac = new AbortController();
     const done = router.run(ac.signal);
-    await until(() => logs.some((l) => l.includes('dropping subscription')));
+    await until(() => fake.subs.length >= 1);
+    // Push-only: a poll needs a frame. The first error re-subscribes, the second drops.
+    await until(() => {
+      fake.gateway.emit(fake.subs[0]!.id);
+      return logs.some((l) => l.includes('dropping subscription'));
+    });
     expect(watchSignal('wren', dir).watching).toBeNull();
     expect(watchSignal('wren', dir).attempting).not.toBeNull();
     ac.abort();
@@ -414,9 +419,9 @@ describe('poll failure lines', () => {
     const fake = new FakeTilori();
     const logs: string[] = [];
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({}), stallMinutes: stall }],
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({}), stallMinutes: stall }],
       logger: (m) => logs.push(m),
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
@@ -434,6 +439,10 @@ describe('poll failure lines', () => {
     const { fake, logs, inj, ac, done } = failing(10);
     await until(() => fake.subs.length === 2);
     fake.failNextPolls = 2;
+    for (let i = 0; i < 3; i++) {
+      fake.gateway.emit(fake.subs[0]!.id);
+      await Bun.sleep(40);
+    }
     await until(() => inj.wakes.some((w) => w.polls?.state === 'ok'));
     const lines = inj.wakes.filter((w) => w.polls);
     expect(lines.map((w) => w.polls!.state)).toEqual(['failing', 'ok']);
@@ -462,9 +471,9 @@ describe('poll failure lines', () => {
     const logs: string[] = [];
     const dir = mkdtempSync(join(tmpdir(), 'ta-761-'));
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({}), stallMinutes: 10 }],
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({}), stallMinutes: 10 }],
       logger: (m) => logs.push(m),
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
@@ -510,6 +519,7 @@ describe('poll failure lines', () => {
     const { fake, logs, inj, ac, done } = failing(0);
     await until(() => fake.subs.length === 2);
     fake.failNextPolls = 1;
+    fake.gateway.emit(fake.subs[0]!.id);
     await until(() => logs.some((l) => l.includes('Tilori error')));
     fake.push('inbox', [mention()]);
     await until(() => inj.wakes.length === 1);

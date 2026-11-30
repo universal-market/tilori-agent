@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { activityDir, stallMinutes } from './activity.ts';
 import { TiloriAgentClient } from './client.ts';
-import { pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, pushEnabled, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
+import { pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir, readKey, tiloriHome } from './keys.ts';
@@ -17,7 +17,6 @@ export interface NotifyLinesOptions {
   signal?: AbortSignal;
   logger?: (m: string) => void;
   injector?: Injector;
-  waitMs?: number;
   /** How often direct mode checks for a router to attach to (default 15 s). */
   routerCheckMs?: number;
   /** Says once when a newer plugin is installed than this session runs. */
@@ -100,7 +99,7 @@ export function directRouter(opts: NotifyLinesOptions): Router {
         postWakeMinutes: postWakeMinutes(settings.post_wake_minutes),
         reminder: reminderSettings(settings),
         stallMinutes: stallMinutes(settings.stall_minutes),
-        ...(pushEnabled(settings) ? { push: { endpoint: url, apiKey, rereadKey } } : {}),
+        push: { endpoint: url, apiKey, rereadKey },
         market: marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger),
         ...wakeFilterConfig(opts.config, opts.agent),
         // Same as the `router` command (cli.ts): without these, direct mode
@@ -110,7 +109,6 @@ export function directRouter(opts: NotifyLinesOptions): Router {
       },
     ],
     logger: opts.logger,
-    waitMs: opts.waitMs,
     signalDir: signalDir(opts.logger),
     recordingsDir: join(tiloriHome(), 'recordings'),
   });

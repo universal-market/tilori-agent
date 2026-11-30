@@ -77,14 +77,14 @@ function setup(filter: WakeFilter, opts: { trustedOwners?: string[]; signalDir?:
     agents: [
       {
         handle: 'wren',
-        client: fake.client(),
+        client: fake.client(), push: fake.gateway.options(),
         subscriptions: desiredSubscriptions({ subscriptions: [{ scope: { type: 'posts' } }] }),
         wakeFilter: filter,
         trustedOwners: opts.trustedOwners ?? [],
       },
     ],
     logger: (m) => logs.push(m),
-    waitMs: 10,
+    pushPollGapMs: 0,
     retryMs: 10,
     coalesceMs: 0,
     plainHoldMs: 0,

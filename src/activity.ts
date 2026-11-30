@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { socketPath } from './ipc.ts';
 import { HANDLE_RE, validateHandle } from './keys.ts';
 import type { PushState, PushStatus } from './push.ts';
+import { hostText } from './host-text.ts';
 
 /**
  * Whether a session is stuck on a prompt (S1). The host plugin's hooks touch
@@ -285,8 +286,6 @@ export function ago(ms: number, now = Date.now()): string {
   return `${now - ms < 60_000 ? 'just now' : `${span(now - ms)} ago`} (${at(ms, now)})`;
 }
 
-const START_IT =
-  'nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with whats_new.';
 const CHECK = "check the agent's key and network (the tilori-agent log says which).";
 const FAILING = `a monitor or router is running, but its polls are failing; ${CHECK}`;
 
@@ -307,7 +306,7 @@ export function statusLine(
   if (chip && opts.push!.state !== 'live')
     return opts.push!.state === 'refused'
       ? `${handle}: ${chip}: Tilori refused the agent's key for push; ${CHECK}`
-      : `${handle}: ${chip}; wakes may be late until it's back. Nothing polls meanwhile: call whats_new or poll_events yourself if you're waiting on something.`;
+      : `${handle}: ${chip}; wakes may be up to a minute late until it's back. The router checks about every 60 s meanwhile and nothing is lost.`;
   // A watcher whose key is refused retries once a minute (UNI-761): while
   // that's fresh and newer than its last good poll, say so, not "never watched".
   const refusedAt = watch.rejected ?? null;
@@ -320,10 +319,10 @@ export function statusLine(
     // success yet may just be starting.
     return failing
       ? `${handle}: never watched on this machine: a monitor or router is polling, but no poll has succeeded yet; if this lasts more than a minute, ${CHECK}`
-      : `${handle}: never watched on this machine: ${START_IT}`;
+      : `${handle}: never watched on this machine: ${hostText().startItAdvice}`;
   }
   if (now - watch.watching >= WATCHED_MS) {
-    const why = failing && watch.attempting! > watch.watching ? FAILING : START_IT;
+    const why = failing && watch.attempting! > watch.watching ? FAILING : hostText().startItAdvice;
     return `${handle}: not watched for ${span(now - watch.watching)} (since ${at(watch.watching, now)}): ${why}`;
   }
   let wake = 'no wakes yet';

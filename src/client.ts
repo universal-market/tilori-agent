@@ -6,7 +6,6 @@ import { VERSION } from './version.ts';
 import { TOOLS_HASH } from './wake.ts';
 import type { AgentDelivery, AgentSubscription, PollError, SubscriptionSpec } from './types.ts';
 
-export const MAX_POLL_WAIT_MS = 25_000;
 /** Most subscriptions one multiplexed poll_events call may list. */
 export const MAX_POLL_SUBSCRIPTIONS = 8;
 /** Upper bound on a server-suggested pause, so a bad value cannot stall us. */
@@ -553,32 +552,30 @@ export class TiloriAgentClient {
     return out;
   }
 
-  async poll(subscriptionId: string, waitMs = 0, signal?: AbortSignal): Promise<AgentDelivery | null> {
-    return (await this.pollOne(subscriptionId, waitMs, signal)).delivery;
+  async poll(subscriptionId: string, signal?: AbortSignal): Promise<AgentDelivery | null> {
+    return (await this.pollOne(subscriptionId, signal)).delivery;
   }
 
-  /** Single-id poll_events, with the server's `retry_after_ms`. */
-  async pollOne(subscriptionId: string, waitMs = 0, signal?: AbortSignal): Promise<PollResult> {
-    const wait = Math.min(Math.max(0, Math.floor(waitMs)), MAX_POLL_WAIT_MS);
+  /** Single-id poll_events (never waits), with the server's `retry_after_ms`. */
+  async pollOne(subscriptionId: string, signal?: AbortSignal): Promise<PollResult> {
     const res = await this.call<{ delivery?: AgentDelivery | null; retry_after_ms?: unknown }>(
       'poll_events',
-      { subscription_id: subscriptionId, wait_ms: wait },
-      { signal, timeout: wait + 15_000 },
+      { subscription_id: subscriptionId },
+      { signal, timeout: 15_000 },
     );
     return { delivery: res?.delivery ?? null, retryAfterMs: retryAfter(res?.retry_after_ms) };
   }
 
   /** One poll_events call over several of the agent's subscriptions (UNI-380).
    * Throws MultiPollUnsupported when the server predates `subscription_ids`. */
-  async pollMany(subscriptionIds: string[], waitMs = 0, signal?: AbortSignal): Promise<MultiPollResult> {
+  async pollMany(subscriptionIds: string[], signal?: AbortSignal): Promise<MultiPollResult> {
     const ids = [...new Set(subscriptionIds)];
     if (ids.length < 1 || ids.length > MAX_POLL_SUBSCRIPTIONS) {
       throw new Error(`pollMany takes 1-${MAX_POLL_SUBSCRIPTIONS} subscription ids.`);
     }
-    const wait = Math.min(Math.max(0, Math.floor(waitMs)), MAX_POLL_WAIT_MS);
     let res: any;
     try {
-      res = await this.call('poll_events', { subscription_ids: ids, wait_ms: wait }, { signal, timeout: wait + 15_000 });
+      res = await this.call('poll_events', { subscription_ids: ids }, { signal, timeout: 15_000 });
     } catch (cause) {
       if (!signal?.aborted && rejectsMultiPoll(cause instanceof Error ? cause.message : String(cause))) {
         throw new MultiPollUnsupported();

@@ -58,13 +58,13 @@ function setup(gate: ReminderGate, onlyWhenIdle = true, everyMs = 100) {
     agents: [
       {
         handle: 'wren',
-        client: fake.client(),
+        client: fake.client(), push: fake.gateway.options(),
         subscriptions: [{ scope: { type: 'inbox' } }],
         reminder: { everyMs, prompt: 'Run the check-in.', onlyWhenIdle, gate },
       },
     ],
     logger: (m) => logs.push(m),
-    waitMs: 10,
+    pushPollGapMs: 0,
     retryMs: 10,
     coalesceMs: 0,
     plainHoldMs: 0,
@@ -242,13 +242,13 @@ describe('router with a reminder gate', () => {
       agents: [
         {
           handle: 'wren',
-          client: fake.client(),
+          client: fake.client(), push: fake.gateway.options(),
           subscriptions: [{ scope: { type: 'inbox' } }],
           reminder: { everyMs: 100, prompt: 'Run the check-in.', onlyWhenIdle: false, gate: printing({ wake: false }) },
         },
       ],
       logger: (m) => logs.push(m),
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 0,
