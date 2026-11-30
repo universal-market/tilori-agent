@@ -108,10 +108,8 @@ export interface AgentSettings {
   /** A periodic wake with your own text (off unless set). Counts against
    * `wakes_per_hour`. */
   reminder?: ReminderSettings;
-  /** "on": Tilori push via the gateway. A push stream wakes the agent and
-   * nothing long-polls; while push is down the monitor says so, and after
-   * 5 minutes the agent long-polls until push holds again. "off" (default):
-   * long polls. Needs a restart to change. */
+  /** No longer used: push is always on (pushEnabled). Still accepted in
+   * config.json so an old file loads. */
   push?: 'on' | 'off';
   /** UNI-1029: an operator-configured command that decides, per batch, which
    * events wake the agent now, wait for a digest wake, or are dropped (see
@@ -135,13 +133,10 @@ export interface AgentSettings {
 
 export type WakeEngine = 'builtin' | 'wakewise';
 
-/** Validates an agent's `push` setting; throws on a bad value, so a typo
- * never silently picks a mode. */
-export function pushEnabled(settings: AgentSettings = {}): boolean {
-  const p = settings.push;
-  if (p === undefined || p === 'off') return false;
-  if (p === 'on') return true;
-  throw new Error('push must be "on" or "off".');
+/** Push is always on; the agent's `push` setting is still read from
+ * config.json but no longer used. */
+export function pushEnabled(_settings: AgentSettings = {}): boolean {
+  return true;
 }
 
 /** A validated reminder, as the router uses it. */

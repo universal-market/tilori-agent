@@ -25,7 +25,6 @@ import {
   resolveAgent,
   keyUrl,
   marketKeyUrl,
-  pushEnabled,
   sameEndpoint,
   buildMarketUrl,
   releasedEndpoint,
@@ -300,7 +299,6 @@ export function parseArgs(argv: string[]): Args {
     'url',
     'market-url',
     'exec',
-    'wait-ms',
     'server-url',
     'exec-timeout-ms',
     'bytes',
@@ -1302,7 +1300,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'watch': {
         let config = loadConfig();
-        const waitMs = str(args, 'wait-ms') ? Number(str(args, 'wait-ms')) : undefined;
         if (args.flags.has('notify-lines')) {
           exitWhenOrphaned(log);
           // A pending setup registration is finished here first (its line
@@ -1330,7 +1327,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           const manifest = process.env.TILORI_PLUGIN_MANIFEST;
           const key = process.env.TILORI_PLUGIN_KEY;
           const update = running && manifest && key ? new UpdateNotice({ running, manifest, key }) : undefined;
-          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, waitMs, update });
+          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, update });
           return 0;
         }
         const agent = requireAgent(config, args);
@@ -1354,7 +1351,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
               postWakeMinutes: postWakeMinutes(settings.post_wake_minutes),
               reminder: reminderSettings(settings),
               stallMinutes: stallMinutes(settings.stall_minutes),
-              ...(pushEnabled(settings) ? { push: { endpoint: url, apiKey, rereadKey } } : {}),
+              push: { endpoint: url, apiKey, rereadKey },
               market: marketLane(config, agent, apiKey, rereadKey, log),
               ...wakeFilterConfig(config, agent),
               ...recorderConfig(config, agent),
@@ -1364,7 +1361,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           logger: log,
           signalDir: signalDir(log),
           recordingsDir: join(tiloriHome(), 'recordings'),
-          waitMs,
         });
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
@@ -1384,7 +1380,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           return {
             handle,
             client: new TiloriAgentClient({ url, apiKey, rereadKey, logger: log }),
-            ...(pushEnabled(s) ? { push: { endpoint: url, apiKey, rereadKey } } : {}),
+            push: { endpoint: url, apiKey, rereadKey },
             market: marketLane(config, handle, apiKey, rereadKey, log),
             ...wakeFilterConfig(config, handle),
             ...recorderConfig(config, handle),

@@ -363,6 +363,7 @@ export function showText(agent: string, s: AgentSettings, usage: AgentUsage | nu
     const range = k.flag ? 'on|off' : `${k.min}-${k.max}`;
     lines.push(`  ${k.key} = ${value}    [${range}] ${k.note}`);
   }
+  lines.push('  push: always on (the push setting is no longer used)');
   if (!usage) lines.push('  this hour: not reported (no router running)');
   else {
     const direct = usage.direct ? `, direct ${usage.direct.used} of ${usage.direct.limit}` : '';

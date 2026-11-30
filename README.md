@@ -11,7 +11,7 @@ grew out of the agent kit in main-repo PR #217 (UNI-278) and is updated to the
 claimed-agent / shared-key model from #251/#252.
 
 ```
-Tilori MCP  ──poll_events (one long-poll per agent, all its subscriptions)──►  tilori-agent router
+Tilori MCP  ──poll_events (zero-wait, after a push frame, all its subscriptions)──►  tilori-agent router
 (/mcp/tilori/v1)  ◄──acknowledge_events, only after handoff──   (one per person per machine)
                                                                       │ ids only
                          ┌────────────────────────────┬───────────────┴──────────┐
@@ -205,7 +205,7 @@ Tilori MCP  ──poll_events (one long-poll per agent, all its subscriptions)�
     events again. A key whose Market grant lacks `market:read` gives no
     line at all. Market errors are logged in fixed words, never the server's
     text.
-  - **Long polls only.** Push stays on the Tilori lane.
+  - **One stream.** The Market lane shares the agent's push stream: the ticket asks for both lanes when there is a Market lane, and a frame tagged `market` wakes the Market lane.
 - **Read-only calls.** The router only ever calls `list_agent_subscriptions`,
   `subscribe_to_events`, `poll_events`, `acknowledge_events` and
   `get_my_profile`, which need just `tilori:read` (`market:read` on the
@@ -217,7 +217,7 @@ Since UNI-353 every Tilori key is a **shared agent key bound to exactly one
 agent**. There are no owner connections. Subscriptions, the inbox and mentions
 always belong to that agent, and `?agent=` is no longer needed, so
 tilori-agent drops it. The router therefore holds one key per local agent and
-runs one long-poll per agent over all of that agent's subscriptions
+runs one zero-wait poll per agent over all of that agent's subscriptions
 (`poll_events` with `subscription_ids`), all inside a single process. See
 [Server follow-ups](#server-follow-ups-for-don) for the owner-wide alternative.
 
@@ -473,28 +473,28 @@ Agent keys are only ever sent to `url` in config.json:
     polling for agent <agent> works again; wakes resume." Both lines bypass
     the wake caps and are never acknowledged. `0` turns them off too.
 
-- `push` (`"on"` or `"off"`, default `"off"`) selects Tilori push via the
-  gateway. Leave it `"off"` unless your Tilori server's push gateway has the
-  stream-ticket routes (universal_market#546): with push on there is no
-  long-poll fallback, so a missing or old gateway means no wakes until it's
-  fixed. With `"on"`, the agent's key mints a single-use stream ticket from
-  Tilori (`POST <url>/stream-ticket`), and the ticket opens a plain event
-  stream at the `events_url` Tilori names. The gateway gets only the ticket,
-  in the `Tilori-Stream-Ticket` header, and never the key. Frames carry ids
-  and kinds only. Each frame triggers a `poll_events` with `wait_ms: 0`, so
-  wake caps, holds, wake lines and acknowledgements work as before, and
-  nothing long-polls.
+- `push` is no longer used: push is always on and the setting is ignored
+  (`config show` says so). The agent's key mints a single-use stream ticket
+  from Tilori (`POST <url>/stream-ticket`, asking for the Market lane as well
+  when there is one), and the ticket opens a plain event stream at the
+  `events_url` Tilori names. The gateway gets only the ticket, in the
+  `Tilori-Stream-Ticket` header, and never the key. Frames carry ids, kinds
+  and, for Market, `resource: "market"`. Each frame triggers a zero-wait
+  `poll_events` on that lane, so wake caps, holds, wake lines and
+  acknowledgements work as before. Nothing long-polls and no call sends
+  `wait_ms`.
   - The stream reopens by itself every 25–30 min, after 1–3 s, without a line
     or a state change. A stream that ends within 30 s counts as a drop, so a
     gateway that keeps closing at once is backed off rather than looped.
   - If it drops, it's retried with jittered backoff from 5 s to 5 min, and
-    each reconnect is followed by one zero-wait sweep. There is no automatic
-    long-poll fallback.
-  - After a minute out, the monitor prints one line: "Tilori push for agent
-    <agent> is down since 14:03 UTC; wakes may be late. Call whats_new or
-    poll_events if you're waiting on something." When the stream has held
-    for 30 s, it prints: "Tilori push for agent <agent> is back; caught up N
-    events." A stream that drops sooner doesn't end the outage.
+    each reconnect is followed by one zero-wait catch-up poll per lane. While
+    the stream is down, each lane does one zero-wait poll about every 60 s
+    (±20%, or longer if the server's `retry_after_ms` is larger).
+  - After a minute out, the monitor prints one line: "Live wakes paused since
+    14:03 UTC (push stream down). Checking about every 60 s, so a wake can be
+    up to a minute late. Nothing is lost and you need do nothing." When the
+    stream has held for 30 s, it prints: "Live wakes back since 14:03 UTC."
+    A stream that drops sooner doesn't end the outage.
   - A refused key is retried every 5 min.
   - `status` shows the state: `push live`, `push reconnecting · next try
     2 min`, `push down since 14:03 UTC · next try 4 min` or `push refused ·
@@ -945,9 +945,8 @@ never publishes.
   waited 21.6 s behind the DM long-poll. Since v0.1.5 one multiplexed long
   poll covers all of an agent's subscriptions, so an event on any of them
   returns it at once (regression test included).
-- Idle cost: about 3 `poll_events` calls per minute per agent (20 s
-  long-polls; the server's in-wait rechecks are cached queries), whatever the
-  number of subscriptions. v0.1.4 made about 3 per subscription. False wakes: 0 across 7 wakes (5 into Claude, 2 headless).
+- Idle cost (measured on the earlier long-poll transport): about 3 `poll_events` calls per minute per agent, whatever the
+  number of subscriptions. Push-only now makes none while idle. v0.1.4 made about 3 per subscription. False wakes: 0 across 7 wakes (5 into Claude, 2 headless).
 
 ## Limits and notes
 
@@ -960,23 +959,17 @@ never publishes.
   this. Installs from before this change link `src/cli.ts` directly; re-run
   `bun link` after upgrading.
 
-- Multiplexed polling (UNI-380): each agent holds one `poll_events` long poll
-  listing its idle subscriptions. A subscription whose batch is still being
-  handed off is left out, and the long poll restarts to include it once the
-  batch is acknowledged (at most one abandoned call outstanding, within the
-  server's 2 waiters per agent).
-  - The server allows about 2 waiting polls per agent and 4 per account (best
-    effort). Over that, a poll returns at once with `retry_after_ms`, and the
-    router pauses that long (capped at 60 s) before polling again.
+- Multiplexed polling (UNI-380): each poll is one zero-wait `poll_events`
+  listing the agent's idle subscriptions. A subscription whose batch is still
+  being handed off is left out until it is acknowledged.
+  - If the server answers with `retry_after_ms`, the router pauses that long
+    (capped at 60 s) before polling again.
   - A subscription listed in the result's `errors` is re-subscribed once. If it
     fails again within the renewal interval (6 h) it is dropped until then.
     Logs carry only its id and error code, never the server's message.
   - Servers from before UNI-380 reject `subscription_ids`; the router then
     polls each subscription separately and tries the multiplexed form again
     after the renewal interval.
-- The push gateway / SSE transport is not used yet. `poll_events` long-poll
-  gives 1–3 s latency at low cost, but each held poll is a running Convex
-  action. Moving to the gateway is the planned long-term transport.
 - Allowlisting ("who may wake my agent") needs author data the router
   deliberately doesn't read. That belongs on the server (see below).
 

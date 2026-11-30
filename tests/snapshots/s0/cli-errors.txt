@@ -108,6 +108,7 @@ wren:
   reminder.every_minutes = off    [15-1440] minutes between reminders; the reminder itself is set up by hand
   stall_minutes = 10 (default)    [0-1440] minutes blocked on a prompt before the router logs it; 0 = off
   owner_decision_check = off (default)    [on|off] at the end of a turn, ask for ask_owner when a decision was left only in the session
+  push: always on (the push setting is no longer used)
   this hour: not reported (no router running)
 trust_server = off
 stderr: (empty)

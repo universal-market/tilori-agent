@@ -1,7 +1,7 @@
 export * from './types.ts';
 export * from './keys.ts';
 export * from './config.ts';
-export { TiloriAgentClient, READ_TOOLS, MAX_POLL_WAIT_MS, type McpToolCaller } from './client.ts';
+export { TiloriAgentClient, READ_TOOLS, type McpToolCaller } from './client.ts';
 export { Router, type RouterAgentConfig, type RouterOptions } from './router.ts';
 export { WakeLimiter } from './ratelimit.ts';
 export { buildWake, dedupeRefs, toRefs, wakeText, sanitizeWake } from './wake.ts';

@@ -54,8 +54,8 @@ describe('over real MCP HTTP transport', () => {
     const c = new TiloriAgentClient({ url: new URL(url), apiKey: KEY });
     const subs = await c.ensureSubscriptions(desiredSubscriptions());
     expect(subs).toHaveLength(2);
-    expect(await c.poll(subs[0].id, 0)).toBeNull();
-    expect(await c.pollMany(subs.map((s) => s.id), 0)).toEqual({ deliveries: [], errors: [], retryAfterMs: undefined });
+    expect(await c.poll(subs[0].id)).toBeNull();
+    expect(await c.pollMany(subs.map((s) => s.id))).toEqual({ deliveries: [], errors: [], retryAfterMs: undefined });
     await c.close();
     expect(auth.every((a) => a === `Bearer ${KEY}`)).toBe(true);
     // No GET push stream is opened: the router only polls.
@@ -97,7 +97,7 @@ describe('over real MCP HTTP transport', () => {
     const manifest = join(home, 'installed_plugins.json');
     writeFileSync(manifest, JSON.stringify({ plugins: { 'universal-market@tilori-claude': [{ scope: 'user', version: '0.1.15' }] } }));
     const update = { TILORI_PLUGIN_VERSION: '0.1.14', TILORI_PLUGIN_MANIFEST: manifest, TILORI_PLUGIN_KEY: 'universal-market@tilori-claude' };
-    const proc = Bun.spawn(['bun', join(import.meta.dir, '../src/cli.ts'), 'watch', '--notify-lines', '--wait-ms', '50'], {
+    const proc = Bun.spawn(['bun', join(import.meta.dir, '../src/cli.ts'), 'watch', '--notify-lines'], {
       env: { ...env, ...update },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -145,7 +145,7 @@ describe('over real MCP HTTP transport', () => {
       TILORI_ROUTER_CHECK_MS: '200',
     };
     const cli = join(import.meta.dir, '../src/cli.ts');
-    const watch = Bun.spawn(['bun', cli, 'watch', '--notify-lines', '--wait-ms', '50'], { env, stdout: 'pipe', stderr: 'pipe' });
+    const watch = Bun.spawn(['bun', cli, 'watch', '--notify-lines'], { env, stdout: 'pipe', stderr: 'pipe' });
     let err = '';
     (async () => {
       const r = watch.stderr.getReader();
@@ -156,7 +156,7 @@ describe('over real MCP HTTP transport', () => {
       }
     })();
     await until(() => err.includes('watching Tilori directly'), 8000);
-    const router = Bun.spawn(['bun', cli, 'router', '--wait-ms', '50'], { env, stdout: 'ignore', stderr: 'pipe' });
+    const router = Bun.spawn(['bun', cli, 'router'], { env, stdout: 'ignore', stderr: 'pipe' });
     await until(() => err.includes('switching to it') && err.includes('attached to router'), 8000);
     watch.kill();
     router.kill();
@@ -702,7 +702,7 @@ describe('over real MCP HTTP transport', () => {
       const cases: [string[], Record<string, string>][] = [
         [['ensure'], { TILORI_URL: evilUrl }],
         [['ensure', '--url', evilUrl], {}],
-        [['watch', '--notify-lines', '--wait-ms', '50'], { TILORI_URL: evilUrl }],
+        [['watch', '--notify-lines'], { TILORI_URL: evilUrl }],
         [['watch', '--exec', 'true'], { TILORI_URL: evilUrl }],
         [['router'], { TILORI_URL: evilUrl }],
       ];

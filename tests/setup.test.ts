@@ -786,7 +786,7 @@ describe('watch: waiting for a key', () => {
     const cliPath = join(import.meta.dir, '../src/cli.ts');
     const env: Record<string, string> = { ...(process.env as Record<string, string>) };
     delete env.TILORI_AGENT;
-    const p = Bun.spawn(['bun', cliPath, 'watch', '--notify-lines', '--wait-ms', '50'], { env, stdout: 'pipe', stderr: 'pipe' });
+    const p = Bun.spawn(['bun', cliPath, 'watch', '--notify-lines'], { env, stdout: 'pipe', stderr: 'pipe' });
     const reader = p.stdout.getReader();
     let got = '';
     const deadline = Date.now() + 15_000;

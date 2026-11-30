@@ -105,19 +105,21 @@ function setup(
     coalesceMs?: number;
     marketOffMs?: number;
     stallMinutes?: number;
-    waitMs?: number;
     renewEveryMs?: number;
     market?: MarketFake;
   } = {},
 ) {
   const tilori = new FakeTilori();
   const market = opts.market ?? new MarketFake();
+  market.gateway = tilori.gateway;
+  market.resource = 'market';
   const logs: string[] = [];
   const router = new Router({
     agents: [
       {
         handle: 'wren',
         client: tilori.client(),
+        push: tilori.gateway.options(),
         subscriptions: desiredSubscriptions({}),
         market: { client: market.marketClient() },
         wakesPerHour: opts.wakesPerHour,
@@ -126,7 +128,7 @@ function setup(
       },
     ],
     logger: (m) => logs.push(m),
-    waitMs: opts.waitMs ?? 10,
+    pushPollGapMs: 0,
     retryMs: 10,
     coalesceMs: opts.coalesceMs ?? 0,
     plainHoldMs: 0,
@@ -161,6 +163,29 @@ describe('Market lane', () => {
     expect(MARKET_SUBSCRIPTION.exclude_self).toBe(true);
     await stop();
     expect(new Set(market.calls)).toEqual(new Set(['list_agent_subscriptions', 'subscribe_to_events', 'poll_events']));
+  });
+
+  test('the ticket asks for both lanes, and a frame wakes only the lane it names', async () => {
+    const { tilori, market, stop } = setup();
+    await ready(market);
+    await ready(tilori, 2);
+    await until(() => tilori.gateway.open === 1);
+    expect(tilori.gateway.tickets.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(tilori.gateway.tickets[0]!.body!)).toEqual({ lanes: ['tilori', 'market'] });
+    await sleep(100);
+    let t = tilori.polls.length;
+    let m = market.polls.length;
+    market.push('inbox', [ev('task.ready', 'execution')]);
+    await until(() => market.polls.length > m);
+    await sleep(100);
+    expect(tilori.polls.length).toBe(t);
+    t = tilori.polls.length;
+    m = market.polls.length;
+    tilori.push('inbox', [mention()]);
+    await until(() => tilori.polls.length > t);
+    await sleep(100);
+    expect(market.polls.length).toBe(m);
+    await stop();
   });
 
   test('a Market event alone wakes with the Market line, ids and kinds only, acknowledged on Market', async () => {
@@ -415,8 +440,12 @@ describe('Market lane', () => {
       const from = held.polls.length;
       const heldSetups = setups(held);
       const otherSetups = setups(other);
+      const otherId = inbox(other);
       other.subs = [];
-      await until(() => setups(other) > otherSetups && other.subs.length > 0);
+      await until(() => {
+        other.gateway.emit(otherId, other === market ? 'market' : undefined);
+        return setups(other) > otherSetups && other.subs.length > 0;
+      });
       await sleep(80);
       expect(rec.next.length).toBeGreaterThan(0);
       expect(held.polls.slice(from).some((p) => p.ids.includes(id))).toBe(false);
@@ -475,21 +504,6 @@ describe('Market lane', () => {
     expect(market.served.filter((id) => id === newer)).toHaveLength(1);
     await stop();
   });
-
-  test('each lane holds at most two server waiters while the other long-polls (Pax c)', async () => {
-    const { tilori, market, rec, stop } = setup({ waitMs: 200 });
-    await ready(market);
-    await ready(tilori, 2);
-    for (let i = 0; i < 4; i++) {
-      market.push('inbox', [ev('task.ready', 'execution')]);
-      tilori.push('inbox', [mention()]);
-      await until(() => rec.events.length >= i + 1, 5000);
-      await sleep(30);
-    }
-    expect(market.maxWaiting).toBeLessThanOrEqual(2);
-    expect(tilori.maxWaiting).toBeLessThanOrEqual(2);
-    await stop();
-  }, 15_000);
 });
 
 describe('Market lane configuration', () => {

@@ -52,7 +52,7 @@ function setup(
     agents: [
       {
         handle: 'wren',
-        client: fake.client(),
+        client: fake.client(), push: fake.gateway.options(),
         subscriptions,
         wakesPerHour: opts.wakesPerHour,
         directWakesPerHour: opts.directWakesPerHour,
@@ -66,7 +66,7 @@ function setup(
     ],
     recordingsDir: opts.recordingsDir,
     logger: (m) => logs.push(m),
-    waitMs: 10,
+    pushPollGapMs: 0,
     retryMs: 10,
     slowDeliverMs: opts.slowDeliverMs,
     coalesceMs: opts.coalesceMs ?? 0,
@@ -854,7 +854,7 @@ describe('router', () => {
     expect(
       () =>
         new Router({
-          agents: [{ handle: 'wren', client: fake2.client(), subscriptions: desiredSubscriptions(), directWakesPerHour: -1 }],
+          agents: [{ handle: 'wren', client: fake2.client(), push: fake2.gateway.options(), subscriptions: desiredSubscriptions(), directWakesPerHour: -1 }],
         }),
     ).toThrow();
   });
@@ -864,9 +864,9 @@ describe('router', () => {
     fake.refuse.add('direct_messages');
     const logs: string[] = [];
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
       logger: (m) => logs.push(m),
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
     });
@@ -887,10 +887,10 @@ describe('router', () => {
     const fake = new FakeTilori();
     fake.refuse.add('direct_messages');
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
       logger: () => {},
       signalDir: dir,
-      waitMs: 10,
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
     });
@@ -935,32 +935,9 @@ describe('router', () => {
     router.register('wren', new Recorder());
     await until(() => fake.subs.length === 2);
     fake.failNextPolls = 1;
+    fake.push('inbox', [mention()]);
     await until(() => logs.some((l) => l.includes('Tilori error')));
     expect(logs.join('\n')).not.toContain('abcdefghijklmnop');
-    ac.abort();
-    await done;
-  });
-
-  test('long-polls every subscription at once: a DM is not stuck behind an inbox long-poll', async () => {
-    const fake = new FakeTilori();
-    const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
-      waitMs: 20_000,
-      retryMs: 10,
-      coalesceMs: 0,
-    });
-    const inj = new Recorder();
-    router.register('wren', inj);
-    const ac = new AbortController();
-    const done = router.run(ac.signal);
-    await until(() => fake.subs.length === 2);
-    await new Promise((r) => setTimeout(r, 50));
-    const t0 = Date.now();
-    fake.push('direct_messages', [dm()]);
-    await until(() => inj.wakes.length === 1, 1000);
-    expect(Date.now() - t0).toBeLessThan(500);
-    fake.push('inbox', [mention()]);
-    await until(() => inj.wakes.length === 2, 1000);
     ac.abort();
     await done;
   });
@@ -970,8 +947,8 @@ describe('router', () => {
     // deliverTimeoutMs was the old option that turned slow delivers into busy
     // and re-invoked them; it must have no effect now.
     const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       deliverTimeoutMs: 20,
@@ -1000,7 +977,7 @@ describe('router', () => {
   test('stopping during an exec run kills it, does not ack, and redelivers on restart', async () => {
     const fake = new FakeTilori();
     const mk = () =>
-      new Router({ agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }], waitMs: 10, retryMs: 10, coalesceMs: 0 });
+      new Router({ agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }], pushPollGapMs: 0, retryMs: 10, coalesceMs: 0 });
     const ac = new AbortController();
     const router = mk();
     const done = router.run(ac.signal);
@@ -1085,57 +1062,19 @@ describe('router', () => {
     await done;
   });
 
-  test('one multiplexed long poll per agent, listing every idle subscription', async () => {
+  test('one multiplexed zero-wait poll per sweep, listing every idle subscription', async () => {
     const { fake, router, ac, done } = setup();
     const inj = new Recorder();
     router.register('wren', inj);
     await until(() => fake.subs.length === 2);
-    await until(() => fake.polls.length >= 3);
+    await until(() => fake.polls.length >= 1);
     expect(fake.polls.every((p) => p.multi)).toBe(true);
     expect(fake.polls[0].ids.sort()).toEqual(fake.subs.map((s) => s.id).sort());
-    expect(fake.maxWaiting).toBe(1);
+    expect(fake.waitArgs.every((w) => w === undefined)).toBe(true);
     fake.push('direct_messages', [dm()]);
     fake.push('inbox', [mention()]);
     await until(() => fake.acks.length === 2);
     expect(inj.wakes.flatMap((w) => w.events)).toHaveLength(2);
-    ac.abort();
-    await done;
-  });
-
-  test('a held subscription is left out, and the long poll restarts to include it once acked', async () => {
-    const fake = new FakeTilori();
-    const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
-      waitMs: 20_000,
-      retryMs: 10,
-      coalesceMs: 0,
-      directPauseMs: 0,
-    });
-    let calls = 0;
-    const slow: Injector = {
-      kind: 'test',
-      deliver: async () => {
-        calls++;
-        await new Promise((r) => setTimeout(r, 200));
-        return 'accepted';
-      },
-    };
-    router.register('wren', slow);
-    const ac = new AbortController();
-    const done = router.run(ac.signal);
-    await until(() => fake.subs.length === 2);
-    const inbox = fake.subs.find((s) => s.scope.type === 'inbox')!.id;
-    fake.push('inbox', [mention()]);
-    // While the inbox batch is held, the poll lists only direct_messages.
-    await until(() => fake.polls.some((p) => p.ids.length === 1 && !p.ids.includes(inbox)), 1000);
-    await until(() => fake.acks.length === 1, 1000);
-    const t0 = Date.now();
-    fake.push('inbox', [mention()]);
-    await until(() => fake.acks.length === 2, 1000);
-    expect(Date.now() - t0).toBeLessThan(800);
-    expect(calls).toBe(2);
-    // The abandoned call plus its replacement: within the server's 2 per agent.
-    expect(fake.maxWaiting).toBeLessThanOrEqual(2);
     ac.abort();
     await done;
   });
@@ -1164,6 +1103,7 @@ describe('router', () => {
     await until(() => fake.subs.length === 2);
     const inbox = fake.subs.find((s) => s.scope.type === 'inbox')!.id;
     fake.failOnce.set(inbox, 'SUBSCRIPTION_DISABLED');
+    fake.gateway.emit(inbox);
     await until(() => fake.renewals.includes(inbox));
     fake.push('inbox', [mention()]);
     await until(() => fake.acks.length === 1);
@@ -1183,6 +1123,10 @@ describe('router', () => {
     await until(() => fake.subs.length === 2);
     const inbox = fake.subs.find((s) => s.scope.type === 'inbox')!.id;
     fake.failingSubs.set(inbox, 'POST_UNAVAILABLE');
+    // Two frames: the first re-subscribes it, the second drops it.
+    fake.gateway.emit(inbox);
+    await until(() => fake.renewals.includes(inbox));
+    fake.gateway.emit(inbox);
     await until(() => logs.some((l) => l.includes('dropping')));
     const before = fake.polls.length;
     fake.push('direct_messages', [dm()]);
@@ -1204,46 +1148,23 @@ describe('router', () => {
     const inbox = fake.subs.find((s) => s.scope.type === 'inbox')!.id;
     const dms = fake.subs.find((s) => s.scope.type === 'direct_messages')!.id;
     fake.failingSubs.set(inbox, 'POST_UNAVAILABLE');
+    // Two frames: the first re-subscribes it, the second drops it.
+    fake.gateway.emit(inbox);
+    await until(() => fake.renewals.includes(inbox));
+    fake.gateway.emit(inbox);
     await until(() => logs.some((l) => l.includes('dropping')));
     // A per-id error on the other subscription re-subscribes it: a new generation.
     fake.failOnce.set(dms, 'SUBSCRIPTION_DISABLED');
+    fake.gateway.emit(dms);
     await until(() => fake.renewals.includes(dms));
     const before = fake.polls.length;
-    await until(() => fake.polls.length >= before + 5);
+    for (let i = 0; i < 5; i++) {
+      fake.gateway.emit(dms);
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await until(() => fake.polls.length >= before + 3);
     expect(fake.polls.slice(before).every((p) => !p.ids.includes(inbox))).toBe(true);
     expect(logs.filter((l) => l.includes('dropping'))).toHaveLength(1);
-    ac.abort();
-    await done;
-  });
-
-  test('a renewal that ends a generation mid-call never makes a third waiter', async () => {
-    const fake = new FakeTilori();
-    const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions() }],
-      waitMs: 600,
-      retryMs: 10,
-      coalesceMs: 0,
-      renewEveryMs: 250,
-    });
-    const slow: Injector = {
-      kind: 'test',
-      deliver: async () => {
-        await new Promise((r) => setTimeout(r, 50));
-        return 'accepted';
-      },
-    };
-    router.register('wren', slow);
-    const ac = new AbortController();
-    const done = router.run(ac.signal);
-    await until(() => fake.subs.length === 2);
-    // The held inbox batch makes the next poll restart (one abandoned call);
-    // the renewal then abandons its replacement mid-call.
-    fake.push('inbox', [mention()]);
-    await until(() => fake.acks.length === 1, 1000);
-    await new Promise((r) => setTimeout(r, 1500));
-    expect(fake.maxWaiting).toBeLessThanOrEqual(2);
-    fake.push('direct_messages', [dm()]);
-    await until(() => fake.acks.length === 2, 3000);
     ac.abort();
     await done;
   });
@@ -1254,44 +1175,10 @@ describe('router', () => {
     await until(() => fake.subs.length === 2);
     const inbox = fake.subs.find((s) => s.scope.type === 'inbox')!.id;
     fake.subs = fake.subs.filter((s) => s.id !== inbox);
+    fake.gateway.emit(inbox);
     await until(() => fake.subs.length === 2);
     fake.push('inbox', [mention()]);
     await until(() => fake.acks.length === 1);
-    ac.abort();
-    await done;
-  });
-
-  test('honours retry_after_ms when over the server waiter budget', async () => {
-    const { fake, router, ac, done } = setup();
-    router.register('wren', new Recorder());
-    await until(() => fake.subs.length === 2);
-    fake.retryAfterMs = 300;
-    fake.overBudget = 1;
-    await until(() => fake.overBudgetAt.length === 1);
-    const at = fake.overBudgetAt[0];
-    await until(() => fake.pollTimes.some((t) => t > at));
-    expect(fake.pollTimes.find((t) => t > at)! - at).toBeGreaterThanOrEqual(280);
-    ac.abort();
-    await done;
-  });
-
-  test('honours retry_after_ms in the single-id fallback too', async () => {
-    const { fake, router, ac, done, logs } = setup();
-    fake.legacy = true;
-    router.register('wren', new Recorder());
-    await until(() => logs.some((l) => l.includes('does not accept')));
-    fake.retryAfterMs = 300;
-    fake.overBudget = 1;
-    await until(() => fake.overBudgetAt.length === 1);
-    const [at, id] = [fake.overBudgetAt[0], fake.overBudgetIds[0]];
-    const n = fake.polls.length;
-    await new Promise((r) => setTimeout(r, 150));
-    // That subscription paused; the other kept polling every ~10 ms.
-    const later = fake.polls.slice(n);
-    expect(later.length).toBeGreaterThan(3);
-    expect(later.some((p) => p.ids[0] === id)).toBe(false);
-    await until(() => fake.polls.slice(n).some((p) => p.ids[0] === id));
-    expect(Date.now() - at).toBeGreaterThanOrEqual(280);
     ac.abort();
     await done;
   });
@@ -1561,8 +1448,8 @@ describe('plain-post hold', () => {
     const fake = new FakeTilori();
     const mk = () =>
       new Router({
-        agents: [{ handle: 'wren', client: fake.client(), subscriptions }],
-        waitMs: 10,
+        agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions }],
+        pushPollGapMs: 0,
         retryMs: 10,
         coalesceMs: 0,
         plainHoldMs: 5000,
@@ -1580,8 +1467,8 @@ describe('plain-post hold', () => {
 
     const ac2 = new AbortController();
     const router2 = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions }],
-      waitMs: 10,
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions }],
+      pushPollGapMs: 0,
       retryMs: 10,
       coalesceMs: 0,
       plainHoldMs: 200,
