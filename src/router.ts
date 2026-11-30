@@ -25,7 +25,7 @@ import type {
   SubscriptionSpec,
   Wake,
 } from './types.ts';
-import { KIND_RANK, MARKET_ENTITY_TYPES, MAX_DROPPED_IDS, buildWake, marketRefs, refKey, toRefs } from './wake.ts';
+import { KIND_RANK, MARKET_ENTITY_TYPES, MAX_DROPPED_IDS, buildWake, marketRefs, pointsAtOwed, refKey, toRefs } from './wake.ts';
 import {
   FILTERABLE_KINDS,
   MAX_DIGEST_ITEMS,
@@ -43,6 +43,19 @@ import {
 } from './wake-filter.ts';
 import { GATE_QUIET_CEILING, runGate } from './reminder-gate.ts';
 import { DecisionRecorder } from './recorder.ts';
+import {
+  MARKET_HELD_MS,
+  MAX_MARKET_HELD,
+  QUIET_WINDOW_MS,
+  loadHeld,
+  loadOwed,
+  parseOwed,
+  quietBatch,
+  saveHeld,
+  saveOwed,
+  type HeldItem,
+  type OwedRead,
+} from './market-quiet.ts';
 
 /** How long a delivered post or conversation is remembered. Longer than the
  * wake cap can hold a batch (one hour), so a held copy of something that went
@@ -145,10 +158,16 @@ export interface AgentUsage {
   held: number;
   /** UNI-1029: today's wake filter counts; absent without a filter. */
   filter?: FilterDay & { digest_held: number };
+  /** UNI-1232: today's (UTC) Market events held with nothing owed, and owed
+   * checks made; absent without a Market lane. `last_held_at`: epoch ms. */
+  market?: { day: string; held: number; checks: number; last_held_at: number | null };
 }
 
 export interface RouterOptions {
   agents: RouterAgentConfig[];
+  /** UNI-1232: how long quiet Market batches gather before one `whats_owed`
+   * read decides for all of them (default QUIET_WINDOW_MS). */
+  marketQuietWindowMs?: number;
   logger?: (message: string) => void;
   /** Least time between two polls of one lane (default PUSH_POLL_GAP_MS). */
   pushPollGapMs?: number;
@@ -366,11 +385,32 @@ interface AgentState {
   stats: { wakes: number; events: number; delayed: number; reminders: number };
   /** UNI-1029 wake filter state (unused without a filter). */
   filter: FilterState;
+  /** UNI-1232: quiet Market events held for the digest, and the owed check. */
+  mq: MarketQuietState;
   /** The last get_my_profile reading and when it was taken. */
   profile: { at: number; value: ProfileNotes; reading?: Promise<void> };
   /** The prompt the session is blocked on (by its signal's mtime), the wakes
    * accepted since, and whether the stall line was logged for it. */
   blocked: { since: number; wakes: number; logged: boolean };
+}
+
+/** UNI-1232: the default quiet-Market handling for one agent. */
+interface MarketQuietState {
+  /** Held updates, newest last; `p` ones still wait for their owed check. */
+  held: HeldItem[];
+  /** Owed ids (kind:id) the agent was woken for (the "handed" set). */
+  handed: Set<string>;
+  /** When the open owed-check window ends (Date.now; 0 = none). */
+  windowEnd: number;
+  /** The ids of the latest read that decided to wake: handed once a wake
+   * carrying them is accepted. */
+  latest: Set<string> | null;
+  /** Reads run one at a time. */
+  chain: Promise<unknown>;
+  /** Items dropped for age since the last wake, for its line. */
+  expired: number;
+  /** Today's (UTC) counts. */
+  today: { day: string; held: number; checks: number; lastHeldAt: number | null };
 }
 
 /** UNI-1029: what the wake filter decided, held and dropped for one agent. */
@@ -509,6 +549,7 @@ export class Router {
   readonly #pollFailMs: number | undefined;
   readonly #keyRetryMs: number;
   readonly #marketOffMs: number;
+  readonly #quietWindowMs: number;
 
   constructor(options: RouterOptions) {
     this.#log = options.logger ?? (() => {});
@@ -530,6 +571,7 @@ export class Router {
     this.#pollFailMs = options.pollFailMs;
     this.#keyRetryMs = options.keyRetryMs ?? 60_000;
     this.#marketOffMs = options.marketOffMs ?? MARKET_OFF_MS;
+    this.#quietWindowMs = options.marketQuietWindowMs ?? QUIET_WINDOW_MS;
     for (const cfg of options.agents) {
       if (this.#agents.has(cfg.handle)) throw new Error(`Agent ${cfg.handle} listed twice.`);
       const broad = unfilteredPostsWarning(cfg.handle, cfg.subscriptions);
@@ -573,12 +615,23 @@ export class Router {
           dropped: null,
           today: newFilterDay(),
         },
+        mq: {
+          held: cfg.market && this.#signalDir !== undefined ? loadHeld(this.#signalDir, cfg.handle) : [],
+          handed: cfg.market && this.#signalDir !== undefined ? loadOwed(this.#signalDir, cfg.handle) : new Set(),
+          windowEnd: 0,
+          latest: null,
+          chain: Promise.resolve(),
+          expired: 0,
+          today: { day: new Date().toISOString().slice(0, 10), held: 0, checks: 0, lastHeldAt: null },
+        },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null, askOwner: null } },
         blocked: { since: 0, wakes: 0, logged: false },
       };
       // A digest reloaded after a restart is due from when it was first held.
       if (st.filter.digest.length && cfg.wakeFilter)
         st.filter.digestDue = Math.min(...st.filter.digest.map((it) => it.at)) + cfg.wakeFilter.digestMs;
+      // Updates whose owed check a restart interrupted are checked again.
+      if (st.mq.held.some((it) => it.p)) st.mq.windowEnd = Date.now() + this.#quietWindowMs;
       this.#agents.set(cfg.handle, st);
       // One stream for the agent; each lane keeps its own frame count.
       const stream = this.#pushStream(st, cfg.push);
@@ -958,6 +1011,9 @@ export class Router {
       direct: directUsed === null ? null : { used: directUsed, limit: st.policy.limit('direct') },
       held: st.capHeld.size ? st.stats.delayed : 0,
       ...(st.cfg.wakeFilter ? { filter: { ...this.#filterDay(st), digest_held: st.filter.digest.length } } : {}),
+      ...(st.lanes.market
+        ? { market: { day: this.#mqDay(st).day, held: this.#mqDay(st).held, checks: this.#mqDay(st).checks, last_held_at: this.#mqDay(st).lastHeldAt } }
+        : {}),
     };
   }
 
@@ -1366,11 +1422,15 @@ export class Router {
         const due = st.cfg.reminder ? st.reminderAt - Date.now() : Infinity;
         // UNI-1029: held posts go out as one digest wake when due.
         const digestDue = st.filter.digest.length ? st.filter.digestDue - Date.now() : Infinity;
-        if (digestDue <= 0) {
+        const mqDue = st.mq.windowEnd ? st.mq.windowEnd - Date.now() : Infinity;
+        if (mqDue <= 0) {
+          const wait = await this.#mqSettle(st, signal);
+          if (wait > 0) await sleep(Math.min(60_000, wait), signal, st.kick.promise);
+        } else if (digestDue <= 0) {
           const wait = await this.#digestWake(st, signal);
           if (wait > 0) await sleep(Math.min(60_000, wait), signal, st.kick.promise);
         } else if (due <= 0) await this.#remind(st, signal);
-        else await sleep(Math.min(60_000, due, digestDue), signal, st.kick.promise);
+        else await sleep(Math.min(60_000, due, digestDue, mqDue), signal, st.kick.promise);
         continue;
       }
       let waitMs: number;
@@ -1420,6 +1480,7 @@ export class Router {
     // runs in the flush loop, so new events stop it at once (they wake the
     // agent anyway) rather than wait behind it.
     let gate: Wake['gate'];
+    let read: OwedRead | undefined;
     if (reminder!.gate) {
       const stop = new AbortController();
       const onOuter = () => stop.abort();
@@ -1441,7 +1502,15 @@ export class Router {
         st.reminderAt = Date.now();
         return;
       }
-      if (r.ok && !r.wake) {
+      if (r.ok && !r.wake && st.lanes.market) {
+        // A quiet gate doesn't know what Market owes: anything newly owed
+        // sends the reminder anyway (Pax #177).
+        read = await this.#mqRead(st, signal);
+        if (signal?.aborted) return;
+      }
+      const owedNew = read?.ok ? this.#mqNew(st, read.ids) : 0;
+      if (r.ok && !r.wake && owedNew) this.#log(`[${handle}] reminder gate said quiet; sending it for ${owedNew} newly owed Market item(s)`);
+      else if (r.ok && !r.wake) {
         // A ceiling, so a gate that always says quiet can't silence the
         // agent for good (Bastion 717eab5e, Keel 017467ac).
         if (++st.gateQuiet < GATE_QUIET_CEILING) {
@@ -1458,11 +1527,29 @@ export class Router {
     }
     const wake: Wake = { wake_id: randomUUID(), agent: handle, events: [], resync_required: false, reminder: reminder!.prompt };
     if (gate) wake.gate = gate;
+    // UNI-1232: the reminder reads what is owed too, so a step whose cascade
+    // arrived before it was readable still reaches the agent.
+    let mqAttached: HeldItem[] = [];
+    if (st.lanes.market) {
+      if (!read) {
+        read = await this.#mqRead(st, signal);
+        if (signal?.aborted) return;
+      }
+      if (read.ok) {
+        const n = this.#mqNew(st, read.ids);
+        if (n) wake.owed_new = n;
+        st.mq.latest = read.ids;
+      }
+      mqAttached = this.#mqAttach(st, wake);
+    }
     if (st.backlog) wake.backlog = structuredClone(st.backlog);
     if (st.filter.dropped) wake.filter_dropped = structuredClone(st.filter.dropped);
     this.#noteLastWake(st, wake, 'normal');
     await this.#noteProfile(st, wake, signal);
     const result = await settle(injector.deliver(wake));
+    // The read's ids are shown only by an accepted wake; a stale `latest`
+    // must not be handed later by a wake that never mentions them.
+    if (result !== 'accepted') st.mq.latest = null;
     if (result === 'gone') {
       this.#drop(st, injector);
       // Try the previous injector, if any, at once.
@@ -1482,6 +1569,7 @@ export class Router {
     st.stats.reminders++;
     if (wake.backlog) st.backlog = null;
     if (wake.filter_dropped) st.filter.dropped = null;
+    this.#mqSent(st, mqAttached, wake, st.lanes.market !== null);
     this.#log(`[${handle}] woke ${injector.kind} with a reminder`);
   }
 
@@ -1892,6 +1980,10 @@ export class Router {
       fresh = fresh.filter((d) => !old.includes(d));
       this.#log(`[${handle}] ${old.reduce((n, d) => n + d.events.length, 0)} event(s) over a day old; acknowledged without waking`);
     }
+    // UNI-1232: batches of only quiet Market events are taken into the held
+    // list (saved first), acknowledged, and checked against what is owed once
+    // their window ends. Anything else goes on to wake as before.
+    fresh = this.#mqTake(st, fresh);
     // UNI-1029: the wake filter decides on whole batches once they have
     // gathered; what it holds or drops is acknowledged now, the rest goes on.
     if (fresh.length && st.cfg.wakeFilter) {
@@ -1982,6 +2074,7 @@ export class Router {
       const already = toRefs(send).filter((r) => this.#seen(st, r) && !kept.has(refKey(r))).length;
       if (already) wake.already_delivered = already;
       const attached = st.cfg.wakeFilter ? this.#attachFilter(st, wake) : [];
+      const mqAttached = this.#mqAttach(st, wake);
       if (st.backlog) wake.backlog = structuredClone(st.backlog);
       const stillHeld = events(fresh) - events(send);
       const heldBack = events(send.filter((d) => st.capHeld.has(d.delivery_id)));
@@ -1989,6 +2082,13 @@ export class Router {
       if (stillHeld) wake.still_held = stillHeld;
       this.#noteLastWake(st, wake, lane);
       await this.#noteProfile(st, wake, signal);
+      // What is owed as this wake goes out is what it shows (Pax #177). The
+      // read starts before deliver, since a blocking injector resolves only
+      // after the agent's whole turn, and counts only if the wake is accepted
+      // (Bastion #177): an item owed later stays new and still wakes.
+      const owedWake = marketSend.length > 0 && pointsAtOwed(wake);
+      const snapshot = owedWake && st.mq.latest === null && this.#signalDir !== undefined ? this.#mqRead(st, signal, true) : null;
+      snapshot?.catch(() => {});
       // Exactly one deliver is in flight per agent: this loop awaits it with
       // no timeout, so a slow injector (an exec run, a busy session) is never
       // invoked again for the same batch, and a late `accepted` still counts.
@@ -2029,6 +2129,8 @@ export class Router {
       st.heldNotice = '';
       if (wake.backlog) st.backlog = null;
       if (st.cfg.wakeFilter) this.#filterSent(st, attached, wake);
+      this.#mqSent(st, mqAttached, wake, owedWake);
+      if (snapshot) this.#mqPromote(st, snapshot);
       for (const d of send) {
         st.handedOff.add(d.delivery_id);
         st.capHeld.delete(d.delivery_id);
@@ -2083,6 +2185,223 @@ export class Router {
       if (pending.get(d.subscription_id)?.delivery_id === d.delivery_id) pending.delete(d.subscription_id);
     }
     if (!pending.size) st.heldSince = 0;
+    return 0;
+  }
+
+  /** UNI-1232: today's (UTC) Market counts, started afresh at midnight. */
+  #mqDay(st: AgentState): MarketQuietState['today'] {
+    const day = new Date().toISOString().slice(0, 10);
+    if (st.mq.today.day !== day) st.mq.today = { day, held: 0, checks: 0, lastHeldAt: null };
+    return st.mq.today;
+  }
+
+  #mqSave(st: AgentState): boolean {
+    return this.#signalDir !== undefined && saveHeld(this.#signalDir, st.cfg.handle, st.mq.held);
+  }
+
+  /** Drops held updates over a day old, counting and logging them. Pending
+   * ones stay: their owed check still decides (Pax #177). */
+  #mqPrune(st: AgentState): void {
+    const cutoff = Date.now() - MARKET_HELD_MS;
+    const kept = st.mq.held.filter((it) => it.p || it.at >= cutoff);
+    const n = st.mq.held.length - kept.length;
+    if (!n) return;
+    st.mq.held = kept;
+    st.mq.expired += n;
+    this.#log(`[${st.cfg.handle}] Market: ${n} held update(s) over a day old dropped from the digest`);
+    this.#mqSave(st);
+  }
+
+  /** Takes the all-quiet Market batches out of `fresh`: their refs are saved
+   * (marked `p`, owed check pending) before the batches count as handled, so
+   * a restart can't lose them. Without a run directory, a full list or a
+   * failed save they stay in `fresh` and wake. */
+  #mqTake(st: AgentState, fresh: Held[]): Held[] {
+    if (!st.lanes.market || this.#signalDir === undefined) return fresh;
+    this.#mqPrune(st);
+    const taken: Held[] = [];
+    const added: HeldItem[] = [];
+    const at = Date.now();
+    for (const d of fresh) {
+      if (d.lane !== 'market') continue;
+      const refs = quietBatch(d);
+      if (!refs || st.mq.held.length + added.length + refs.length > MAX_MARKET_HELD) continue;
+      added.push(...refs.map((r) => ({ ...r, at, p: true as const })));
+      taken.push(d);
+    }
+    if (!taken.length) return fresh;
+    const before = st.mq.held;
+    st.mq.held = [...before, ...added];
+    if (!this.#mqSave(st)) {
+      st.mq.held = before;
+      this.#log(`[${st.cfg.handle}] could not save the held Market updates; waking for them instead`);
+      return fresh;
+    }
+    for (const d of taken) {
+      st.handedOff.add(d.delivery_id);
+      st.capHeld.delete(d.delivery_id);
+    }
+    if (!st.mq.windowEnd) st.mq.windowEnd = at + this.#quietWindowMs;
+    return fresh.filter((d) => !taken.includes(d));
+  }
+
+  /** One `whats_owed` read, one at a time per agent. Only a complete,
+   * parseable answer is ok; an error, refusal, rate limit, bad shape or
+   * truncation is not. A good read prunes the handed set to what is still
+   * owed (an id that left and returns is new again). */
+  #mqRead(st: AgentState, signal?: AbortSignal, snapshot = false): Promise<OwedRead> {
+    const run = st.mq.chain.then(async (): Promise<OwedRead> => {
+      // A snapshot leaves `latest` to the settle or reminder that set it.
+      if (!snapshot) st.mq.latest = null;
+      this.#mqDay(st).checks++;
+      let result: OwedRead;
+      try {
+        result = parseOwed(await st.lanes.market!.client.whatsOwed({ signal, timeout: 10_000 }));
+      } catch {
+        result = { ok: false, why: 'read failed' };
+      }
+      if (result.ok && !snapshot) {
+        const kept = new Set([...st.mq.handed].filter((k) => (result as { ids: Set<string> }).ids.has(k)));
+        if (kept.size !== st.mq.handed.size) {
+          st.mq.handed = kept;
+          this.#mqSaveOwed(st);
+        }
+      }
+      return result;
+    });
+    st.mq.chain = run.catch(() => {});
+    return run;
+  }
+
+  /** After an accepted ordinary Market wake that pointed at whats_owed: what
+   * was owed as it went out counts as shown, so a later quiet batch doesn't
+   * wake again for a Task that wake already named (Pax #177). A failed read
+   * leaves the handed set as it was. */
+  #mqPromote(st: AgentState, snapshot: Promise<OwedRead>): void {
+    void snapshot.then(
+      (r) => {
+        if (!r.ok) return;
+        st.mq.handed = r.ids;
+        this.#mqSaveOwed(st);
+      },
+      () => {},
+    );
+  }
+
+  #mqSaveOwed(st: AgentState): void {
+    if (this.#signalDir !== undefined && !saveOwed(this.#signalDir, st.cfg.handle, st.mq.handed))
+      this.#log(`[${st.cfg.handle}] could not save the owed set; a restart may wake again for items already shown`);
+  }
+
+  #mqNew(st: AgentState, ids: Set<string>): number {
+    let n = 0;
+    for (const k of ids) if (!st.mq.handed.has(k)) n++;
+    return n;
+  }
+
+  /** After an accepted wake: the ids of the read that led to it are handed. */
+  #mqHanded(st: AgentState): void {
+    if (!st.mq.latest) return;
+    st.mq.handed = st.mq.latest;
+    st.mq.latest = null;
+    this.#mqSaveOwed(st);
+  }
+
+  /** Adds the held digest (not updates still waiting for their check) and the
+   * expired count to a wake. Returns the items it carries. */
+  #mqAttach(st: AgentState, wake: Wake): HeldItem[] {
+    if (!st.lanes.market) return [];
+    this.#mqPrune(st);
+    const items = st.mq.held.filter((it) => !it.p);
+    if (!items.length && !st.mq.expired) return [];
+    wake.market_held = {
+      items: items.map(({ at: _at, p: _p, ...ref }) => ref),
+      ...(st.mq.expired ? { expired: st.mq.expired } : {}),
+    };
+    return items;
+  }
+
+  /** After an accepted wake: what it carried is done; a Market wake also
+   * hands the owed ids its read found. */
+  #mqSent(st: AgentState, items: HeldItem[], wake: Wake, marketWake: boolean): void {
+    if (wake.market_held?.expired) st.mq.expired = 0;
+    if (marketWake) this.#mqHanded(st);
+    if (!items.length) return;
+    const sent = new Set(items);
+    st.mq.held = st.mq.held.filter((it) => !sent.has(it));
+    this.#mqSave(st);
+  }
+
+  /** The end of an owed-check window: one read decides for every update
+   * waiting. Nothing new owed: they join the digest. Anything new, or any
+   * doubt: one wake that names them. Returns how long to wait, or 0. */
+  async #mqSettle(st: AgentState, signal?: AbortSignal): Promise<number> {
+    const { handle } = st.cfg;
+    const waiting = st.mq.held.filter((it) => it.p);
+    if (!waiting.length || !st.lanes.market) {
+      st.mq.windowEnd = 0;
+      return 0;
+    }
+    // Read only when a wake could follow: no session or a reached cap would
+    // otherwise read whats_owed every retry for nothing (Pax #177).
+    const injector = st.injectors.at(-1);
+    if (!injector) return this.#retryMs * 5;
+    const cap = st.policy.waitMs('normal');
+    if (cap > 0) return cap;
+    const read = await this.#mqRead(st, signal);
+    if (signal?.aborted) return 0;
+    const fresh = read.ok ? this.#mqNew(st, read.ids) : 0;
+    const kinds = new Map<string, number>();
+    for (const it of waiting) kinds.set(it.kind, (kinds.get(it.kind) ?? 0) + 1);
+    const kindList = [...kinds].map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(', ');
+    if (read.ok && !fresh) {
+      st.mq.latest = null;
+      for (const it of waiting) delete it.p;
+      const day = this.#mqDay(st);
+      day.held += waiting.length;
+      day.lastHeldAt = Date.now();
+      if (!this.#mqSave(st)) this.#log(`[${handle}] could not save the held Market updates; a restart may wake for them again`);
+      this.#log(`[${handle}] Market: held ${waiting.length} quiet update(s) (${kindList}); nothing new owed`);
+      st.mq.windowEnd = st.mq.held.some((it) => it.p) ? Date.now() + this.#quietWindowMs : 0;
+      return 0;
+    }
+    this.#log(
+      `[${handle}] Market: waking for ${waiting.length} quiet update(s) (${kindList}); ${read.ok ? `${fresh} newly owed` : `owed check gave no answer (${read.why})`}`,
+    );
+    const wake: Wake = {
+      wake_id: randomUUID(),
+      agent: handle,
+      events: [],
+      resync_required: false,
+      market: { events: waiting.map(({ kind, entity_type, entity_id }) => ({ kind, entity_type, entity_id })) },
+    };
+    if (read.ok) {
+      st.mq.latest = read.ids;
+      if (fresh) wake.owed_new = fresh;
+    }
+    const attached = this.#mqAttach(st, wake);
+    if (st.backlog) wake.backlog = structuredClone(st.backlog);
+    this.#noteLastWake(st, wake, 'normal');
+    await this.#noteProfile(st, wake, signal);
+    const result = await settle(injector.deliver(wake));
+    if (result !== 'accepted') st.mq.latest = null;
+    if (result === 'gone') {
+      this.#drop(st, injector);
+      return st.injectors.length ? 1 : this.#retryMs;
+    }
+    if (result !== 'accepted') return Math.min(60_000, this.#retryMs * 4);
+    this.#signal(handle, 'woke');
+    st.policy.record('normal');
+    st.stats.wakes++;
+    st.stats.events += waiting.length;
+    if (wake.backlog) st.backlog = null;
+    if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = Date.now() + st.cfg.reminder.everyMs;
+    const gone = new Set<HeldItem>(waiting);
+    st.mq.held = st.mq.held.filter((it) => !gone.has(it));
+    this.#mqSent(st, attached, wake, true);
+    this.#mqSave(st);
+    st.mq.windowEnd = st.mq.held.some((it) => it.p) ? Date.now() + this.#quietWindowMs : 0;
+    this.#log(`[${handle}] woke ${injector.kind} with ${waiting.length} Market update(s) after an owed check`);
     return 0;
   }
 }
