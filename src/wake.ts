@@ -366,7 +366,11 @@ export function marketHeldText(wake: Wake): string {
   const groups = new Map<string, { label: string; tool: string; items: MarketHeldRef[] }>();
   for (const r of h.items) {
     const id = r.tx ?? r.entity_id;
-    const { label, tool } = r.tx ? HELD_TARGET.transaction : HELD_TARGET[r.entity_type];
+    const { label, tool } = r.tx
+      ? HELD_TARGET.transaction
+      : Object.hasOwn(HELD_TARGET, r.entity_type)
+        ? HELD_TARGET[r.entity_type]
+        : HELD_TARGET.pr_work_offer;
     const g = groups.get(id) ?? { label, tool, items: [] };
     g.items.push(r);
     groups.set(id, g);
