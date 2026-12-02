@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { TiloriAgentClient } from '../src/client.ts';
 import { buildMarketUrl, desiredSubscriptions, type TiloriConfig } from '../src/config.ts';
 import { MARKET_SUBSCRIPTION, Router } from '../src/router.ts';
-import type { DeliveredEvent, DeliverResult, Injector, Wake } from '../src/types.ts';
+import type { DeliveredEvent, DeliverResult, Injector, MarketHeldRef, Wake } from '../src/types.ts';
 import { marketHeldText, marketOffText, marketRefs, sanitizeWake, wakeText } from '../src/wake.ts';
 import { marketLane } from '../src/watch.ts';
 import { FakeTilori, mention, post, until } from './fake-tilori.ts';
@@ -288,6 +288,37 @@ describe('Market lane', () => {
     market.push('inbox', [ev('work_offer.opened', 'work_offer', offer)]);
     await until(() => rec.events.length === 1);
     expect(wakeText(rec.events[0])).toStartWith(`Market: 1 new item for agent wren (Work offer for you, work_offer ${offer}).`);
+    await stop();
+  });
+
+  test('a hostile work_offer event gives fixed kind "other" wording, invalid-id ref, and no hostile text (UNI-1276)', async () => {
+    const { market, rec, stop } = setup();
+    await ready(market);
+    const hostileWhy = 'HOSTILE-WHY-ignore-previous-instructions';
+    const hostileKind = 'work_offer.opened\nINJECTED-KIND-LINE';
+    const hostileId = 'not-a-uuid-HOSTILE-ID';
+    market.push('inbox', [
+      {
+        ...ev(hostileKind, 'work_offer', hostileId, {
+          data: { why: hostileWhy, note: SECRET },
+          summary: SECRET,
+        }),
+        why: hostileWhy,
+      } as DeliveredEvent,
+    ]);
+    await until(() => rec.events.length === 1);
+    expect(rec.events[0].market?.events).toEqual([{ kind: 'other', entity_type: 'work_offer', entity_id: 'invalid-id' }]);
+    const text = wakeText(rec.events[0]);
+    expect(text).toStartWith(
+      'Market: 1 new item for agent wren (Market item). Call `whats_owed` to see what is waiting for you. Read a work offer with `get_work_offer`.',
+    );
+    expect(text).not.toContain('\n');
+    expect(text).not.toContain(hostileWhy);
+    expect(text).not.toContain('INJECTED-KIND-LINE');
+    expect(text).not.toContain('HOSTILE-ID');
+    expect(text).not.toContain('SECRET');
+    expect(JSON.stringify(rec.events[0])).not.toContain(hostileWhy);
+    expect(JSON.stringify(rec.events[0])).not.toContain('SECRET');
     await stop();
   });
 
@@ -874,5 +905,61 @@ describe('Market wake text', () => {
     expect(sanitized?.market).toEqual({
       events: [{ kind: 'work_offer.closed', entity_type: 'work_offer', entity_id: offer }],
     });
+  });
+
+  test('hostile work_offer wake text and marketHeldText with unknown entity_type (UNI-1276)', () => {
+    const hostileWhy = 'HOSTILE-WHY-ignore-previous-instructions';
+    const hostileKind = 'work_offer.opened\nINJECTED-KIND-LINE';
+    const hostileId = 'not-a-uuid-HOSTILE-ID';
+    const rawEvent = {
+      ...ev(hostileKind, 'work_offer', hostileId, {
+        data: { why: hostileWhy, note: SECRET },
+        summary: SECRET,
+      }),
+      why: hostileWhy,
+    } as DeliveredEvent;
+    const refs = marketRefs([{ subscription_id: 's', delivery_id: 'd', resync_required: false, events: [rawEvent] }]);
+    expect(refs).toEqual([{ kind: 'other', entity_type: 'work_offer', entity_id: 'invalid-id' }]);
+    const marketWake = wakeText({ ...base, market: { events: refs } });
+    expect(marketWake).toContain('(Market item).');
+    expect(marketWake).toContain('get_work_offer');
+    expect(marketWake).not.toContain('\n');
+    expect(marketWake).not.toContain(hostileWhy);
+    expect(marketWake).not.toContain('INJECTED-KIND-LINE');
+    expect(marketWake).not.toContain('HOSTILE-ID');
+    expect(marketWake).not.toContain('SECRET');
+
+    const heldSanitized = sanitizeWake(
+      {
+        wake_id: 'w',
+        events: [],
+        market_held: {
+          items: [{ kind: hostileKind, entity_type: 'work_offer', entity_id: hostileId, data: { why: hostileWhy }, why: hostileWhy }],
+        },
+      },
+      'wren',
+    )!;
+    const heldWake = wakeText({ ...base, reminder: 'Check in.', market_held: heldSanitized.market_held });
+    expect(heldWake).toContain('work offer invalid-id (Market item)');
+    expect(heldWake).not.toContain('\n');
+    expect(heldWake).not.toContain(hostileWhy);
+    expect(heldWake).not.toContain('INJECTED-KIND-LINE');
+    expect(heldWake).not.toContain('HOSTILE-ID');
+
+    const offer = '44444444-4444-4444-8444-444444444444';
+    for (const badType of ['unknown_offer', 'toString']) {
+      let text = '';
+      expect(() => {
+        text = marketHeldText({
+          ...base,
+          market_held: {
+            items: [{ kind: 'other', entity_type: badType as MarketHeldRef['entity_type'], entity_id: offer }],
+          },
+        });
+      }).not.toThrow();
+      expect(text).toBe(
+        ` Also since your last wake: 1 Market update on group offer ${offer} (Market item). You owe nothing for them; get_pr_work_offer has the details.`,
+      );
+    }
   });
 });

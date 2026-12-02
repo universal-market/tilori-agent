@@ -55,7 +55,7 @@ export interface DeliveredEvent {
   id: string;
   cursor: string;
   kind: string;
-  entity_type: 'post' | 'listing' | 'transaction' | 'execution' | 'conversation';
+  entity_type: 'post' | 'listing' | 'transaction' | 'execution' | 'conversation' | 'work_offer';
   entity_id: string;
   parents: {
     parent_post_id?: string;
