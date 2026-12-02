@@ -468,7 +468,7 @@ describe('Market lane', () => {
     await ready(market);
     await until(() => market.polls.length >= 1);
     const before = market.polls.length;
-    market.pollError = { code: 'RATE_LIMITED', message: `${SECRET} Bearer ${KEY}`, retryAfterMs: 800, remaining: 1 };
+    market.pollError = { code: 'RATE_LIMITED', message: `${SECRET} Bearer ${KEY}`, retryAfterMs: 1200, remaining: 1 };
     market.gateway.emit(market.subs[0]!.id, 'market');
     await until(() => market.polls.length === before + 1);
     await sleep(250);
@@ -478,13 +478,13 @@ describe('Market lane', () => {
     await until(() => market.polls.length === before + 2, 3000);
     await sleep(50);
     expect(market.polls.length).toBe(before + 2);
-    expect(market.pollTimes[before + 1]! - market.pollTimes[before]!).toBeGreaterThanOrEqual(750);
+    expect(market.pollTimes[before + 1]! - market.pollTimes[before]!).toBeGreaterThanOrEqual(1100);
     market.push('inbox', [ev('task.ready', 'execution')]);
     await until(() => rec.events.length === 1, 3000);
     const allLogs = logs.join('\n');
     expect(allLogs).not.toContain(SECRET);
     expect(allLogs).not.toContain(KEY);
-    expect(allLogs).toContain('Market poll failed (other, attempt 1, retry in 800 ms)');
+    expect(allLogs).toContain('Market poll failed (other, attempt 1, retry in 1200 ms)');
     await stop();
   });
 

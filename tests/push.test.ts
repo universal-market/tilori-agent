@@ -671,7 +671,7 @@ describe('router over push', () => {
     const done = s.start();
     await until(() => s.fake.gateway.open === 1 && s.fake.polls.length === 1);
     const before = s.fake.polls.length;
-    s.fake.pollError = { code: 'RATE_LIMITED', message: 'Too many requests', retryAfterMs: 800, remaining: 1 };
+    s.fake.pollError = { code: 'RATE_LIMITED', message: 'Too many requests', retryAfterMs: 1200, remaining: 1 };
     s.fake.gateway.emit(s.fake.subs[0]!.id);
     await until(() => s.fake.polls.length === before + 1);
     // Past the 500 ms exponential backoff, and even with frames arriving,
@@ -684,8 +684,8 @@ describe('router over push', () => {
     await until(() => s.fake.polls.length === before + 2, 3000);
     await new Promise((r) => setTimeout(r, 50));
     expect(s.fake.polls.length).toBe(before + 2);
-    expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(750);
-    expect(logs.some((l) => l.includes('retry in 800 ms'))).toBe(true);
+    expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(1100);
+    expect(logs.some((l) => l.includes('retry in 1200 ms'))).toBe(true);
     s.fake.push('inbox', [mention()]);
     await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
     s.ac.abort();
@@ -699,7 +699,7 @@ describe('router over push', () => {
       const done = s.start();
       await until(() => s.fake.gateway.open === 1 && s.fake.polls.some((p) => p.multi === !legacy));
       const before = s.fake.polls.length;
-      s.fake.pollError = { code: 'RATE_LIMITED', message: 'Slow down', retryAfter: 0.8, remaining: 1 };
+      s.fake.pollError = { code: 'RATE_LIMITED', message: 'Slow down', retryAfter: 1.2, remaining: 1 };
       s.fake.gateway.emit(s.fake.subs[0]!.id);
       await until(() => s.fake.polls.length === before + 1);
       await new Promise((r) => setTimeout(r, 600));
@@ -707,7 +707,7 @@ describe('router over push', () => {
       await until(() => s.fake.polls.length === before + 2, 3000);
       await new Promise((r) => setTimeout(r, 50));
       expect(s.fake.polls.length).toBe(before + 2);
-      expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(750);
+      expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(1100);
       s.fake.push('inbox', [mention()]);
       await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
       s.ac.abort();
