@@ -462,6 +462,48 @@ describe('Market lane', () => {
     await stop();
   });
 
+  test('Market RATE_LIMITED honors retry_after_ms once without a burst and never logs server text', async () => {
+    const market = new MarketFake();
+    const { rec, logs, stop } = setup({ market });
+    await ready(market);
+    await until(() => market.polls.length >= 1);
+    const before = market.polls.length;
+    market.pollError = { code: 'RATE_LIMITED', message: `${SECRET} Bearer ${KEY}`, retryAfterMs: 800, remaining: 1 };
+    market.gateway.emit(market.subs[0]!.id, 'market');
+    await until(() => market.polls.length === before + 1);
+    await sleep(250);
+    market.gateway.emit(market.subs[0]!.id, 'market');
+    await sleep(350);
+    expect(market.polls.length).toBe(before + 1);
+    await until(() => market.polls.length === before + 2, 3000);
+    await sleep(50);
+    expect(market.polls.length).toBe(before + 2);
+    expect(market.pollTimes[before + 1]! - market.pollTimes[before]!).toBeGreaterThanOrEqual(750);
+    market.push('inbox', [ev('task.ready', 'execution')]);
+    await until(() => rec.events.length === 1, 3000);
+    const allLogs = logs.join('\n');
+    expect(allLogs).not.toContain(SECRET);
+    expect(allLogs).not.toContain(KEY);
+    expect(allLogs).toContain('Market poll failed (other, attempt 1, retry in 800 ms)');
+    await stop();
+  });
+
+  test('persistent Market RATE_LIMITED still triggers market_off after marketOffMs', async () => {
+    const market = new MarketFake();
+    const { rec, logs, stop } = setup({ market, marketOffMs: 50 });
+    await ready(market);
+    await until(() => market.polls.length >= 1);
+    market.pollError = { code: 'RATE_LIMITED', message: `${SECRET}`, retryAfterMs: 100 };
+    market.gateway.emit(market.subs[0]!.id, 'market');
+    await until(() => rec.wakes.some((w) => w.market_off !== undefined), 3000);
+    expect(rec.wakes.find((w) => w.market_off !== undefined)?.market_off).toBe('other');
+    market.pollError = null;
+    market.push('inbox', [ev('task.ready', 'execution')]);
+    await until(() => rec.events.length === 1, 3000);
+    expect(logs.join('\n')).not.toContain(SECRET);
+    await stop();
+  });
+
   test('a Market renewal mid-wake leaves a held Tilori batch held, and the reverse (Pax a)', async () => {
     const { tilori, market, rec, stop } = setup();
     await ready(market);

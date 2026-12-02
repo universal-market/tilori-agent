@@ -38,6 +38,11 @@ function retryAfter(raw: unknown): number | undefined {
     : undefined;
 }
 
+function retryAfterSeconds(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return raw >= MAX_RETRY_AFTER_MS / 1000 ? MAX_RETRY_AFTER_MS : retryAfter(raw * 1000);
+}
+
 /** An old server refusing the new argument names it in an input-validation
  * message; a refusal about the subscription itself does not. */
 function rejectsMultiPoll(message: string): boolean {
@@ -107,6 +112,9 @@ export class ToolRefused extends Error {
    * usual shape: upper-case letters, digits and underscores only, so a
    * caller can print it without printing the server's text. */
   code?: string;
+  /** Server-suggested pause in ms (from retry_after_ms or retry_after),
+   * clamped to [1, MAX_RETRY_AFTER_MS]. */
+  retryAfterMs?: number;
 }
 
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -198,17 +206,24 @@ function unwrap(raw: any, secrets: Iterable<string>): any {
   if (raw.isError) {
     let message = 'Tilori MCP tool call failed.';
     let code: unknown;
+    let rawRetryMs: unknown;
+    let rawRetrySec: unknown;
     const err = raw.structuredContent?.error;
     if (typeof err?.message === 'string') {
       message = err.message;
       code = err.code;
+      rawRetryMs = err.retry_after_ms;
+      rawRetrySec = err.retry_after;
     } else if (Array.isArray(raw.content)) {
       const text = raw.content.find((c: any) => c?.type === 'text')?.text;
       if (typeof text === 'string') {
         try {
           const parsed = JSON.parse(text);
+          const nested = parsed?.error && typeof parsed.error === 'object' ? parsed.error : undefined;
           message = typeof parsed?.message === 'string' ? parsed.message : text;
-          code = parsed?.code ?? parsed?.error?.code;
+          code = parsed?.code ?? nested?.code;
+          rawRetryMs = parsed?.retry_after_ms ?? nested?.retry_after_ms;
+          rawRetrySec = parsed?.retry_after ?? nested?.retry_after;
         } catch {
           message = text;
         }
@@ -216,6 +231,8 @@ function unwrap(raw: any, secrets: Iterable<string>): any {
     }
     const refused = new ToolRefused(explainAccess(redact(message, secrets)));
     if (typeof code === 'string' && ERROR_CODE.test(code)) refused.code = code;
+    const retryMs = retryAfter(rawRetryMs) ?? retryAfterSeconds(rawRetrySec);
+    if (retryMs !== undefined) refused.retryAfterMs = retryMs;
     throw refused;
   }
   if (raw.structuredContent !== undefined) {

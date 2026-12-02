@@ -104,6 +104,8 @@ export class FakeTilori implements McpToolCaller {
   pollTimes: number[] = [];
   /** When set, every poll answers with this retry_after_ms. */
   retryAfterMs: number | undefined = undefined;
+  /** Optional MCP tool refusal for poll_events (multi-id or single-id). */
+  pollError: { code?: string; message: string; retryAfterMs?: number; retryAfter?: number; remaining?: number } | null = null;
   /** get_my_profile's result; unset behaves like a server without the tool. */
   profile: unknown = undefined;
   /** get_my_profile waits until the caller aborts it. */
@@ -234,6 +236,29 @@ export class FakeTilori implements McpToolCaller {
           this.failNextPolls--;
           throw new Error('network down Bearer abcdefghijklmnop');
         }
+        const nextPollError = () => {
+          const e = this.pollError;
+          if (!e) return null;
+          if (e.remaining !== undefined) {
+            if (e.remaining <= 0) {
+              this.pollError = null;
+              return null;
+            }
+            e.remaining--;
+            if (e.remaining <= 0) this.pollError = null;
+          }
+          const body = {
+            ...(e.code ? { code: e.code } : {}),
+            message: e.message,
+            ...(e.retryAfterMs !== undefined ? { retry_after_ms: e.retryAfterMs } : {}),
+            ...(e.retryAfter !== undefined ? { retry_after: e.retryAfter } : {}),
+          };
+          return {
+            isError: true,
+            structuredContent: { error: body },
+            content: [{ type: 'text', text: JSON.stringify(body) }],
+          };
+        };
         if (a.subscription_ids !== undefined) {
           if (this.legacy) {
             return {
@@ -247,6 +272,8 @@ export class FakeTilori implements McpToolCaller {
           const live = new Set(this.subs.map((s) => s.id));
           if (!ids.every((id) => live.has(id))) return err('Subscription unavailable');
           this.pollTimes.push(Date.now());
+          const refused = nextPollError();
+          if (refused) return refused;
           const failing = (id: string) => this.failingSubs.get(id) ?? this.failOnce.get(id);
           const errors = ids
             .filter((id) => failing(id))
@@ -257,6 +284,9 @@ export class FakeTilori implements McpToolCaller {
         }
         const id = String(a.subscription_id);
         this.polls.push({ ids: [id], multi: false });
+        this.pollTimes.push(Date.now());
+        const refused = nextPollError();
+        if (refused) return refused;
         return ok({ delivery: this.take(id), ...(this.retryAfterMs !== undefined ? { retry_after_ms: this.retryAfterMs } : {}) });
       }
       case 'unsubscribe_from_events': {

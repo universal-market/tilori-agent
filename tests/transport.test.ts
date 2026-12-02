@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { ACCESS_HINT, KeyRejected, TiloriAgentClient, URL_SHAPE } from '../src/client.ts';
+import { ACCESS_HINT, KeyRejected, MAX_RETRY_AFTER_MS, TiloriAgentClient, ToolRefused, URL_SHAPE } from '../src/client.ts';
 import { failReason } from '../src/router.ts';
 import { desiredSubscriptions, loadConfig, saveConfig } from '../src/config.ts';
 import { writeKey } from '../src/keys.ts';
@@ -934,4 +934,116 @@ describe('key and URL errors say what to do (UNI-760)', () => {
     expect(existsSync(join(dir, 'tilori', 'agents', 'wren.key'))).toBe(false);
     rmSync(dir, { recursive: true, force: true });
   }, 15000);
+});
+
+describe('ToolRefused retry_after extraction', () => {
+  const refuseWith = async (raw: unknown): Promise<ToolRefused> => {
+    const c = new TiloriAgentClient({
+      url: new URL('http://127.0.0.1:1/mcp/tilori/v1'),
+      apiKey: KEY,
+      mcpClient: { async callTool() { return raw; } },
+    });
+    const err = await c.listSubscriptions().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolRefused);
+    return err as ToolRefused;
+  };
+
+  test('extracts and clamps retry_after_ms from structuredContent.error', async () => {
+    const err = await refuseWith({
+      isError: true,
+      structuredContent: { error: { code: 'RATE_LIMITED', message: `Slow down ${KEY}`, retry_after_ms: 1500 } },
+    });
+    expect(err.code).toBe('RATE_LIMITED');
+    expect(err.retryAfterMs).toBe(1500);
+    expect(err.message).toBe('Slow down [REDACTED]');
+
+    const fractional = await refuseWith({
+      isError: true,
+      structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after_ms: 12.3 } },
+    });
+    expect(fractional.retryAfterMs).toBe(13);
+
+    for (const huge of [120_000, 1e308]) {
+      const clamped = await refuseWith({
+        isError: true,
+        structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after_ms: huge } },
+      });
+      expect(clamped.retryAfterMs).toBe(MAX_RETRY_AFTER_MS);
+    }
+  });
+
+  test('falls back to retry_after (seconds) when retry_after_ms is absent or invalid', async () => {
+    const absent = await refuseWith({
+      isError: true,
+      structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after: 2 } },
+    });
+    expect(absent.retryAfterMs).toBe(2000);
+
+    for (const [badMs, sec, expected] of [
+      [0, 1.5, 1500],
+      [-5, 3, 3000],
+      ['500', 0.5, 500],
+      [NaN, 1, 1000],
+      [Infinity, 0.25, 250],
+    ] as const) {
+      const err = await refuseWith({
+        isError: true,
+        structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after_ms: badMs, retry_after: sec } },
+      });
+      expect(err.retryAfterMs).toBe(expected);
+    }
+
+    for (const largeSec of [120, 1e308]) {
+      const clamped = await refuseWith({
+        isError: true,
+        structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after: largeSec } },
+      });
+      expect(clamped.retryAfterMs).toBe(MAX_RETRY_AFTER_MS);
+    }
+
+    for (const bad of [0, -1, NaN, Infinity, -Infinity, '10', null]) {
+      const rejected = await refuseWith({
+        isError: true,
+        structuredContent: { error: { code: 'RATE_LIMITED', message: 'wait', retry_after: bad } },
+      });
+      expect(rejected.retryAfterMs).toBeUndefined();
+    }
+  });
+
+  test('extracts retry_after_ms and retry_after from JSON text fallback (top-level and nested error)', async () => {
+    const topMs = await refuseWith({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ code: 'RATE_LIMITED', message: 'slow down', retry_after_ms: 2500 }) }],
+    });
+    expect(topMs.code).toBe('RATE_LIMITED');
+    expect(topMs.message).toBe('slow down');
+    expect(topMs.retryAfterMs).toBe(2500);
+
+    const topSec = await refuseWith({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ code: 'RATE_LIMITED', message: 'slow down', retry_after: 4 }) }],
+    });
+    expect(topSec.retryAfterMs).toBe(4000);
+
+    const nestedMs = await refuseWith({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ error: { code: 'RATE_LIMITED', message: 'slow down', retry_after_ms: 3500 } }) }],
+    });
+    expect(nestedMs.code).toBe('RATE_LIMITED');
+    expect(nestedMs.retryAfterMs).toBe(3500);
+
+    const nestedSec = await refuseWith({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ error: { code: 'RATE_LIMITED', retry_after_ms: 0, retry_after: 1e308 } }) }],
+    });
+    expect(nestedSec.code).toBe('RATE_LIMITED');
+    expect(nestedSec.retryAfterMs).toBe(MAX_RETRY_AFTER_MS);
+
+    const badCode = await refuseWith({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ code: 'rate-limited', message: 'bad', retry_after_ms: 1000 }) }],
+    });
+    expect(badCode.code).toBeUndefined();
+    expect(badCode.retryAfterMs).toBe(1000);
+  });
 });
