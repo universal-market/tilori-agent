@@ -665,6 +665,102 @@ describe('router over push', () => {
     await done;
   });
 
+  test('RATE_LIMITED refusal with retry_after_ms waits once without a backoff burst or early frame wakeup', async () => {
+    const logs: string[] = [];
+    const s = setupPush(0, 0, { logger: (m) => logs.push(m) });
+    const done = s.start();
+    await until(() => s.fake.gateway.open === 1 && s.fake.polls.length === 1);
+    const before = s.fake.polls.length;
+    s.fake.pollError = { code: 'RATE_LIMITED', message: 'Too many requests', retryAfterMs: 800, remaining: 1 };
+    s.fake.gateway.emit(s.fake.subs[0]!.id);
+    await until(() => s.fake.polls.length === before + 1);
+    // Past the 500 ms exponential backoff, and even with frames arriving,
+    // no intermediate poll has occurred.
+    await new Promise((r) => setTimeout(r, 250));
+    s.fake.gateway.emit(s.fake.subs[0]!.id);
+    await new Promise((r) => setTimeout(r, 350));
+    s.fake.gateway.emit(s.fake.subs[0]!.id);
+    expect(s.fake.polls.length).toBe(before + 1);
+    await until(() => s.fake.polls.length === before + 2, 3000);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.fake.polls.length).toBe(before + 2);
+    expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(750);
+    expect(logs.some((l) => l.includes('retry in 800 ms'))).toBe(true);
+    s.fake.push('inbox', [mention()]);
+    await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
+    s.ac.abort();
+    await done;
+  });
+
+  test('RATE_LIMITED refusal falls back to retry_after seconds and works on single-id polls too', async () => {
+    for (const legacy of [false, true]) {
+      const s = setupPush();
+      s.fake.legacy = legacy;
+      const done = s.start();
+      await until(() => s.fake.gateway.open === 1 && s.fake.polls.some((p) => p.multi === !legacy));
+      const before = s.fake.polls.length;
+      s.fake.pollError = { code: 'RATE_LIMITED', message: 'Slow down', retryAfter: 0.8, remaining: 1 };
+      s.fake.gateway.emit(s.fake.subs[0]!.id);
+      await until(() => s.fake.polls.length === before + 1);
+      await new Promise((r) => setTimeout(r, 600));
+      expect(s.fake.polls.length).toBe(before + 1);
+      await until(() => s.fake.polls.length === before + 2, 3000);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(s.fake.polls.length).toBe(before + 2);
+      expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(750);
+      s.fake.push('inbox', [mention()]);
+      await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
+      s.ac.abort();
+      await done;
+    }
+  });
+
+  test('persistent RATE_LIMITED still triggers the Tilori stall alert after stallMinutes', async () => {
+    const fake = new FakeTilori();
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({ direct_messages: false }), push: fake.gateway.options(), stallMinutes: 1 }],
+      logger: (m) => logs.push(m),
+      retryMs: 10,
+      coalesceMs: 0,
+      plainHoldMs: 0,
+      directPauseMs: 0,
+      pushPollGapMs: 0,
+      pollFailMs: 50,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+    await until(() => fake.gateway.open === 1 && fake.polls.length === 1);
+    fake.pollError = { code: 'RATE_LIMITED', message: 'Rate limited', retryAfterMs: 100 };
+    fake.gateway.emit(fake.subs[0]!.id);
+    await until(() => inj.wakes.some((w) => w.polls?.state === 'failing'), 3000);
+    const failing = inj.wakes.find((w) => w.polls?.state === 'failing')!;
+    expect(failing.polls).toMatchObject({ state: 'failing', reason: 'refused' });
+    fake.pollError = null;
+    await until(() => inj.wakes.some((w) => w.polls?.state === 'ok'), 3000);
+    ac.abort();
+    await done;
+  });
+
+  test('non-RATE_LIMITED ToolRefused ignores retry_after_ms and uses normal 500 ms backoff', async () => {
+    const s = setupPush();
+    const done = s.start();
+    await until(() => s.fake.gateway.open === 1 && s.fake.polls.length === 1);
+    const before = s.fake.polls.length;
+    s.fake.pollError = { code: 'INTERNAL', message: 'Transient error', retryAfterMs: 5_000, remaining: 1 };
+    s.fake.gateway.emit(s.fake.subs[0]!.id);
+    await until(() => s.fake.polls.length === before + 1);
+    await until(() => s.fake.polls.length === before + 2, 2000);
+    expect(s.fake.polls.length).toBe(before + 2);
+    const elapsed = s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!;
+    expect(elapsed).toBeGreaterThanOrEqual(450);
+    expect(elapsed).toBeLessThan(1_500);
+    s.ac.abort();
+    await done;
+  });
+
   test('the catch-up wait is a minute, plus or minus a fifth', () => {
     expect(PUSH_CATCHUP_MS).toBe(60_000);
     expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0.5)).toBe(60_000);

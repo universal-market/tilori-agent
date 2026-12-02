@@ -1361,8 +1361,12 @@ export class Router {
         }
         failures++;
         const backoff = Math.min(30_000, 500 * 2 ** (failures - 1));
-        const line = () => `Tilori error (attempt ${failures}, retry in ${backoff} ms): ${msg}`;
-        await sleep(this.#laneFailed(st, lane, cause, 'poll', failures, backoff, line), signal);
+        const wait =
+          cause instanceof ToolRefused && cause.code === 'RATE_LIMITED' && cause.retryAfterMs !== undefined
+            ? Math.max(backoff, cause.retryAfterMs)
+            : backoff;
+        const line = () => `Tilori error (attempt ${failures}, retry in ${wait} ms): ${msg}`;
+        await sleep(this.#laneFailed(st, lane, cause, 'poll', failures, wait, line), signal);
       }
     }
   }
