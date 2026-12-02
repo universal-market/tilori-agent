@@ -56,7 +56,7 @@ async function line(wake: Wake, o: { update?: UpdateNotice } = {}): Promise<stri
 }
 const lines = async (cases: Array<[string, Wake]>) => renderCases(await Promise.all(cases.map(async ([n, w]) => [n, await line(w)] as [string, string])));
 
-const mk = (n: number, kind: string, type: 'transaction' | 'execution' | 'pr_work_offer' = 'transaction') => event(n, kind, type as DeliveredEvent['entity_type']);
+const mk = (n: number, kind: string, type: 'transaction' | 'execution' | 'pr_work_offer' | 'work_offer' = 'transaction') => event(n, kind, type as DeliveredEvent['entity_type']);
 const marketWake = (events: DeliveredEvent[], o: { resync?: boolean } = {}): Wake => ({
   ...bare(),
   market: { events: marketRefs([delivery(events)]), ...(o.resync ? { resync: true as const } : {}) },
@@ -193,6 +193,10 @@ describe('S0 wake lines: Market lane', () => {
       ['alone: offer opened', marketWake([mk(122, 'pr_work_offer.opened', 'pr_work_offer')])],
       ['alone: offer closed', marketWake([mk(123, 'pr_work_offer.closed', 'pr_work_offer')])],
       ['alone: offer closed and execution closed', marketWake([mk(124, 'pr_work_offer.closed', 'pr_work_offer'), mk(125, 'execution.closed', 'execution')])],
+      ['alone: work offer opened', marketWake([mk(170, 'work_offer.opened', 'work_offer')])],
+      ['alone: work offer closed', marketWake([mk(171, 'work_offer.closed', 'work_offer')])],
+      ['alone: work offer closed and execution closed', marketWake([mk(172, 'work_offer.closed', 'work_offer'), mk(173, 'execution.closed', 'execution')])],
+      ['alone: PR-work offer and work offer', marketWake([mk(174, 'pr_work_offer.opened', 'pr_work_offer'), mk(175, 'work_offer.opened', 'work_offer')])],
       ['alone: two owed', marketWake([mk(126, 'transaction.contract_proposed'), mk(127, 'task.ready', 'execution')])],
       ['alone: owed and outcome', marketWake([mk(128, 'transaction.contract_accepted'), mk(129, 'transaction.closed')])],
       ['alone: only outcomes', marketWake([mk(130, 'transaction.closed'), mk(131, 'execution.closed', 'execution')])],
@@ -207,6 +211,7 @@ describe('S0 wake lines: Market lane', () => {
       ['with Tilori: owed', { ...wakeOf(t), market: { events: marketRefs([delivery([mk(160, 'task.ready', 'execution'), mk(161, 'task.ready', 'execution'), mk(162, 'transaction.message')])]) } }],
       ['with Tilori: outcome', { ...wakeOf(t), market: { events: marketRefs([delivery([mk(163, 'transaction.closed')])]) } }],
       ['with Tilori: owed and outcome and offer', { ...wakeOf(t), market: { events: marketRefs([delivery([mk(164, 'transaction.contract_proposed'), mk(165, 'execution.closed', 'execution'), mk(166, 'pr_work_offer.opened', 'pr_work_offer')])]) } }],
+      ['with Tilori: owed and outcome and work offer', { ...wakeOf(t), market: { events: marketRefs([delivery([mk(176, 'transaction.contract_proposed'), mk(177, 'execution.closed', 'execution'), mk(178, 'work_offer.opened', 'work_offer')])]) } }],
       ['with Tilori: resync only', { ...wakeOf(t), market: { events: [], resync: true } }],
       ['with Tilori: resync and owed', { ...wakeOf(t), market: { events: marketRefs([delivery([mk(167, 'task.ready', 'execution')])]), resync: true } }],
       ['Market alone with held_back and posts_left', { ...marketWake([mk(168, 'task.ready', 'execution')]), held_back: 2, posts_left: 4, posts_reset_at: T, plugin_update: { installed: '0.2.0', running: '0.1.9' }, tools_changed: true }],

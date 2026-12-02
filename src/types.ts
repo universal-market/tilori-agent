@@ -198,7 +198,8 @@ export interface Wake {
  * `other`), the entity type and a checked id. */
 export interface MarketRef {
   kind: string;
-  entity_type: 'transaction' | 'execution' | 'pr_work_offer';
+  /** UNI-1276: `work_offer` added beside `pr_work_offer` before the old path is removed. */
+  entity_type: 'transaction' | 'execution' | 'pr_work_offer' | 'work_offer';
   entity_id: string;
 }
 

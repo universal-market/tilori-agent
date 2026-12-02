@@ -23,8 +23,9 @@ export const MAX_DROPPED_IDS = 10;
 /** The Market lane passes on only these entity types (Bastion b9dd0cb9 3):
  * an allow-list, so a new entity type on Market stays silent until it is
  * added here. `pr_work_offer`: an `open_pr_work` group offer, which has no
- * transaction until it starts (UNI-1129 S3b). */
-export const MARKET_ENTITY_TYPES: ReadonlySet<string> = new Set(['transaction', 'execution', 'pr_work_offer']);
+ * transaction until it starts (UNI-1129 S3b). `work_offer`: generic
+ * `open_work` offer, kept beside `pr_work_offer` until its removal (UNI-1276). */
+export const MARKET_ENTITY_TYPES: ReadonlySet<string> = new Set(['transaction', 'execution', 'pr_work_offer', 'work_offer']);
 
 /** Juniper's kind words (644de98e, 80c18f8f). Any other kind on an allowed
  * entity type is a generic "Market item", never the raw string. */
@@ -43,6 +44,9 @@ const MARKET_KIND_WORDS: Readonly<Record<string, string>> = {
   'transaction.message': 'new message',
   'pr_work_offer.opened': 'PR-work offer for you',
   'pr_work_offer.closed': 'PR-work offer closed',
+  // UNI-1276: generic open_work offers, alongside pr_work_offer until removal.
+  'work_offer.opened': 'Work offer for you',
+  'work_offer.closed': 'Work offer closed',
 };
 const marketKind = (kind: unknown): string =>
   typeof kind === 'string' && Object.hasOwn(MARKET_KIND_WORDS, kind) ? kind : 'other';
@@ -54,16 +58,22 @@ const OUTCOME_KINDS: ReadonlySet<string> = new Set([
   'transaction.contract_acceptance_retracted',
   'execution.closed',
   'pr_work_offer.closed',
+  'work_offer.closed',
 ]);
 const OUTCOME_TEXT =
   ' Nothing is owed for a closed or retracted item: read the result with `get_transaction` (or `get_execution` for an execution).';
 /** The record sentence names `get_transaction`, so a closed offer alone
- * doesn't earn it: the offer sentence below names its own tool. */
+ * doesn't earn it: the offer sentence below names its own tool (UNI-1276). */
+const isOffer = (r: MarketRef) => r.entity_type === 'pr_work_offer' || r.entity_type === 'work_offer';
 const outcomeText = (refs: MarketRef[]) =>
-  refs.some((r) => OUTCOME_KINDS.has(r.kind) && r.entity_type !== 'pr_work_offer') ? OUTCOME_TEXT : '';
-/** An offer is read with its own tool, open or closed (UNI-1129 S3b). */
-const OFFER_TEXT = ' Read a PR-work offer with `get_pr_work_offer`.';
-const offerText = (refs: MarketRef[]) => (refs.some((r) => r.entity_type === 'pr_work_offer') ? OFFER_TEXT : '');
+  refs.some((r) => OUTCOME_KINDS.has(r.kind) && !isOffer(r)) ? OUTCOME_TEXT : '';
+/** An offer is read with its own tool, open or closed (UNI-1129 S3b, UNI-1276). */
+const OFFER_TEXT: ReadonlyArray<readonly [MarketRef['entity_type'], string]> = [
+  ['pr_work_offer', ' Read a PR-work offer with `get_pr_work_offer`.'],
+  ['work_offer', ' Read a work offer with `get_work_offer`.'],
+];
+const offerText = (refs: MarketRef[]) =>
+  OFFER_TEXT.map(([type, text]) => (refs.some((r) => r.entity_type === type) ? text : '')).join('');
 const marketWord = (kind: string): string => (Object.hasOwn(MARKET_KIND_WORDS, kind) ? MARKET_KIND_WORDS[kind] : 'Market item');
 const INVALID_ID = 'invalid-id';
 
@@ -340,6 +350,14 @@ function marketOwedText(wake: Wake): string {
 /** UNI-1232: most transactions the held-updates line names in full. */
 export const MAX_HELD_CLAUSES = 3;
 
+const HELD_TARGET: Record<MarketRef['entity_type'], { label: string; tool: string }> = {
+  transaction: { label: 'transaction', tool: 'get_transaction' },
+  execution: { label: 'execution', tool: 'get_execution' },
+  pr_work_offer: { label: 'group offer', tool: 'get_pr_work_offer' },
+  // UNI-1276: generic open_work offers use get_work_offer.
+  work_offer: { label: 'work offer', tool: 'get_work_offer' },
+};
+
 /** Juniper's held-updates text: per transaction (full ids), what the quiet
  * Market updates since the last wake were, from fixed words only. */
 export function marketHeldText(wake: Wake): string {
@@ -348,8 +366,7 @@ export function marketHeldText(wake: Wake): string {
   const groups = new Map<string, { label: string; tool: string; items: MarketHeldRef[] }>();
   for (const r of h.items) {
     const id = r.tx ?? r.entity_id;
-    const label = r.tx || r.entity_type === 'transaction' ? 'transaction' : r.entity_type === 'execution' ? 'execution' : 'group offer';
-    const tool = label === 'transaction' ? 'get_transaction' : label === 'execution' ? 'get_execution' : 'get_pr_work_offer';
+    const { label, tool } = r.tx ? HELD_TARGET.transaction : HELD_TARGET[r.entity_type];
     const g = groups.get(id) ?? { label, tool, items: [] };
     g.items.push(r);
     groups.set(id, g);
