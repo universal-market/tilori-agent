@@ -1,7 +1,6 @@
 import './setup.ts';
-import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { saveConfig, type TiloriConfig } from '../src/config.ts';
@@ -17,6 +16,7 @@ import {
   type PluginValues,
 } from '../src/plugin-sync.ts';
 import { allowHome } from './allow-home.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
 
 // UNI-882 (design fb13dbe9; Bastion e7060719, Juniper 794a2c07): tilori-agent
 // is the only writer of the plugin's tilori_url and market_url options.
@@ -41,6 +41,8 @@ function fake(current: PluginConfig | null, fail = false) {
   return calls;
 }
 const prodDefaults = { tilori_default: PROD_T, market_default: PROD_M };
+
+afterAll(removeTempDirs);
 
 afterEach(() => {
   setPluginIO({ read: async () => null, configure: async () => 'not in tests' });
@@ -138,7 +140,7 @@ describe('syncPlugin', () => {
   });
 
   test('another home: refused, with that home\'s launcher command; the plugin is not read', async () => {
-    const h = mkdtempSync(join(tmpdir(), 'sync-other-'));
+    const h = tempDir('sync-other-');
     chmodSync(h, 0o700);
     allowHome(h);
     process.env.TILORI_HOME = h;
@@ -237,7 +239,7 @@ describe('init (Pax d4ff9930 on tilori-agent#106)', () => {
 
 describe('claudeBinary (Bastion e7060719 2)', () => {
   test('skips relative and empty PATH entries; takes the first absolute one with an executable claude', () => {
-    const root = mkdtempSync(join(tmpdir(), 'claude-bin-'));
+    const root = tempDir('claude-bin-');
     const a = join(root, 'a');
     const b = join(root, 'b');
     mkdirSync(a);

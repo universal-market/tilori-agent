@@ -1,10 +1,12 @@
 import './setup.ts';
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeCapsSignal } from '../src/activity.ts';
 import { VERSION } from '../src/version.ts';
-import { expectSnapshot, normalise, renderCases, runCli, tempDir, type CliResult } from './s0-util.ts';
+import { expectSnapshot, normalise, removeTempDirs, renderCases, runCli, tempDir, type CliResult } from './s0-util.ts';
+
+afterAll(removeTempDirs);
 
 // UNI-1178 S0: characterization of the JSON and text the host plugin's hooks
 // read from tilori-agent at v0.3.18: `policy --hook` (SessionStart),

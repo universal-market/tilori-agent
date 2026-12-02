@@ -1,10 +1,12 @@
 import './setup.ts';
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { configurePluginWithClaude, readPluginConfigFromClaude } from '../src/hosts/claude/plugin-io.ts';
 import { setPluginIO, syncPlugin, SYNC_LINES } from '../src/plugin-sync.ts';
-import { expectSnapshot, normalise, renderCases, tempDir } from './s0-util.ts';
+import { expectSnapshot, normalise, removeTempDirs, renderCases, tempDir } from './s0-util.ts';
+
+afterAll(removeTempDirs);
 
 // UNI-1178 S0: characterization, at v0.3.18, of exactly what tilori-agent asks
 // Claude Code to do with `claude plugin configure`: the argv, the stdin, the

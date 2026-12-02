@@ -1,8 +1,8 @@
 import './setup.ts';
-import { mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
+import { removeTempDirs, tempDir } from './temp.ts';
 import { writeCapsSignal } from '../src/activity.ts';
 import { main } from '../src/cli.ts';
 import {
@@ -85,8 +85,10 @@ function stamp(name: string, ms: number) {
   utimesSync(p, ms / 1000, ms / 1000);
 }
 
+afterAll(removeTempDirs);
+
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'tilori-stopcheck-'));
+  dir = tempDir('tilori-stopcheck-');
   writeCapsSignal(dir, 'wren', true);
 });
 
@@ -127,7 +129,7 @@ describe('stopCheck', () => {
       writeFileSync(join(dir, 'caps-wren'), bad);
       expect(readCanAsk(dir, 'wren')).toBe(false);
     }
-    const other = mkdtempSync(join(tmpdir(), 'tilori-stopcheck-other-'));
+    const other = tempDir('tilori-stopcheck-other-');
     writeCapsSignal(other, 'iris', true);
     symlinkSync(join(other, 'caps-iris'), join(dir, 'caps-lark'));
     expect(readCanAsk(dir, 'lark')).toBe(false);
@@ -190,7 +192,7 @@ describe('noteAsked', () => {
   });
 
   test('a symlinked marker is refused', () => {
-    const other = mkdtempSync(join(tmpdir(), 'tilori-stopcheck-other-'));
+    const other = tempDir('tilori-stopcheck-other-');
     writeFileSync(join(other, 'target'), '');
     symlinkSync(join(other, 'target'), join(dir, 'asked-wren'));
     expect(() => noteAsked(ok, 'wren', dir, env().now)).toThrow();

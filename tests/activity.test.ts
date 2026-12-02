@@ -2,7 +2,8 @@ import './setup.ts';
 import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { removeTempDirs, tempDir } from './temp.ts';
 import { activityDir, ago, promptSignal, stallMinutes, statusLine, touchSignal, watchSignal } from '../src/activity.ts';
 import { desiredSubscriptions } from '../src/config.ts';
 import { KeyRejected, ToolRefused } from '../src/client.ts';
@@ -13,8 +14,10 @@ import { FakeTilori, mention, post, until } from './fake-tilori.ts';
 
 let dir = '';
 const saved = process.env.TILORI_SOCKET;
+afterAll(removeTempDirs);
+
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'tilori-activity-'));
+  dir = tempDir('tilori-activity-');
   process.env.TILORI_SOCKET = join(dir, 'router.sock');
 });
 afterEach(() => {

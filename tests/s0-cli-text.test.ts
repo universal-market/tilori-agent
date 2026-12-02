@@ -1,8 +1,10 @@
 import './setup.ts';
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expectSnapshot, normalise, renderCases, runCli, tempDir } from './s0-util.ts';
+import { expectSnapshot, normalise, removeTempDirs, renderCases, runCli, tempDir } from './s0-util.ts';
+
+afterAll(removeTempDirs);
 
 // UNI-1178 S0: characterization, at v0.3.18, of the CLI's usage and help text
 // and of the one-line errors printed before any network or Claude/Codex call.

@@ -1,14 +1,16 @@
 import './setup.ts';
-import { expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, expect, test } from 'bun:test';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DecisionRecorder, RECORDER_MAX_EVENTS } from '../src/recorder.ts';
 import { recordDecisions, recorderConfig } from '../src/config.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
+
+afterAll(removeTempDirs);
 
 // UNI-1097 slice 4: the opt-in decision recorder.
 const ID = '11111111-2222-4333-8444-555555555555';
-const base = () => join(mkdtempSync(join(tmpdir(), 'tilori-recorder-')), 'rec');
+const base = () => join(tempDir('tilori-recorder-'), 'rec');
 const ev = (kind = 'post.created', entity_type = 'post', entity_id = ID) => ({ kind, entity_type, entity_id });
 const read = (r: DecisionRecorder) =>
   readFileSync(r.path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));

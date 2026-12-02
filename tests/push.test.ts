@@ -1,7 +1,5 @@
 import './setup.ts';
-import { describe, expect, test } from 'bun:test';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { MAX_POLL_SUBSCRIPTIONS } from '../src/client.ts';
 import { PUSH_CATCHUP_MS, PUSH_POLL_GAP_MS, catchUpDelayMs } from '../src/router.ts';
@@ -28,6 +26,9 @@ import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { sanitizeWake, wakeText } from '../src/wake.ts';
 import { FakeTilori, mention, until } from './fake-tilori.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
+
+afterAll(removeTempDirs);
 
 const ENDPOINT = new URL('http://127.0.0.1:1/mcp/tilori/v1');
 const EVENTS = 'http://127.0.0.1:2/v1/events';
@@ -727,7 +728,7 @@ describe('push settings and status', () => {
   });
 
   test('push- round-trips, and a stale or foreign file reads as off', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tilori-push-'));
+    const dir = tempDir('tilori-push-');
     const now = Date.now();
     writePushSignal(dir, 'wren', { state: 'down', since: now - 120_000, next: now + 90_000 });
     const s = readPushSignal('wren', dir)!;

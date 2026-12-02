@@ -596,6 +596,12 @@ describe('the digest', () => {
       sanitizeWake({ wake_id: randomUUID(), agent: 'wren', events: [], resync_required: false, market_held: { items: [{ kind: 'pr_work_offer.closed', entity_type: 'pr_work_offer', entity_id: offer }] } }, 'wren')!,
     );
     expect(offerText).toContain(`on group offer ${offer} (`);
+    expect(offerText).toContain('get_pr_work_offer');
+    const workOffer = randomUUID();
+    const workOfferText = marketHeldText(
+      sanitizeWake({ wake_id: randomUUID(), agent: 'wren', events: [], resync_required: false, market_held: { items: [{ kind: 'work_offer.closed', entity_type: 'work_offer', entity_id: workOffer }] } }, 'wren')!,
+    );
+    expect(workOfferText).toContain(`on work offer ${workOffer} (Work offer closed). You owe nothing for them; get_work_offer has the details.`);
     expect(text).toContain('4 Market updates over a day old were acknowledged without a wake.');
     expect(text).toContain(txs[0]!);
     expect(text).not.toContain(txs[3]!);
