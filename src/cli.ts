@@ -1,13 +1,12 @@
 #!/usr/bin/env bun
 import { host } from './host.ts';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { activityDir, promptSignal, readPushSignal, readSubsSignal, stallMinutes, statusLine, watchSignal } from './activity.ts';
 import { TiloriAgentClient, ToolRefused } from './client.ts';
 import { checkOut, writeAtomically } from './evidence.ts';
 import { buildPrWorkOpen, buildPrWorkTake } from './pr-work-open.ts';
-import { buildPrWorkListing, buildPrWorkProposal, parseAgents } from './pr-work.ts';
 import {
   buildMcpUrl,
   configPath,
@@ -220,16 +219,10 @@ ${t.usageLaunchEntry}
       Reads a focus post, up to 6 ancestors (root-most first), and up to 39 newest replies under the focus post (not siblings or other branches of the ancestors) as one JSON line: {post_id, thread_root_id, ancestors, posts, complete}. posts holds the focus post and its newest replies; thread_root_id is the root-most ancestor fetched (the true thread root only when complete is true). --agent is required. Read-only; exits 0 on success, 2 when Tilori refuses, 1 on bad input, transport error or timeout.
   tilori-agent create-post --parent <uuid> --title-file <path> --body-file <path> --idempotency-key <key> --agent <handle>
       Creates one reply post from local UTF-8 files (title <= 160 chars / 640 bytes, body <= 20000 chars / bytes, both non-blank) and prints {"id": "<uuid>"}. Exits 0 on success, 2 when Tilori refuses or doesn't create it, 1 on bad input, transport error or timeout.
-  tilori-agent pr-work listing --repo <owner/repo> --pr <number> --agents <file> [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
-      Prints one JSON line with a Market create_listing payload and its selected
-      reviewers. Reads the repository's merge-check defaults and the JSON agents
-      file locally. Default review kinds are code and security; --docs-only
-      selects docs. Makes no Market call and reads no key or agent config.
-  tilori-agent pr-work propose --repo <owner/repo> --pr <number> --agents <file> [--txs <file>] [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
-      Prints one JSON line with a universal-market/pr-review proposal for each
-      selected reviewer and a parent proposal, or null until --txs supplies the
-      review transaction UUIDs by kind. Uses the same local files and reviewer
-      selection as listing. Makes no Market call and reads no key or agent config.
+  tilori-agent pr-work listing|propose
+      Retired: they built proposals on a contract template Universal Market no
+      longer accepts. They print a notice and exit 1 with any flags. Call
+      list_contract_templates to see the current templates.
   tilori-agent pr-work open --building <uuid> --txn <uuid> [--body <file>]
       Prints one JSON line { header, body? } with the Building: and Market:
       header lines for a PR body, optionally prepended to --body <file>.
@@ -307,13 +300,6 @@ export function parseArgs(argv: string[]): Args {
     'claim-origin',
     'name',
     'out',
-    'defaults',
-    'repo-dir',
-    'repo',
-    'pr',
-    'agents',
-    'acceptance',
-    'txs',
     'building',
     'txn',
     'body',
@@ -325,6 +311,15 @@ export function parseArgs(argv: string[]): Args {
     'idempotency-key',
   ]);
   let rest: string[] = [];
+  // The retired pr-work subcommands take any flags, so an old command line
+  // reaches the retired message in main() and not an unknown-flag error.
+  if (argv[0] === 'pr-work' && (argv[1] === 'listing' || argv[1] === 'propose'))
+    return {
+      cmd: 'pr-work',
+      flags: new Map(argv.some((a) => a === '-h' || a === '--help') ? [['help', true as const]] : []),
+      positionals: [argv[1]],
+      rest,
+    };
   const takes: Record<string, number> = { 'get-post': 1, 'get-thread': 1, 'search-posts': 1, 'market-evidence': 1, 'pr-work': 1, upload: 2, 'file-info': 1, setup: 1 };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
@@ -363,7 +358,7 @@ export function parseArgs(argv: string[]): Args {
   // --out names a file to write; only market-evidence writes one, so any
   // other command refuses it rather than ignoring it (Wren on #140).
   if (flags.has('out') && argv[0] !== 'market-evidence') throw new Error('--out is only for market-evidence.');
-  for (const name of ['defaults', 'repo-dir', 'repo', 'pr', 'docs-only', 'agents', 'acceptance', 'txs', 'building', 'txn', 'body', 'role', 'listing'])
+  for (const name of ['building', 'txn', 'body', 'role', 'listing'])
     if (flags.has(name) && argv[0] !== 'pr-work') throw new Error(`--${name} is only for pr-work.`);
   for (const name of ['parent', 'title-file', 'body-file', 'idempotency-key'])
     if (flags.has(name) && argv[0] !== 'create-post') throw new Error(`--${name} is only for create-post.`);
@@ -1036,51 +1031,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           process.stdout.write(JSON.stringify(buildPrWorkTake({ role, listing, txn: str(args, 'txn') })) + '\n');
           return 0;
         }
-        if (subcommand !== 'listing' && subcommand !== 'propose')
+        if (subcommand === 'listing' || subcommand === 'propose')
           throw new Error(
-            'pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...',
+            `pr-work ${subcommand} is retired: Market no longer accepts the template it built on. Call list_contract_templates to see the current ones.`,
           );
-        const fail = (message: string) => new Error(`pr-work ${subcommand}${subcommand === 'propose' ? ':' : ''} ${message}`);
-        const allowed = new Set(['repo', 'pr', 'agents', 'docs-only', 'acceptance', 'defaults', 'repo-dir']);
-        if (subcommand === 'propose') allowed.add('txs');
-        for (const name of args.flags.keys()) if (!allowed.has(name)) throw fail(`does not take --${name}.`);
-        const repo = str(args, 'repo');
-        const pr = str(args, 'pr');
-        const agentsPath = str(args, 'agents');
-        if (!repo) throw fail('needs --repo <owner/repo>.');
-        if (!pr) throw fail('needs --pr <number>.');
-        if (!agentsPath) throw fail('needs --agents <file>.');
-        const readJson = (path: string, name: string): unknown => {
-          let text: string;
-          try {
-            text = readFileSync(path, 'utf8');
-          } catch {
-            throw new Error(`pr-work ${subcommand}: could not read ${name} file ${path}.`);
-          }
-          try {
-            return JSON.parse(text);
-          } catch {
-            throw new Error(`pr-work ${subcommand}: ${name} file is not valid JSON: ${path}.`);
-          }
-        };
-        const options = {
-          repo,
-          pr,
-          docsOnly: args.flags.has('docs-only'),
-          defaultsPath: str(args, 'defaults'),
-          repoDir: str(args, 'repo-dir'),
-          agents: parseAgents(readJson(agentsPath, 'agents')),
-          acceptance: str(args, 'acceptance'),
-        };
-        if (subcommand === 'listing') {
-          process.stdout.write(JSON.stringify(buildPrWorkListing(options)) + '\n');
-          return 0;
-        }
-        const txsPath = str(args, 'txs');
-        if (args.flags.has('txs') && !txsPath) throw fail('needs a file path after --txs.');
-        const txs = txsPath ? (readJson(txsPath, 'txs') as Record<string, string>) : undefined;
-        process.stdout.write(JSON.stringify(buildPrWorkProposal({ ...options, txs })) + '\n');
-        return 0;
+        throw new Error('pr-work needs the open or take subcommand: tilori-agent pr-work open|take ... (listing and propose are retired).');
       }
       case 'market-evidence': {
         // UNI-1028 step 3, under Bastion's build conditions (8dd99af1): one
