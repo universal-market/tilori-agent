@@ -31,14 +31,14 @@ $ tilori-agent pr-work
 exit 1
 stdout: (empty)
 stderr: 
-tilori-agent: pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...
+tilori-agent: pr-work needs the open or take subcommand: tilori-agent pr-work open|take ... (listing and propose are retired).
 
 ### pr-work nonsense
 $ tilori-agent pr-work nonsense
 exit 1
 stdout: (empty)
 stderr: 
-tilori-agent: pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...
+tilori-agent: pr-work needs the open or take subcommand: tilori-agent pr-work open|take ... (listing and propose are retired).
 
 ### market-evidence
 $ tilori-agent market-evidence

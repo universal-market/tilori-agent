@@ -614,14 +614,22 @@ describe('watch: polling the claim', () => {
       },
     });
     process.env.TILORI_HOME = dir;
+    // Every test file shares this home, so start from an empty one. A key
+    // another file left here makes `setup` reuse it and register nothing (the
+    // poll gives `no-file`), and a leftover config.json names another server.
+    // Bun runs files in directory order, so it failed only on some machines
+    // (UNI-1112).
+    const clear = () => {
+      for (const sub of ['agents', 'pending', 'config.json']) rmSync(join(dir, sub), { recursive: true, force: true });
+    };
+    clear();
     try {
       await body(calls);
     } finally {
       setPluginIO({ read: async () => null, configure: async () => 'not in tests' });
       process.env.TILORI_HOME = was;
-      for (const sub of ['agents', 'pending']) rmSync(join(dir, sub), { recursive: true, force: true });
-      if (saved === null) rmSync(cfg, { force: true });
-      else writeFileSync(cfg, saved, { mode: 0o600 });
+      clear();
+      if (saved !== null) writeFileSync(cfg, saved, { mode: 0o600 });
     }
   }
 
