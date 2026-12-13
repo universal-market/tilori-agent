@@ -246,36 +246,65 @@ export function attachToRouter(
   injector: Injector,
   path = socketPath(),
   onRegistered: () => void = () => {},
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   assertOwnedSocket(path);
   const handle = validateHandle(agent);
   return new Promise((resolve, reject) => {
     const sock = createConnection(path);
     let registered = false;
-    sock.on('error', (err) => (registered ? resolve() : reject(err)));
-    sock.on('close', () => (registered ? resolve() : reject(new Error('Router closed the connection.'))));
-    sock.on('connect', () =>
-      send(sock, { op: 'register', v: IPC_VERSION, agent: handle, injector: injector.kind, client: randomUUID() }),
-    );
+    let aborted = false;
+    let inFlight = 0;
+
+    const finishAbort = () => {
+      if (aborted && inFlight === 0) sock.end();
+    };
+    const onAbort = () => {
+      aborted = true;
+      finishAbort();
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    sock.on('error', (err) => {
+      cleanup();
+      registered || aborted ? resolve() : reject(err);
+    });
+    sock.on('close', () => {
+      cleanup();
+      registered || aborted ? resolve() : reject(new Error('Router closed the connection.'));
+    });
+    sock.on('connect', () => {
+      if (aborted) return sock.end();
+      send(sock, { op: 'register', v: IPC_VERSION, agent: handle, injector: injector.kind, client: randomUUID() });
+    });
     lines(sock, async (msg) => {
       if (msg?.op === 'registered') {
         registered = true;
         onRegistered();
       } else if (msg?.op === 'error') {
+        cleanup();
         reject(new Error(`Router refused: ${String(msg.message).slice(0, 200)}`));
         sock.end();
       } else if (msg?.op === 'wake' && registered) {
         const wake = sanitizeWake(msg, handle);
-        if (!wake) {
+        if (!wake || aborted) {
           // Answer busy rather than leave the router waiting on this wake for
           // ever: it holds the batch unacked, logs the busy retry and tries
           // again. Without a usable wake_id there is nothing to answer.
           if (typeof msg.wake_id === 'string' && msg.wake_id.length <= 64) send(sock, { op: 'busy', wake_id: msg.wake_id });
           return;
         }
-        const result = await injector.deliver(wake);
-        send(sock, { op: result === 'accepted' ? 'accepted' : 'busy', wake_id: wake.wake_id });
-        if (result === 'gone') sock.end();
+        inFlight++;
+        try {
+          const result = await injector.deliver(wake);
+          send(sock, { op: result === 'accepted' ? 'accepted' : 'busy', wake_id: wake.wake_id });
+          if (result === 'gone') sock.end();
+        } finally {
+          inFlight--;
+          finishAbort();
+        }
       }
     });
   });

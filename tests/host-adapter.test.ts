@@ -1,17 +1,17 @@
 import './setup.ts';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { chmodSync } from 'node:fs';
+import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { desiredSubscriptions, type TiloriConfig } from '../src/config.ts';
 import { attachToRouter, serveRouter } from '../src/ipc.ts';
-import { writeKey } from '../src/keys.ts';
+import { keyPath, writeKey } from '../src/keys.ts';
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
-import { orphanCheckStarted, runWakes } from '../src/watch.ts';
+import { directRouter, marketLane, orphanCheckStarted, runWakes } from '../src/watch.ts';
 import { allowHome } from './allow-home.ts';
 import { FakeTilori, mention, until } from './fake-tilori.ts';
 import { removeTempDirs, tempDir } from './temp.ts';
@@ -25,7 +25,7 @@ interface LocalServer {
   close: () => void;
 }
 
-function startFakeServer(): LocalServer {
+function startFakeServer(opts?: { expectedBearer?: () => string }): LocalServer {
   const fake = new FakeTilori();
   const sse = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const enc = new TextEncoder();
@@ -35,6 +35,10 @@ function startFakeServer(): LocalServer {
     hostname: '127.0.0.1',
     port: 0,
     fetch: async (req) => {
+      // The SSE stream is opened with a single-use ticket, not the key.
+      if (opts?.expectedBearer && new URL(req.url).pathname !== '/events' && req.headers.get('authorization') !== `Bearer ${opts.expectedBearer()}`) {
+        return new Response('Unauthorized', { status: 401 });
+      }
       const path = new URL(req.url).pathname;
       if (path.endsWith('/stream-ticket')) {
         return Response.json({
@@ -269,4 +273,243 @@ describe('host adapter API', () => {
       server.close();
     }
   });
+
+  test('credentials delivers wakes in direct mode without any key file in Tilori home', async () => {
+    unlinkSync(keyPath('wren'));
+    expect(existsSync(keyPath('wren'))).toBe(false);
+
+    const srv = startFakeServer();
+    const ac = new AbortController();
+    const wakes: Wake[] = [];
+    const injector: Injector = {
+      kind: 'custom-host',
+      async deliver(wake): Promise<DeliverResult> {
+        wakes.push(wake);
+        return 'accepted';
+      },
+    };
+    const config = { agents: { wren: {} } } as TiloriConfig;
+    const running = runWakes({
+      agent: 'wren',
+      config,
+      injector,
+      signal: ac.signal,
+      credentials: {
+        url: new URL(srv.url),
+        readKey: () => 'mcp_sk_from_host_store',
+        marketUrl: null,
+      },
+    });
+
+    try {
+      await until(() => srv.fake.subs.length === 2 && srv.fake.polls.length >= 1, 10_000);
+      srv.push('inbox', [mention()]);
+      await until(() => wakes.length === 1 && srv.fake.acks.length === 1, 10_000);
+      expect(existsSync(keyPath('wren'))).toBe(false);
+    } finally {
+      ac.abort();
+      await running;
+      srv.close();
+    }
+  }, 30_000);
+
+  test('credentials.readKey is called again after a 401 to pick up a replaced key', async () => {
+    let acceptedKey = 'mcp_sk_replaced_key';
+    const srv = startFakeServer({ expectedBearer: () => acceptedKey });
+    const ac = new AbortController();
+    const wakes: Wake[] = [];
+    let readCalls = 0;
+    const injector: Injector = {
+      kind: 'custom-host',
+      async deliver(wake): Promise<DeliverResult> {
+        wakes.push(wake);
+        return 'accepted';
+      },
+    };
+    const config = { agents: { wren: {} } } as TiloriConfig;
+    const running = runWakes({
+      agent: 'wren',
+      config,
+      injector,
+      signal: ac.signal,
+      credentials: {
+        url: new URL(srv.url),
+        readKey: () => {
+          readCalls++;
+          return readCalls === 1 ? 'mcp_sk_stale_key' : acceptedKey;
+        },
+        marketUrl: null,
+      },
+    });
+
+    try {
+      await until(() => srv.fake.subs.length === 2 && srv.fake.polls.length >= 1, 10_000);
+      expect(readCalls).toBeGreaterThanOrEqual(2);
+      srv.push('inbox', [mention()]);
+      await until(() => wakes.length === 1 && srv.fake.acks.length === 1, 10_000);
+    } finally {
+      ac.abort();
+      await running;
+      srv.close();
+    }
+  }, 30_000);
+
+  test('credentials refuses non-localhost http URL before any request and without leaking the key', () => {
+    let readCalled = false;
+    const secret = 'mcp_sk_never_leak_this_key';
+    let caught: unknown;
+    try {
+      directRouter({
+        agent: 'wren',
+        config: { agents: { wren: {} } } as TiloriConfig,
+        credentials: {
+          url: new URL('http://example.com/mcp/tilori/v1'),
+          readKey: () => {
+            readCalled = true;
+            return secret;
+          },
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/HTTPS/i);
+    expect((caught as Error).message).not.toContain(secret);
+    expect(readCalled).toBe(false);
+  });
+
+  test('credentials with marketUrl null disables the Market lane even if config.market_url is set', async () => {
+    let marketRequests = 0;
+    const marketHttp = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => {
+        marketRequests++;
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const srv = startFakeServer();
+    const ac = new AbortController();
+    const wakes: Wake[] = [];
+    const config = {
+      market_url: `http://127.0.0.1:${marketHttp.port}/mcp/v1`,
+      agents: { wren: {} },
+    } as TiloriConfig;
+
+    expect(marketLane(config, 'wren', 'mcp_sk_test', () => 'mcp_sk_test', undefined, null)).toBeUndefined();
+
+    const running = runWakes({
+      agent: 'wren',
+      config,
+      injector: {
+        kind: 'custom-host',
+        async deliver(wake): Promise<DeliverResult> {
+          wakes.push(wake);
+          return 'accepted';
+        },
+      },
+      signal: ac.signal,
+      credentials: {
+        url: new URL(srv.url),
+        readKey: () => 'mcp_sk_test',
+        marketUrl: null,
+      },
+    });
+
+    try {
+      await until(() => srv.fake.subs.length === 2 && srv.fake.polls.length >= 1, 10_000);
+      srv.push('inbox', [mention()]);
+      await until(() => wakes.length === 1 && srv.fake.acks.length === 1, 10_000);
+      expect(marketRequests).toBe(0);
+    } finally {
+      ac.abort();
+      await running;
+      srv.close();
+      marketHttp.stop(true);
+    }
+  }, 30_000);
+
+  test('runWakes attached to a shared router returns within 1 s of abort when idle', async () => {
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+    });
+    const sock = process.env.TILORI_SOCKET!;
+    const server = await serveRouter(router, sock);
+    const routerAc = new AbortController();
+    const routerRunning = router.run(routerAc.signal);
+
+    const hostAc = new AbortController();
+    const logs: string[] = [];
+    const running = runWakes({
+      agent: 'wren',
+      config: { agents: { wren: {} } } as TiloriConfig,
+      injector: { kind: 'custom-host', deliver: async () => 'accepted' },
+      signal: hostAc.signal,
+      logger: (m) => logs.push(m),
+    });
+
+    try {
+      await until(() => logs.some((l) => l.includes('attached to router for wren')), 10_000);
+      const t0 = Date.now();
+      hostAc.abort();
+      await running;
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      expect(logs.some((l) => l.includes('reconnecting'))).toBe(false);
+    } finally {
+      routerAc.abort();
+      server.close();
+      await routerRunning;
+    }
+  }, 15_000);
+
+  test('runWakes attached to a shared router finishes an in-flight accepted delivery on abort without redelivery', async () => {
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+    });
+    const sock = process.env.TILORI_SOCKET!;
+    const server = await serveRouter(router, sock);
+    const routerAc = new AbortController();
+    const routerRunning = router.run(routerAc.signal);
+
+    const hostAc = new AbortController();
+    const wakes: Wake[] = [];
+    const logs: string[] = [];
+    const running = runWakes({
+      agent: 'wren',
+      config: { agents: { wren: {} } } as TiloriConfig,
+      injector: {
+        kind: 'custom-host',
+        async deliver(wake): Promise<DeliverResult> {
+          wakes.push(wake);
+          hostAc.abort();
+          await new Promise((r) => setTimeout(r, 20));
+          return 'accepted';
+        },
+      },
+      signal: hostAc.signal,
+      logger: (m) => logs.push(m),
+    });
+
+    try {
+      await until(() => fake.subs.length === 2 && logs.some((l) => l.includes('attached to router for wren')), 10_000);
+      fake.push('inbox', [mention()]);
+      await running;
+      await until(() => fake.acks.length === 1, 5_000);
+      expect(wakes).toHaveLength(1);
+      expect(fake.acks).toHaveLength(1);
+    } finally {
+      routerAc.abort();
+      server.close();
+      await routerRunning;
+    }
+  }, 15_000);
 });

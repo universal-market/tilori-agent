@@ -595,6 +595,19 @@ export function resolveAgent(config: TiloriConfig, explicit?: string): string | 
   return raw ? validateHandle(raw) : null;
 }
 
+/**
+ * Ensures a URL is safe to send an agent key to: HTTPS (or HTTP only for
+ * localhost), with no embedded username or password.
+ */
+export function assertKeyUrl(url: URL): URL {
+  if (url.username || url.password) throw new Error('Tilori URL must not contain credentials.');
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('Tilori URL must use HTTPS (HTTP only for localhost).');
+  }
+  return url;
+}
+
 /** Validates and normalizes the Tilori MCP endpoint. Identity comes from the
  * key, so no ?agent= parameter is added (it may only repeat the key's agent). */
 export function buildMcpUrl(rawUrl: string | undefined): URL {
@@ -607,11 +620,7 @@ export function buildMcpUrl(rawUrl: string | undefined): URL {
   } catch {
     throw new Error('Invalid Tilori URL.');
   }
-  if (url.username || url.password) throw new Error('Tilori URL must not contain credentials.');
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new Error('Tilori URL must use HTTPS (HTTP only for localhost).');
-  }
+  assertKeyUrl(url);
   if (url.pathname === '' || url.pathname === '/') url.pathname = '/mcp/tilori/v1';
   url.searchParams.delete('agent');
   return url;
