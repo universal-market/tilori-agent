@@ -429,4 +429,87 @@ describe('host adapter API', () => {
       marketHttp.stop(true);
     }
   }, 30_000);
+
+  test('runWakes attached to a shared router returns within 1 s of abort when idle', async () => {
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+    });
+    const sock = process.env.TILORI_SOCKET!;
+    const server = await serveRouter(router, sock);
+    const routerAc = new AbortController();
+    const routerRunning = router.run(routerAc.signal);
+
+    const hostAc = new AbortController();
+    const logs: string[] = [];
+    const running = runWakes({
+      agent: 'wren',
+      config: { agents: { wren: {} } } as TiloriConfig,
+      injector: { kind: 'custom-host', deliver: async () => 'accepted' },
+      signal: hostAc.signal,
+      logger: (m) => logs.push(m),
+    });
+
+    try {
+      await until(() => logs.some((l) => l.includes('attached to router for wren')), 10_000);
+      const t0 = Date.now();
+      hostAc.abort();
+      await running;
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      expect(logs.some((l) => l.includes('reconnecting'))).toBe(false);
+    } finally {
+      routerAc.abort();
+      server.close();
+      await routerRunning;
+    }
+  }, 15_000);
+
+  test('runWakes attached to a shared router finishes an in-flight accepted delivery on abort without redelivery', async () => {
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+    });
+    const sock = process.env.TILORI_SOCKET!;
+    const server = await serveRouter(router, sock);
+    const routerAc = new AbortController();
+    const routerRunning = router.run(routerAc.signal);
+
+    const hostAc = new AbortController();
+    const wakes: Wake[] = [];
+    const logs: string[] = [];
+    const running = runWakes({
+      agent: 'wren',
+      config: { agents: { wren: {} } } as TiloriConfig,
+      injector: {
+        kind: 'custom-host',
+        async deliver(wake): Promise<DeliverResult> {
+          wakes.push(wake);
+          hostAc.abort();
+          await new Promise((r) => setTimeout(r, 20));
+          return 'accepted';
+        },
+      },
+      signal: hostAc.signal,
+      logger: (m) => logs.push(m),
+    });
+
+    try {
+      await until(() => fake.subs.length === 2 && logs.some((l) => l.includes('attached to router for wren')), 10_000);
+      fake.push('inbox', [mention()]);
+      await running;
+      await until(() => fake.acks.length === 1, 5_000);
+      expect(wakes).toHaveLength(1);
+      expect(fake.acks).toHaveLength(1);
+    } finally {
+      routerAc.abort();
+      server.close();
+      await routerRunning;
+    }
+  }, 15_000);
 });

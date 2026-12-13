@@ -76,6 +76,13 @@ export function orphanCheckStarted(): boolean {
   return orphanCheck !== null;
 }
 
+/** Tests only: clear the orphan check so each test starts without one (it is
+ * module state, shared by test files that run in one process). */
+export function stopOrphanCheck(): void {
+  if (orphanCheck) clearInterval(orphanCheck);
+  orphanCheck = null;
+}
+
 /** A monitor must not outlive its Claude Code session: exit when re-parented
  * (the session died) so an orphan never keeps long-polls open. Started once;
  * also while `watch` is still waiting for a key or a claim, before any
@@ -181,11 +188,13 @@ export async function runWakes(opts: RunWakesOptions): Promise<void> {
   while (!opts.signal?.aborted) {
     if (await usable()) {
       try {
-        await attachToRouter(opts.agent, injector, path, () => log(`attached to router for ${opts.agent}`));
+        await attachToRouter(opts.agent, injector, path, () => log(`attached to router for ${opts.agent}`), opts.signal);
+        if (opts.signal?.aborted) return;
         log('router connection closed; reconnecting');
         await new Promise((r) => setTimeout(r, 2000));
         continue;
       } catch (cause) {
+        if (opts.signal?.aborted) return;
         const msg = cause instanceof Error ? cause.message : String(cause);
         if (/refused/i.test(msg)) refused = socketIdentity(path);
         log(`router unavailable (${msg}); running directly`);

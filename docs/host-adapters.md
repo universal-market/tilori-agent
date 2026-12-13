@@ -47,7 +47,7 @@ await runWakes({
 });
 ```
 
-- **Router or direct mode**: `runWakes` attaches to a running `tilori-agent router` over its Unix socket if one serves `agent`; otherwise it runs a single-agent router in-process and switches over if a router appears.
+- **Router or direct mode**: `runWakes` attaches to a running `tilori-agent router` over its Unix socket if one serves `agent`; otherwise it runs a single-agent router in-process and switches over if a router appears. Aborting `signal` also detaches from a shared router after any in-flight delivery reports.
 - **Settings and caps**: `runWakes` reads the same `config.json` in the Tilori home (`TILORI_HOME`, `~/.config/tilori` by default), with the same keys, caps, and defaults as the Claude plugin:
   - `wakes_per_hour` (default `20`)
   - `direct_wakes_per_hour` (default `10`)

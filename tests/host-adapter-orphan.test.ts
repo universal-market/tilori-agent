@@ -1,9 +1,10 @@
 import './setup.ts';
 import { describe, expect, test } from 'bun:test';
-import { orphanCheckStarted, runWakes } from '../src/watch.ts';
+import { orphanCheckStarted, runWakes, stopOrphanCheck } from '../src/watch.ts';
 
 describe('host adapter orphan check', () => {
   test('runWakes with exitWithParent true starts the orphan check without keeping the process alive', async () => {
+    stopOrphanCheck();
     expect(orphanCheckStarted()).toBe(false);
 
     const ac = new AbortController();
@@ -20,6 +21,10 @@ describe('host adapter orphan check', () => {
       exitWithParent: true,
     });
 
-    expect(orphanCheckStarted()).toBe(true);
+    try {
+      expect(orphanCheckStarted()).toBe(true);
+    } finally {
+      stopOrphanCheck();
+    }
   });
 });
