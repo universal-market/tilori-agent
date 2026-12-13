@@ -1,0 +1,272 @@
+import './setup.ts';
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { chmodSync } from 'node:fs';
+import { join } from 'node:path';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { desiredSubscriptions, type TiloriConfig } from '../src/config.ts';
+import { attachToRouter, serveRouter } from '../src/ipc.ts';
+import { writeKey } from '../src/keys.ts';
+import { Router } from '../src/router.ts';
+import type { DeliverResult, Injector, Wake } from '../src/types.ts';
+import { orphanCheckStarted, runWakes } from '../src/watch.ts';
+import { allowHome } from './allow-home.ts';
+import { FakeTilori, mention, until } from './fake-tilori.ts';
+import { removeTempDirs, tempDir } from './temp.ts';
+
+afterAll(removeTempDirs);
+
+interface LocalServer {
+  url: string;
+  fake: FakeTilori;
+  push: (scope: string, events: any[]) => void;
+  close: () => void;
+}
+
+function startFakeServer(): LocalServer {
+  const fake = new FakeTilori();
+  const sse = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const enc = new TextEncoder();
+  let origin = '';
+
+  const http = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith('/stream-ticket')) {
+        return Response.json({
+          ticket: 'tst_' + 'A'.repeat(42) + 'g',
+          events_url: `${origin}/events`,
+          expires_at: Date.now() + 60_000,
+        });
+      }
+      if (path === '/events') {
+        let ctl!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start: (c) => {
+            ctl = c;
+            c.enqueue(enc.encode(': ok\n\n'));
+          },
+          cancel: () => void sse.delete(ctl),
+        });
+        sse.add(ctl);
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (req.method === 'DELETE') return new Response(null, { status: 204 });
+      const mcp = new Server({ name: 'fake', version: '1' }, { capabilities: { tools: {} } });
+      mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }));
+      mcp.setRequestHandler(CallToolRequestSchema, async (r) =>
+        (await fake.callTool({ name: r.params.name, arguments: (r.params.arguments ?? {}) as any })) as any,
+      );
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      await mcp.connect(transport);
+      return transport.handleRequest(req);
+    },
+  });
+  origin = `http://127.0.0.1:${http.port}`;
+
+  return {
+    url: `${origin}/mcp/v1`,
+    fake,
+    push: (scope, events) => {
+      fake.push(scope, events);
+      const sub = fake.subs.find((s) => s.scope.type === scope);
+      if (!sub) return;
+      const frame = { subscriptionId: sub.id, deliveryId: randomUUID(), events: [] };
+      const chunk = enc.encode(`event: events\ndata: ${JSON.stringify(frame)}\n\n`);
+      for (const c of sse) {
+        try {
+          c.enqueue(chunk);
+        } catch {
+          sse.delete(c);
+        }
+      }
+    },
+    close: () => http.stop(true),
+  };
+}
+
+let home: string;
+let prevSocket: string | undefined;
+let prevHome: string | undefined;
+
+beforeEach(() => {
+  home = tempDir('ta-host-');
+  chmodSync(home, 0o700);
+  prevHome = process.env.TILORI_HOME;
+  prevSocket = process.env.TILORI_SOCKET;
+  process.env.TILORI_HOME = join(home, 'tilori');
+  process.env.TILORI_SOCKET = join(home, 'run', 'router.sock');
+  allowHome(process.env.TILORI_HOME);
+  writeKey('wren', 'mcp_sk_test_value');
+});
+
+afterEach(() => {
+  if (prevHome === undefined) delete process.env.TILORI_HOME;
+  else process.env.TILORI_HOME = prevHome;
+  if (prevSocket === undefined) delete process.env.TILORI_SOCKET;
+  else process.env.TILORI_SOCKET = prevSocket;
+});
+
+describe('host adapter API', () => {
+  test('runWakes delivers to a custom injector in direct mode, retries busy, and acks only after accepted', async () => {
+    const srv = startFakeServer();
+    const ac = new AbortController();
+    const wakes: Wake[] = [];
+    let calls = 0;
+    const injector: Injector = {
+      kind: 'custom-host',
+      async deliver(wake): Promise<DeliverResult> {
+        calls++;
+        if (calls === 1) return 'busy';
+        wakes.push(wake);
+        return 'accepted';
+      },
+    };
+    const config = { url: srv.url, agents: { wren: {} } } as TiloriConfig;
+    const logs: string[] = [];
+    const running = runWakes({ agent: 'wren', config, injector, signal: ac.signal, logger: (m) => logs.push(m) });
+
+    try {
+      await until(() => srv.fake.subs.length === 2 && srv.fake.polls.length >= 1, 10_000);
+
+      // Default exitWithParent is false, so orphanCheck is not installed.
+      expect(orphanCheckStarted()).toBe(false);
+
+      srv.push('inbox', [mention()]);
+      await until(() => calls === 1, 10_000);
+      expect(srv.fake.acks).toHaveLength(0);
+      expect(wakes).toHaveLength(0);
+
+      await until(() => calls === 2 && srv.fake.acks.length === 1, 10_000);
+      expect(wakes).toHaveLength(1);
+    } finally {
+      ac.abort();
+      await running;
+      srv.close();
+    }
+  }, 30_000);
+
+  test('wake cap applies to a custom injector under runWakes', async () => {
+    const srv = startFakeServer();
+    const ac = new AbortController();
+    const wakes: Wake[] = [];
+    const logs: string[] = [];
+    const injector: Injector = {
+      kind: 'custom-host',
+      async deliver(wake): Promise<DeliverResult> {
+        wakes.push(wake);
+        return 'accepted';
+      },
+    };
+    const config = {
+      url: srv.url,
+      agents: {
+        wren: {
+          wakes_per_hour: 1,
+          direct_wakes_per_hour: 0,
+          pause_seconds: 0,
+          post_wake_minutes: 0,
+        },
+      },
+    } as TiloriConfig;
+    const running = runWakes({ agent: 'wren', config, injector, signal: ac.signal, logger: (m) => logs.push(m) });
+
+    try {
+      await until(() => srv.fake.subs.length === 2 && srv.fake.polls.length >= 1, 10_000);
+      srv.push('inbox', [mention()]);
+      await until(() => wakes.length === 1 && srv.fake.acks.length === 1, 10_000);
+
+      srv.push('inbox', [mention()]);
+      await until(() => logs.some((l) => l.includes('wake cap reached')), 20_000);
+      expect(wakes).toHaveLength(1);
+      expect(srv.fake.acks).toHaveLength(1);
+    } finally {
+      ac.abort();
+      await running;
+      srv.close();
+    }
+  }, 30_000);
+
+  test('router uses injector.blockedSince when defined and treats throwing blockedSince as null', async () => {
+    const since = Date.now() - 11 * 60_000;
+    const fake = new FakeTilori();
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions({}), stallMinutes: 10 }],
+      logger: (m) => logs.push(m),
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+      plainHoldMs: 0,
+      directPauseMs: 0,
+    });
+
+    let throwBlocked = false;
+    const wakes: Wake[] = [];
+    router.register('wren', {
+      kind: 'custom-host',
+      deliver: async (w) => {
+        wakes.push(w);
+        return 'accepted';
+      },
+      blockedSince: () => {
+        if (throwBlocked) throw new Error('secret-blocked-error');
+        return since;
+      },
+    });
+
+    const ac = new AbortController();
+    const running = router.run(ac.signal);
+    try {
+      await until(() => fake.subs.length === 2);
+      fake.push('inbox', [mention()]);
+      await until(() => wakes.length === 1);
+      expect(logs.filter((l) => l.includes('blocked on a prompt'))).toEqual([
+        `[wren] blocked on a prompt since ${new Date(since).toISOString().slice(11, 16)} UTC, 1 wake pending`,
+      ]);
+
+      throwBlocked = true;
+      fake.push('inbox', [mention()]);
+      await until(() => wakes.length === 2);
+      expect(logs.filter((l) => l.includes('no longer blocked'))).toEqual(['[wren] no longer blocked on a prompt']);
+      expect(logs.join('\n')).not.toContain('secret-blocked-error');
+    } finally {
+      ac.abort();
+      await running;
+    }
+  });
+
+  test('ipc preserves valid injector kinds in the attach log and normalizes invalid ones to remote', async () => {
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options(), subscriptions: desiredSubscriptions() }],
+      pushPollGapMs: 0,
+      retryMs: 10,
+      coalesceMs: 0,
+    });
+    const sock = join(home, 'ipc.sock');
+    const logs: string[] = [];
+    const server = await serveRouter(router, sock, (m) => logs.push(m));
+
+    try {
+      let reg1 = false;
+      const a1 = attachToRouter('wren', { kind: 'codex-desktop', deliver: async () => 'accepted' }, sock, () => (reg1 = true));
+      await until(() => reg1);
+
+      let reg2 = false;
+      const a2 = attachToRouter('wren', { kind: 'Bad Kind!', deliver: async () => 'accepted' }, sock, () => (reg2 = true));
+      await until(() => reg2);
+
+      expect(logs).toContain('[wren] codex-desktop injector attached');
+      expect(logs).toContain('[wren] remote injector attached');
+      a1.catch(() => {});
+      a2.catch(() => {});
+    } finally {
+      server.close();
+    }
+  });
+});

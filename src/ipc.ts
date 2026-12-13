@@ -29,6 +29,11 @@ import { isUuid } from './wake-filter.ts';
  * reminder wake carries the router's own configured text instead, which the
  * injector side validates again.
  *
+ * `injector` in `register` is a short kind name (`^[a-z][a-z0-9-]{0,31}$`,
+ * used only in the router's log line); anything else becomes `"remote"`.
+ * `blockedSince` is not carried over IPC (an attached remote injector falls
+ * back to `promptSignal`).
+ *
  * Access control: the socket lives in a 0700 directory owned by this user and
  * is itself 0600, so the kernel refuses connections from other users (Node
  * cannot read SO_PEERCRED). Clients check the directory and socket owner
@@ -37,6 +42,7 @@ import { isUuid } from './wake-filter.ts';
 
 export const IPC_VERSION = 1;
 const MAX_LINE = 64 * 1024;
+const INJECTOR_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
 export function socketPath(): string {
   if (process.env.TILORI_SOCKET) return process.env.TILORI_SOCKET;
@@ -158,7 +164,7 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
         try {
           if (msg?.op !== 'register' || msg.v !== IPC_VERSION) throw new Error('Expected a v1 register message.');
           const agent = validateHandle(String(msg.agent ?? ''));
-          const kind = msg.injector === 'notify-lines' ? 'notify-lines' : 'remote';
+          const kind = typeof msg.injector === 'string' && INJECTOR_KIND_RE.test(msg.injector) ? msg.injector : 'remote';
           injector = new RemoteInjector(kind, sock);
           unregister = router.register(agent, injector);
           send(sock, { op: 'registered', agent });

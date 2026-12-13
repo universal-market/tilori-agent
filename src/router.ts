@@ -1599,7 +1599,17 @@ export class Router {
   #noteBlocked(st: AgentState): void {
     const { handle, stallMinutes } = st.cfg;
     if (!stallMinutes) return;
-    const { blockedSince } = promptSignal(handle);
+    const injector = st.injectors.at(-1);
+    let blockedSince: number | null;
+    if (injector?.blockedSince) {
+      try {
+        blockedSince = injector.blockedSince();
+      } catch {
+        blockedSince = null;
+      }
+    } else {
+      blockedSince = promptSignal(handle).blockedSince;
+    }
     const b = st.blocked;
     if (blockedSince === null) {
       if (b.logged) this.#log(`[${handle}] no longer blocked on a prompt`);
