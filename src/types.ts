@@ -228,4 +228,9 @@ export type DeliverResult = 'accepted' | 'busy' | 'gone';
 export interface Injector {
   readonly kind: string;
   deliver(wake: Wake): Promise<DeliverResult>;
+  /** Epoch ms since the host's session has been blocked waiting on its user
+   * (e.g. a Codex thread or prompt waiting for user input), or null when not
+   * blocked. Used for stall notices in direct mode; not carried over IPC (an
+   * attached remote injector falls back to `promptSignal`). */
+  blockedSince?(): number | null;
 }

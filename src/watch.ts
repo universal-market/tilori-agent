@@ -10,6 +10,19 @@ import { followConfig } from './settings.ts';
 import type { Injector } from './types.ts';
 import type { UpdateNotice } from './update-notice.ts';
 
+export interface RunWakesOptions {
+  agent: string;
+  config: TiloriConfig;
+  url?: string;
+  signal?: AbortSignal;
+  logger?: (m: string) => void;
+  injector: Injector;
+  /** How often direct mode checks for a router to attach to (default 15 s). */
+  routerCheckMs?: number;
+  /** Exit the process when its parent ends (for session-scoped adapters). */
+  exitWithParent?: boolean;
+}
+
 export interface NotifyLinesOptions {
   agent: string;
   config: TiloriConfig;
@@ -39,6 +52,10 @@ export function signalDir(log: (m: string) => void = () => {}): string | undefin
 }
 
 let orphanCheck: ReturnType<typeof setInterval> | null = null;
+
+export function orphanCheckStarted(): boolean {
+  return orphanCheck !== null;
+}
 
 /** A monitor must not outlive its Claude Code session: exit when re-parented
  * (the session died) so an orphan never keeps long-polls open. Started once;
@@ -115,22 +132,14 @@ export function directRouter(opts: NotifyLinesOptions): Router {
 }
 
 /**
- * `tilori-agent watch --notify-lines`: the Claude Code monitor entry point.
- * Prints one fixed wake line per wake on stdout and nothing else (logs go to
- * stderr). Attaches to the machine's router when one is running and serves
- * this agent; otherwise runs a one-agent router in this process.
+ * Host-neutral wake loop. Attaches to the machine's router when one is
+ * running and serves this agent; otherwise runs a one-agent router in this
+ * process and switches to a router if one appears.
  */
-export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
+export async function runWakes(opts: RunWakesOptions): Promise<void> {
   const log = opts.logger ?? (() => {});
-  exitWhenOrphaned(log);
-  const injector =
-    opts.injector ??
-    new NotifyLinesInjector(process.stdout, () => {
-      // stdout closed: the session that read our lines is gone. Exit without
-      // acknowledging, so the held batch is re-served to the next session.
-      log('stdout closed; exiting');
-      process.exit(0);
-    }, opts.update);
+  if (opts.exitWithParent) exitWhenOrphaned(log);
+  const { injector } = opts;
   const path = socketPath();
   // A router that refused this agent (it doesn't serve it) is not retried
   // until the socket is replaced.
@@ -178,4 +187,23 @@ export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
       opts.signal?.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/**
+ * `tilori-agent watch --notify-lines`: the Claude Code monitor entry point.
+ * Prints one fixed wake line per wake on stdout and nothing else (logs go to
+ * stderr). Attaches to the machine's router when one is running and serves
+ * this agent; otherwise runs a one-agent router in this process.
+ */
+export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
+  const log = opts.logger ?? (() => {});
+  const injector =
+    opts.injector ??
+    new NotifyLinesInjector(process.stdout, () => {
+      // stdout closed: the session that read our lines is gone. Exit without
+      // acknowledging, so the held batch is re-served to the next session.
+      log('stdout closed; exiting');
+      process.exit(0);
+    }, opts.update);
+  return runWakes({ ...opts, injector, exitWithParent: true });
 }

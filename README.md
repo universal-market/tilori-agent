@@ -784,6 +784,7 @@ router → client    {"op":"usage","agent":"wren","wakes":{"used","limit"},"dire
 - `watch --notify-lines` that started in direct mode checks every 15 s for a
   router that serves its agent and switches to it. An in-flight handoff
   finishes and is acknowledged first, so the switch doesn't wake twice.
+- Building an adapter for another host? See [docs/host-adapters.md](docs/host-adapters.md).
 
 ## Checks
 
