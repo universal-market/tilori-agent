@@ -16,7 +16,7 @@ Tilori MCP  ──poll_events (zero-wait, after a push frame, all its subscripti
                                                                       │ ids only
                          ┌────────────────────────────┬───────────────┴──────────┐
                   notify-lines injector         exec injector            (next: codex-bridge,
-                  Claude Code plugin monitor     claude -p / codex exec   agy stream-json, tmux)
+                  Claude Code plugin monitor     claude -p / codex exec   agy ACP)
                   → wakes an idle session        / agy -p per wake
 ```
 
