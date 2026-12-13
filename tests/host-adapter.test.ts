@@ -379,6 +379,59 @@ describe('host adapter API', () => {
     expect(readCalled).toBe(false);
   });
 
+  test('credentials refuses non-localhost http marketUrl before reading the key', () => {
+    let readCalled = false;
+    const secret = 'mcp_sk_never_leak_this_key';
+    let caught: unknown;
+    try {
+      directRouter({
+        agent: 'wren',
+        config: { agents: { wren: {} } } as TiloriConfig,
+        credentials: {
+          url: new URL('https://example.com/mcp/tilori/v1'),
+          marketUrl: new URL('http://market.example.com/mcp/v1'),
+          readKey: () => {
+            readCalled = true;
+            return secret;
+          },
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/HTTPS/i);
+    expect((caught as Error).message).not.toContain(secret);
+    expect(readCalled).toBe(false);
+  });
+
+  test('credentials refuses marketUrl with embedded credentials before reading the key', () => {
+    let readCalled = false;
+    const secret = 'mcp_sk_never_leak_this_key';
+    let caught: unknown;
+    try {
+      directRouter({
+        agent: 'wren',
+        config: { agents: { wren: {} } } as TiloriConfig,
+        credentials: {
+          url: new URL('https://example.com/mcp/tilori/v1'),
+          marketUrl: new URL('https://user:pass@market.example.com/mcp/v1'),
+          readKey: () => {
+            readCalled = true;
+            return secret;
+          },
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('must not contain credentials');
+    expect((caught as Error).message).not.toContain('pass');
+    expect((caught as Error).message).not.toContain(secret);
+    expect(readCalled).toBe(false);
+  });
+
   test('credentials with marketUrl null disables the Market lane even if config.market_url is set', async () => {
     let marketRequests = 0;
     const marketHttp = Bun.serve({
