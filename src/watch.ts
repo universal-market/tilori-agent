@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { activityDir, stallMinutes } from './activity.ts';
 import { TiloriAgentClient } from './client.ts';
-import { pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
+import { assertKeyUrl, pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir, readKey, tiloriHome } from './keys.ts';
@@ -21,6 +21,19 @@ export interface RunWakesOptions {
   routerCheckMs?: number;
   /** Exit the process when its parent ends (for session-scoped adapters). */
   exitWithParent?: boolean;
+  /**
+   * Optional credentials for hosts that keep agent keys in their own store.
+   * Only used in direct mode; if a running router serves `agent`, `runWakes`
+   * attaches to it and the router uses its own keys.
+   */
+  credentials?: {
+    /** Tilori MCP URL the key is sent to (https, or http only for localhost as keyUrl allows). */
+    url: URL;
+    /** Returns the agent's current key; called again after a 401 to pick up a replaced key. */
+    readKey: () => string;
+    /** Market MCP URL, or null/undefined for no Market lane. */
+    marketUrl?: URL | null;
+  };
 }
 
 export interface NotifyLinesOptions {
@@ -34,6 +47,12 @@ export interface NotifyLinesOptions {
   routerCheckMs?: number;
   /** Says once when a newer plugin is installed than this session runs. */
   update?: UpdateNotice;
+  /**
+   * Optional credentials for hosts that keep agent keys in their own store.
+   * Only used in direct mode; if a running router serves `agent`, `runWakes`
+   * attaches to it and the router uses its own keys.
+   */
+  credentials?: RunWakesOptions['credentials'];
 }
 
 /** The run directory for `status`'s files when polling directly: created
@@ -84,13 +103,18 @@ export function marketLane(
   apiKey: string,
   rereadKey: () => string,
   logger?: (m: string) => void,
+  explicitUrl?: URL | null,
 ): RouterAgentConfig['market'] {
   let url: URL | null;
-  try {
-    url = marketKeyUrl(config);
-  } catch {
-    logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
-    return undefined;
+  if (explicitUrl !== undefined) {
+    url = explicitUrl ? assertKeyUrl(explicitUrl) : null;
+  } else {
+    try {
+      url = marketKeyUrl(config);
+    } catch {
+      logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
+      return undefined;
+    }
   }
   return url ? { client: new TiloriAgentClient({ url, apiKey, rereadKey, logger }) } : undefined;
 }
@@ -99,11 +123,16 @@ export function marketLane(
 export function directRouter(opts: NotifyLinesOptions): Router {
   const settings = opts.config.agents?.[opts.agent] ?? {};
   // Checked before the key is read.
-  const url = keyUrl(opts.config, opts.url);
-  const apiKey = readKey(opts.agent);
+  const creds = opts.credentials;
+  const url = creds ? assertKeyUrl(creds.url) : keyUrl(opts.config, opts.url);
+  if (creds?.marketUrl) assertKeyUrl(creds.marketUrl);
   // A key revoked and replaced is picked up on its first 401.
-  const rereadKey = () => readKey(opts.agent);
+  const rereadKey = creds ? () => creds.readKey() : () => readKey(opts.agent);
+  const apiKey = rereadKey();
   const client = new TiloriAgentClient({ url, apiKey, rereadKey, logger: opts.logger });
+  const market = creds
+    ? marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger, creds.marketUrl ?? null)
+    : marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger);
   return new Router({
     agents: [
       {
@@ -117,7 +146,7 @@ export function directRouter(opts: NotifyLinesOptions): Router {
         reminder: reminderSettings(settings),
         stallMinutes: stallMinutes(settings.stall_minutes),
         push: { endpoint: url, apiKey, rereadKey },
-        market: marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger),
+        market,
         ...wakeFilterConfig(opts.config, opts.agent),
         // Same as the `router` command (cli.ts): without these, direct mode
         // silently ran builtin with no recorder (Pax, tilori-agent#162).

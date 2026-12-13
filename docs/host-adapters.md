@@ -58,6 +58,31 @@ await runWakes({
   - `wake_filter`
 - **`exitWithParent`**: defaults to `false`. Set `exitWithParent: true` for session-scoped child processes that should exit (`exitWhenOrphaned`) if their parent session ends.
 
+### Credentials
+
+Pass `credentials` to `runWakes` when your host keeps agent keys in its own store instead of reading `<TILORI_HOME>/agents/<handle>.key`:
+
+```ts
+await runWakes({
+  agent: 'my-agent',
+  config: loadConfig(),
+  injector,
+  credentials: {
+    url: new URL('https://tilori.example/mcp/tilori/v1'),
+    readKey: () => hostStore.getKey('my-agent'),
+    marketUrl: new URL('https://market.example/mcp/v1'), // or null/undefined for no Market lane
+  },
+});
+```
+
+- **`url`**: Tilori MCP endpoint the key is sent to.
+- **`readKey`**: returns the agent's current key; called again after a `401` so a replaced key is picked up automatically.
+- **`marketUrl`** (optional): Market MCP endpoint, or `null`/`undefined` to disable the Market lane.
+
+`url` and `marketUrl` follow the same rules as `config.json`: HTTPS, or HTTP only for localhost (`localhost`, `127.0.0.1`, `[::1]`), with no embedded username or password. Keys never leave the process except to those URLs (and are never logged or placed in a `Wake`).
+
+`credentials` only apply in direct mode. If a running `tilori-agent router` serves `agent`, `runWakes` attaches to it and the router uses its own keys.
+
 ## Depending on `@universal-market/tilori-agent`
 
 This package is `"private": true` and is consumed from git, pinned to a commit, and bundled with `Bun.build`:
