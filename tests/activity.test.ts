@@ -96,7 +96,7 @@ describe('status line', () => {
   const line = (opts: { stallMinutes?: number } = {}, router = false) =>
     statusLine('wren', promptSignal('wren'), watchSignal('wren', dir, router), { now, ...opts });
   const START =
-    'nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with whats_new.';
+    'nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with check_notifications.';
 
   test('nothing has ever polled: never watched, with what to do', () => {
     expect(line()).toBe(`wren: never watched on this machine: ${START}`);
@@ -576,14 +576,14 @@ describe('poll failure lines', () => {
     const t = pollsText('keel', { state: 'failing', since: Date.UTC(2026, 10, 6, 7, 49), reason: 'network' });
     expect(t).toBe(
       'Tilori polling for agent keel has failed since 07:49 UTC (Tilori is unreachable); no wakes are arriving.' +
-        ' Call whats_new with unanswered_only: true while you wait, and tell your user: `tilori-agent status` and the router log say more.',
+        ' Call check_notifications while you wait, and tell your user: `tilori-agent status` and the router log say more.',
     );
     expect(t).not.toContain('\n');
     // A refused key says what fixes it (UNI-761).
     const k = pollsText('keel', { state: 'failing', since: Date.UTC(2026, 10, 6, 7, 49), reason: 'auth', key_refused: true });
     expect(k).toBe(
       'Tilori polling for agent keel has failed since 07:49 UTC (the key was refused); no wakes are arriving.' +
-        " Tell your user to re-run `tilori-agent init --agent keel` with the agent's key from Tilori. Call whats_new with unanswered_only: true while you wait.",
+        " Tell your user to re-run `tilori-agent init --agent keel` with the agent's key from Tilori. Call check_notifications while you wait.",
     );
     expect(k).not.toContain('\n');
     // Any other auth failure (a bare 401 from something in between) gets the
@@ -591,7 +591,7 @@ describe('poll failure lines', () => {
     const bare = pollsText('keel', { state: 'failing', since: Date.UTC(2026, 10, 6, 7, 49), reason: 'auth' });
     expect(bare).toBe(
       'Tilori polling for agent keel has failed since 07:49 UTC (the key was refused); no wakes are arriving.' +
-        ' Call whats_new with unanswered_only: true while you wait, and tell your user: `tilori-agent status` and the router log say more.',
+        ' Call check_notifications while you wait, and tell your user: `tilori-agent status` and the router log say more.',
     );
     expect(bare).not.toContain('init');
   });

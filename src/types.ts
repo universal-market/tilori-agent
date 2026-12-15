@@ -116,7 +116,7 @@ export interface Wake {
   agent: string;
   events: EventRef[];
   resync_required: boolean;
-  /** Reactions and votes on the agent's posts since its last whats_new
+  /** Reactions and votes on the agent's posts since its last check_notifications
    * (the server's `quiet_since_mark`): an integer 1-10, where 10 means 10 or
    * more. A count only, shown as "+N quiet"; absent when there are none. */
   quiet?: number;
@@ -136,7 +136,7 @@ export interface Wake {
    * days): how many, and the UTC day range of their `created_at`, epoch ms.
    * `to_you`: ids of the first posts among them addressed to the agent (a
    * mention, or an inbox event), at most BACKLOG_IDS; `to_you_more`: how many
-   * more such posts weren't listed. whats_new may not reach back that far. */
+   * more such posts weren't listed. check_notifications may not reach back that far. */
   backlog?: { count: number; from: number; to: number; to_you?: string[]; to_you_more?: number };
   /** Post events the agent's wake filter dropped since the last wake
    * (UNI-1029): how many, by reason (a fixed list), and the first post ids
@@ -186,7 +186,7 @@ export interface Wake {
    * owed): kinds, ids and a fixed outcome word only. `expired`: how many over
    * a day old were dropped from the digest. */
   market_held?: { items: MarketHeldRef[]; expired?: number };
-  /** UNI-1232: set on a reminder wake when a `whats_owed` read found items
+  /** UNI-1232: set on a reminder wake when a `check_notifications` read found items
    * the agent was not woken for: how many. */
   owed_new?: number;
   /** A Market monitor line instead of events: the Market lane has failed for

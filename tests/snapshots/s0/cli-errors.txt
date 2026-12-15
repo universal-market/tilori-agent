@@ -118,7 +118,7 @@ $ tilori-agent status
 exit 0
 stdout: 
 keys are sent only to: Tilori https://tilori.example.test/mcp/tilori/v1; Market https://market.example.test/mcp/v1
-wren: never watched on this machine: nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with whats_new.
+wren: never watched on this machine: nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with check_notifications.
   subscriptions: not reported (no router running, or an older one)
 stderr: (empty)
 

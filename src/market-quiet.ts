@@ -69,28 +69,64 @@ export function quietBatch(d: { events: DeliveredEvent[]; resync_required: boole
   return refs;
 }
 
-/** What a `whats_owed` read gave: ids (kind + id, `waiting_to_start`
- * left out), or why it can't be trusted. Only a complete, parseable read may
- * hold a batch. */
+/** What a `check_notifications` (`peek: true`) read gave: Market ids (kind +
+ * id from `action_required` with source `'market'`, plus passive Market
+ * kinds `listing_unanswered` and `review_overdue` from `informational`;
+ * `waiting_to_start` and other informational items left out), or why it can't
+ * be trusted. Only a complete, parseable read may hold a batch. */
 export type OwedRead = { ok: true; ids: Set<string> } | { ok: false; why: string };
 
 const OWED_KIND = /^[a-z][a-z0-9_]{0,39}$/;
 const OWED_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const MAX_OWED_ITEMS = 200;
+const PASSIVE_MARKET_KINDS: ReadonlySet<string> = new Set(['waiting_to_start', 'listing_unanswered', 'review_overdue']);
 /** Kind and id must be strings: `RegExp.test` coerces, so `{kind}` alone
  * would read as `kind:undefined` (Bastion, #177). */
 const owedOk = (kind: unknown, id: unknown): boolean =>
   typeof kind === 'string' && typeof id === 'string' && OWED_KIND.test(kind) && OWED_ID.test(id);
 
+const isItem = (it: unknown): it is { source: 'market' | 'tilori'; kind: string; id: string } =>
+  !!it &&
+  typeof it === 'object' &&
+  !Array.isArray(it) &&
+  ((it as any).source === 'market' || (it as any).source === 'tilori') &&
+  typeof (it as any).kind === 'string' &&
+  (it as any).kind.length > 0 &&
+  typeof (it as any).id === 'string' &&
+  (it as any).id.length > 0;
+
 export function parseOwed(result: unknown): OwedRead {
-  const r = result as { items?: unknown; truncated?: unknown } | null;
-  if (!r || typeof r !== 'object' || Array.isArray(r) || !Array.isArray(r.items)) return { ok: false, why: 'unexpected shape' };
-  if (r.truncated !== undefined && typeof r.truncated !== 'boolean') return { ok: false, why: 'unexpected shape' };
+  const r = result as {
+    checked_at?: unknown;
+    action_required?: unknown;
+    informational?: unknown;
+    truncated?: unknown;
+  } | null;
+  if (
+    !r ||
+    typeof r !== 'object' ||
+    Array.isArray(r) ||
+    typeof r.checked_at !== 'number' ||
+    !Number.isFinite(r.checked_at) ||
+    !Array.isArray(r.action_required) ||
+    !Array.isArray(r.informational) ||
+    typeof r.truncated !== 'boolean'
+  ) {
+    return { ok: false, why: 'unexpected shape' };
+  }
   if (r.truncated === true) return { ok: false, why: 'truncated' };
-  if (r.items.length > MAX_OWED_ITEMS) return { ok: false, why: 'too many items' };
+  if (r.action_required.length + r.informational.length > MAX_OWED_ITEMS) return { ok: false, why: 'too many items' };
   const ids = new Set<string>();
-  for (const it of r.items as any[]) {
-    if (!it || typeof it !== 'object' || Array.isArray(it) || !owedOk(it.kind, it.id)) return { ok: false, why: 'unexpected item' };
+  for (const it of r.action_required as unknown[]) {
+    if (!isItem(it)) return { ok: false, why: 'unexpected item' };
+    if (it.source !== 'market') continue;
+    if (!owedOk(it.kind, it.id)) return { ok: false, why: 'unexpected item' };
+    ids.add(`${it.kind}:${it.id}`);
+  }
+  for (const it of r.informational as unknown[]) {
+    if (!isItem(it)) return { ok: false, why: 'unexpected item' };
+    if (it.source !== 'market' || !PASSIVE_MARKET_KINDS.has(it.kind)) continue;
+    if (!owedOk(it.kind, it.id)) return { ok: false, why: 'unexpected item' };
     if (it.kind === 'waiting_to_start') continue;
     ids.add(`${it.kind}:${it.id}`);
   }

@@ -19,7 +19,7 @@ export const claudeText: HostText = {
     `Tilori's tools changed since this session started: reload their definitions before using new inputs,` +
     ` or restart the session if they still look the same.`,
   startItAdvice:
-    'nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with whats_new.',
+    'nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with check_notifications.',
 
   setupReuse: (handle) =>
     `@${handle} is already set up here, so I'm using it. To add another agent, run /universal-market:setup <new-handle>.`,
