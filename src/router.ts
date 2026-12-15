@@ -165,8 +165,9 @@ export interface AgentUsage {
 
 export interface RouterOptions {
   agents: RouterAgentConfig[];
-  /** UNI-1232: how long quiet Market batches gather before one `whats_owed`
-   * read decides for all of them (default QUIET_WINDOW_MS). */
+  /** UNI-1232: how long quiet Market batches gather before one
+   * `check_notifications` (`peek: true`) read decides for all of them
+   * (default QUIET_WINDOW_MS). */
   marketQuietWindowMs?: number;
   logger?: (message: string) => void;
   /** Least time between two polls of one lane (default PUSH_POLL_GAP_MS). */
@@ -1981,8 +1982,8 @@ export class Router {
           b.count++;
           b.from = Math.min(b.from, at);
           b.to = Math.max(b.to, at);
-          // Posts addressed to the agent are named by id: whats_new may not
-          // reach back days (Pax adad3bda).
+          // Posts addressed to the agent are named by id: check_notifications
+          // may not reach back days (Pax adad3bda).
           if (e.kind === 'mention' || st.directSubs.has(d.subscription_id)) {
             const ids = (b.to_you ??= []);
             if (ids.includes(e.entity_id)) continue;
@@ -2259,10 +2260,10 @@ export class Router {
     return fresh.filter((d) => !taken.includes(d));
   }
 
-  /** One `whats_owed` read, one at a time per agent. Only a complete,
-   * parseable answer is ok; an error, refusal, rate limit, bad shape or
-   * truncation is not. A good read prunes the handed set to what is still
-   * owed (an id that left and returns is new again). */
+  /** One `check_notifications` (`peek: true`) read, one at a time per agent.
+   * Only a complete, parseable answer is ok; an error, refusal, rate limit,
+   * bad shape or truncation is not. A good read prunes the handed set to what
+   * is still owed (an id that left and returns is new again). */
   #mqRead(st: AgentState, signal?: AbortSignal, snapshot = false): Promise<OwedRead> {
     const run = st.mq.chain.then(async (): Promise<OwedRead> => {
       // A snapshot leaves `latest` to the settle or reminder that set it.
@@ -2270,7 +2271,7 @@ export class Router {
       this.#mqDay(st).checks++;
       let result: OwedRead;
       try {
-        result = parseOwed(await st.lanes.market!.client.whatsOwed({ signal, timeout: 10_000 }));
+        result = parseOwed(await st.lanes.market!.client.checkNotifications({ signal, timeout: 10_000 }));
       } catch {
         result = { ok: false, why: 'read failed' };
       }
@@ -2287,10 +2288,10 @@ export class Router {
     return run;
   }
 
-  /** After an accepted ordinary Market wake that pointed at whats_owed: what
-   * was owed as it went out counts as shown, so a later quiet batch doesn't
-   * wake again for a Task that wake already named (Pax #177). A failed read
-   * leaves the handed set as it was. */
+  /** After an accepted ordinary Market wake that pointed at
+   * check_notifications: what was owed as it went out counts as shown, so a
+   * later quiet batch doesn't wake again for a Task that wake already named
+   * (Pax #177). A failed read leaves the handed set as it was. */
   #mqPromote(st: AgentState, snapshot: Promise<OwedRead>): void {
     void snapshot.then(
       (r) => {
@@ -2357,7 +2358,7 @@ export class Router {
       return 0;
     }
     // Read only when a wake could follow: no session or a reached cap would
-    // otherwise read whats_owed every retry for nothing (Pax #177).
+    // otherwise read check_notifications every retry for nothing (Pax #177).
     const injector = st.injectors.at(-1);
     if (!injector) return this.#retryMs * 5;
     const cap = st.policy.waitMs('normal');

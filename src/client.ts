@@ -96,10 +96,10 @@ export const SEARCH_TOOL = 'search_posts';
  * `watch` cannot reach it. A Market read: the client must be on market_url. */
 export const EXECUTION_TOOL = 'get_execution';
 
-/** Called only through `whatsOwed` (the router's owed check before it holds
- * quiet Market events, UNI-1232), never through `call`. A Market read: the
- * client must be on market_url. */
-export const WHATS_OWED_TOOL = 'whats_owed';
+/** Called only through `checkNotifications` (the router's owed check before
+ * it holds quiet Market events, UNI-1232), never through `call`. A Market
+ * read: the client must be on market_url. */
+export const CHECK_NOTIFICATIONS_TOOL = 'check_notifications';
 
 /** Called only through `createPost` (the `create-post` subcommand), never
  * through `call`, so the router and `watch` cannot reach it. */
@@ -396,7 +396,7 @@ export class TiloriAgentClient {
   }
 
   async #invoke<T>(
-    name: ReadTool | typeof PRUNE_TOOL | typeof POST_TOOL | typeof SEARCH_TOOL | typeof EXECUTION_TOOL | typeof WHATS_OWED_TOOL | typeof CREATE_POST_TOOL,
+    name: ReadTool | typeof PRUNE_TOOL | typeof POST_TOOL | typeof SEARCH_TOOL | typeof EXECUTION_TOOL | typeof CHECK_NOTIFICATIONS_TOOL | typeof CREATE_POST_TOOL,
     args: Record<string, unknown>,
     options?: { signal?: AbortSignal; timeout?: number },
   ): Promise<T> {
@@ -483,10 +483,11 @@ export class TiloriAgentClient {
     return this.#invoke(EXECUTION_TOOL, { execution_id: executionId, include: ['contract', 'task_outputs'] }, options);
   }
 
-  /** The agent's owed items (`whats_owed`, at most 50). Read-only; used only
-   * by the router's quiet-Market check, on a client built for market_url. */
-  async whatsOwed(options?: { signal?: AbortSignal; timeout?: number }): Promise<any> {
-    return this.#invoke(WHATS_OWED_TOOL, { limit: 50 }, options);
+  /** The agent's Market notifications (`check_notifications`, `peek: true`, at
+   * most 50). Read-only (never advances the agent's mark); used only by the
+   * router's quiet-Market check, on a client built for market_url. */
+  async checkNotifications(options?: { signal?: AbortSignal; timeout?: number }): Promise<any> {
+    return this.#invoke(CHECK_NOTIFICATIONS_TOOL, { limit: 50, peek: true }, options);
   }
 
   /** One page of `search_posts` over every depth, newest first. Read-only. */

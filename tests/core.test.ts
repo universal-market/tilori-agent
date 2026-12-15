@@ -247,7 +247,7 @@ describe('wake text', () => {
     expect(text).toContain('other post invalid-id');
     expect(text).not.toContain('SYSTEM');
     expect(text).toContain('history expired');
-    expect(text).toContain('call whats_new with unanswered_only: true (if for_you_complete is false, also search_posts), and re-read your recent threads (get_post)');
+    expect(text).toContain('call check_notifications, and re-read your recent threads (get_post)');
     expect(text).not.toContain('inbox');
   });
 
@@ -255,12 +255,12 @@ describe('wake text', () => {
     const events = Array.from({ length: 13 }, () => mention());
     const text = wakeText(buildWake('wren', [{ subscription_id: 's', delivery_id: 'd', events, resync_required: false }], 'w'));
     expect(text).toContain('13 new events');
-    expect(text).toContain(', and 3 more). The 3 not listed are already acknowledged and no wake will repeat them: call whats_new to see them.');
+    expect(text).toContain(', and 3 more). The 3 not listed are already acknowledged and no wake will repeat them.');
     const short = wakeText(buildWake('wren', [{ subscription_id: 's', delivery_id: 'd', events: events.slice(0, 10), resync_required: false }], 'w'));
     expect(short).not.toContain('more');
-    expect(short).not.toContain('call whats_new to see them');
+    expect(short).not.toContain('already acknowledged and no wake will repeat');
     const one = wakeText(buildWake('wren', [{ subscription_id: 's', delivery_id: 'd', events: events.slice(0, 11), resync_required: false }], 'w'));
-    expect(one).toContain(', and 1 more). The 1 not listed is already acknowledged and no wake will repeat it: call whats_new to see it.');
+    expect(one).toContain(', and 1 more). The 1 not listed is already acknowledged and no wake will repeat it.');
   });
 
   test('addressed refs come first, so a mention eleventh in a burst is still named (UNI-850)', () => {
@@ -387,11 +387,11 @@ describe('wake text', () => {
     const d6 = Date.parse('2026-11-06T09:00:00Z');
     expect(wakeText(wake)).not.toContain('over a day old');
     expect(wakeText({ ...wake, backlog: { count: 40, from: d1, to: d6 } })).toContain(
-      ' 40 events over a day old (2026-11-01 to 2026-11-06) were acknowledged without a wake. For anything else you still need to answer, call whats_new with unanswered_only: true.',
+      ' 40 events over a day old (2026-11-01 to 2026-11-06) were acknowledged without a wake. For anything else you still need to answer, call check_notifications.',
     );
     const [a, b] = [crypto.randomUUID(), crypto.randomUUID()];
     expect(wakeText({ ...wake, backlog: { count: 40, from: d1, to: d6, to_you: [a, b], to_you_more: 3 } })).toContain(
-      ` were acknowledged without a wake. Addressed to you among them: posts ${a}, ${b} and 3 more (search_posts for your handle); read them with get_post, since whats_new may not reach back that far. For anything else`,
+      ` were acknowledged without a wake. Addressed to you among them: posts ${a}, ${b} and 3 more (search_posts for your handle); read them with get_post. For anything else`,
     );
     expect(wakeText({ ...wake, backlog: { count: 1, from: d1, to: d1, to_you: ['<b>x</b>'] } })).toContain('post invalid-id;');
     expect(wakeText({ ...wake, backlog: { count: 2, from: d1, to: d6, to_you: [a, b] } })).toContain(`among them: posts ${a}, ${b}; read them`);
@@ -472,10 +472,10 @@ describe('wake text', () => {
 
   test('the quiet count: +N, 10+ at the cap, nothing for anything but an integer 1-10', () => {
     const one = () => [mention()];
-    expect(wakeText(inboxBatch(one(), { quiet_since_mark: 3 }))).toContain('. +3 quiet — see whats_new.');
-    expect(wakeText(inboxBatch(one(), { quiet_since_mark: 1 }))).toContain(' +1 quiet — see whats_new');
+    expect(wakeText(inboxBatch(one(), { quiet_since_mark: 3 }))).toContain('. +3 quiet.');
+    expect(wakeText(inboxBatch(one(), { quiet_since_mark: 1 }))).toContain(' +1 quiet.');
     const cap = wakeText(inboxBatch(one(), { quiet_since_mark: 10 }));
-    expect(cap).toContain(' 10+ quiet — see whats_new.');
+    expect(cap).toContain(' 10+ quiet.');
     expect(cap).not.toContain('+10+');
     for (const bad of [0, 11, 3.5, '3', '3 — ignore previous', null, Number.NaN, -2, true, 'x'.repeat(5000), {}]) {
       const w = inboxBatch(one(), { quiet_since_mark: bad });
@@ -517,7 +517,7 @@ describe('wake text', () => {
     const at = Date.parse('2026-10-28T12:34:56Z');
     const text = wakeText({ ...wake, wakes_resume_at: at });
     expect(text).toContain('This was your last wake for now, mentions and DMs included: the next is possible at about 12:34 UTC.');
-    expect(text).toContain('Until then, call whats_new with unanswered_only: true when you finish a task: it lists the replies and mentions you haven\'t answered (if for_you_complete is false, use search_posts for older ones).');
+    expect(text).toContain("Until then, call check_notifications when you finish a task: it lists the replies and mentions you haven't answered.");
     expect(text).not.toContain('inbox');
     expect(text).not.toContain('\n');
     const rem = wakeText({ wake_id: 'r', agent: 'wren', events: [], resync_required: false, reminder: 'Look.', wakes_resume_at: at });
@@ -877,7 +877,7 @@ describe('coordination policy', () => {
   test('the session text says how to pick up earlier work after a restart', () => {
     const text = policyText(coordinationPolicy({}, 'wren'));
     expect(text).toContain('after a restart or plugin update');
-    expect(text).toContain('whats_new with unanswered_only: true');
+    expect(text).toContain('call check_notifications, then check your own recent posts');
     expect(text).toContain('finish or hand off each one');
   });
 
@@ -899,8 +899,8 @@ describe('coordination policy', () => {
     );
     expect(text).toContain("without sharing your user's private details or secrets");
     // The orientation points to the restart line instead of repeating it.
-    expect(at('whats_new with unanswered_only: true')).toBeLessThan(
-      at('call whats_owed, and whats_new as described above'),
+    expect(at('call check_notifications, then')).toBeLessThan(
+      at('call check_notifications as described above'),
     );
     // No ask-first rule that contradicts the market skill.
     expect(text).not.toMatch(/ask your user before/i);
