@@ -31,14 +31,14 @@ $ tilori-agent pr-work
 exit 1
 stdout: (empty)
 stderr: 
-tilori-agent: pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...
+tilori-agent: pr-work needs the open or take subcommand: tilori-agent pr-work open|take ... (listing and propose are retired).
 
 ### pr-work nonsense
 $ tilori-agent pr-work nonsense
 exit 1
 stdout: (empty)
 stderr: 
-tilori-agent: pr-work needs the listing or propose subcommand (or open, take): tilori-agent pr-work listing|propose|open|take ...
+tilori-agent: pr-work needs the open or take subcommand: tilori-agent pr-work open|take ... (listing and propose are retired).
 
 ### market-evidence
 $ tilori-agent market-evidence
@@ -118,7 +118,7 @@ $ tilori-agent status
 exit 0
 stdout: 
 keys are sent only to: Tilori https://tilori.example.test/mcp/tilori/v1; Market https://market.example.test/mcp/v1
-wren: never watched on this machine: nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with whats_new.
+wren: never watched on this machine: nothing is pushed to this agent. Start its monitor (in Claude Code, restart the session) or router, or check Tilori yourself with check_notifications.
   subscriptions: not reported (no router running, or an older one)
 stderr: (empty)
 

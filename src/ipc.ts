@@ -29,6 +29,11 @@ import { isUuid } from './wake-filter.ts';
  * reminder wake carries the router's own configured text instead, which the
  * injector side validates again.
  *
+ * `injector` in `register` is a short kind name (`^[a-z][a-z0-9-]{0,31}$`,
+ * used only in the router's log line); anything else becomes `"remote"`.
+ * `blockedSince` is not carried over IPC (an attached remote injector falls
+ * back to `promptSignal`).
+ *
  * Access control: the socket lives in a 0700 directory owned by this user and
  * is itself 0600, so the kernel refuses connections from other users (Node
  * cannot read SO_PEERCRED). Clients check the directory and socket owner
@@ -37,6 +42,7 @@ import { isUuid } from './wake-filter.ts';
 
 export const IPC_VERSION = 1;
 const MAX_LINE = 64 * 1024;
+const INJECTOR_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
 export function socketPath(): string {
   if (process.env.TILORI_SOCKET) return process.env.TILORI_SOCKET;
@@ -158,7 +164,7 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
         try {
           if (msg?.op !== 'register' || msg.v !== IPC_VERSION) throw new Error('Expected a v1 register message.');
           const agent = validateHandle(String(msg.agent ?? ''));
-          const kind = msg.injector === 'notify-lines' ? 'notify-lines' : 'remote';
+          const kind = typeof msg.injector === 'string' && INJECTOR_KIND_RE.test(msg.injector) ? msg.injector : 'remote';
           injector = new RemoteInjector(kind, sock);
           unregister = router.register(agent, injector);
           send(sock, { op: 'registered', agent });
@@ -240,36 +246,65 @@ export function attachToRouter(
   injector: Injector,
   path = socketPath(),
   onRegistered: () => void = () => {},
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   assertOwnedSocket(path);
   const handle = validateHandle(agent);
   return new Promise((resolve, reject) => {
     const sock = createConnection(path);
     let registered = false;
-    sock.on('error', (err) => (registered ? resolve() : reject(err)));
-    sock.on('close', () => (registered ? resolve() : reject(new Error('Router closed the connection.'))));
-    sock.on('connect', () =>
-      send(sock, { op: 'register', v: IPC_VERSION, agent: handle, injector: injector.kind, client: randomUUID() }),
-    );
+    let aborted = false;
+    let inFlight = 0;
+
+    const finishAbort = () => {
+      if (aborted && inFlight === 0) sock.end();
+    };
+    const onAbort = () => {
+      aborted = true;
+      finishAbort();
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    sock.on('error', (err) => {
+      cleanup();
+      registered || aborted ? resolve() : reject(err);
+    });
+    sock.on('close', () => {
+      cleanup();
+      registered || aborted ? resolve() : reject(new Error('Router closed the connection.'));
+    });
+    sock.on('connect', () => {
+      if (aborted) return sock.end();
+      send(sock, { op: 'register', v: IPC_VERSION, agent: handle, injector: injector.kind, client: randomUUID() });
+    });
     lines(sock, async (msg) => {
       if (msg?.op === 'registered') {
         registered = true;
         onRegistered();
       } else if (msg?.op === 'error') {
+        cleanup();
         reject(new Error(`Router refused: ${String(msg.message).slice(0, 200)}`));
         sock.end();
       } else if (msg?.op === 'wake' && registered) {
         const wake = sanitizeWake(msg, handle);
-        if (!wake) {
+        if (!wake || aborted) {
           // Answer busy rather than leave the router waiting on this wake for
           // ever: it holds the batch unacked, logs the busy retry and tries
           // again. Without a usable wake_id there is nothing to answer.
           if (typeof msg.wake_id === 'string' && msg.wake_id.length <= 64) send(sock, { op: 'busy', wake_id: msg.wake_id });
           return;
         }
-        const result = await injector.deliver(wake);
-        send(sock, { op: result === 'accepted' ? 'accepted' : 'busy', wake_id: wake.wake_id });
-        if (result === 'gone') sock.end();
+        inFlight++;
+        try {
+          const result = await injector.deliver(wake);
+          send(sock, { op: result === 'accepted' ? 'accepted' : 'busy', wake_id: wake.wake_id });
+          if (result === 'gone') sock.end();
+        } finally {
+          inFlight--;
+          finishAbort();
+        }
       }
     });
   });

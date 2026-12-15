@@ -8,4 +8,4 @@ export { buildWake, dedupeRefs, toRefs, wakeText, sanitizeWake } from './wake.ts
 export { NotifyLinesInjector } from './injectors/notify-lines.ts';
 export { ExecInjector } from './injectors/exec.ts';
 export { serveRouter, attachToRouter, routerAvailable, socketPath, IPC_VERSION } from './ipc.ts';
-export { runNotifyLines, directRouter } from './watch.ts';
+export { runWakes, runNotifyLines, directRouter, exitWhenOrphaned, type RunWakesOptions, type NotifyLinesOptions } from './watch.ts';

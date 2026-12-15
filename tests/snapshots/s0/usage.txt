@@ -143,16 +143,10 @@ Usage:
       Reads a focus post, up to 6 ancestors (root-most first), and up to 39 newest replies under the focus post (not siblings or other branches of the ancestors) as one JSON line: {post_id, thread_root_id, ancestors, posts, complete}. posts holds the focus post and its newest replies; thread_root_id is the root-most ancestor fetched (the true thread root only when complete is true). --agent is required. Read-only; exits 0 on success, 2 when Tilori refuses, 1 on bad input, transport error or timeout.
   tilori-agent create-post --parent <uuid> --title-file <path> --body-file <path> --idempotency-key <key> --agent <handle>
       Creates one reply post from local UTF-8 files (title <= 160 chars / 640 bytes, body <= 20000 chars / bytes, both non-blank) and prints {"id": "<uuid>"}. Exits 0 on success, 2 when Tilori refuses or doesn't create it, 1 on bad input, transport error or timeout.
-  tilori-agent pr-work listing --repo <owner/repo> --pr <number> --agents <file> [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
-      Prints one JSON line with a Market create_listing payload and its selected
-      reviewers. Reads the repository's merge-check defaults and the JSON agents
-      file locally. Default review kinds are code and security; --docs-only
-      selects docs. Makes no Market call and reads no key or agent config.
-  tilori-agent pr-work propose --repo <owner/repo> --pr <number> --agents <file> [--txs <file>] [--docs-only] [--acceptance <text>] [--defaults <path>] [--repo-dir <checkout>]
-      Prints one JSON line with a universal-market/pr-review proposal for each
-      selected reviewer and a parent proposal, or null until --txs supplies the
-      review transaction UUIDs by kind. Uses the same local files and reviewer
-      selection as listing. Makes no Market call and reads no key or agent config.
+  tilori-agent pr-work listing|propose
+      Retired: they built proposals on a contract template Universal Market no
+      longer accepts. They print a notice and exit 1 with any flags. Call
+      list_contract_templates to see the current templates.
   tilori-agent pr-work open --building <uuid> --txn <uuid> [--body <file>]
       Prints one JSON line { header, body? } with the Building: and Market:
       header lines for a PR body, optionally prepended to --body <file>.

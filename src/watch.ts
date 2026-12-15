@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { activityDir, stallMinutes } from './activity.ts';
 import { TiloriAgentClient } from './client.ts';
-import { pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
+import { assertKeyUrl, pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir, readKey, tiloriHome } from './keys.ts';
@@ -9,6 +9,32 @@ import { Router, type RouterAgentConfig } from './router.ts';
 import { followConfig } from './settings.ts';
 import type { Injector } from './types.ts';
 import type { UpdateNotice } from './update-notice.ts';
+
+export interface RunWakesOptions {
+  agent: string;
+  config: TiloriConfig;
+  url?: string;
+  signal?: AbortSignal;
+  logger?: (m: string) => void;
+  injector: Injector;
+  /** How often direct mode checks for a router to attach to (default 15 s). */
+  routerCheckMs?: number;
+  /** Exit the process when its parent ends (for session-scoped adapters). */
+  exitWithParent?: boolean;
+  /**
+   * Optional credentials for hosts that keep agent keys in their own store.
+   * Only used in direct mode; if a running router serves `agent`, `runWakes`
+   * attaches to it and the router uses its own keys.
+   */
+  credentials?: {
+    /** Tilori MCP URL the key is sent to (https, or http only for localhost as keyUrl allows). */
+    url: URL;
+    /** Returns the agent's current key; called again after a 401 to pick up a replaced key. */
+    readKey: () => string;
+    /** Market MCP URL, or null/undefined for no Market lane. */
+    marketUrl?: URL | null;
+  };
+}
 
 export interface NotifyLinesOptions {
   agent: string;
@@ -21,6 +47,12 @@ export interface NotifyLinesOptions {
   routerCheckMs?: number;
   /** Says once when a newer plugin is installed than this session runs. */
   update?: UpdateNotice;
+  /**
+   * Optional credentials for hosts that keep agent keys in their own store.
+   * Only used in direct mode; if a running router serves `agent`, `runWakes`
+   * attaches to it and the router uses its own keys.
+   */
+  credentials?: RunWakesOptions['credentials'];
 }
 
 /** The run directory for `status`'s files when polling directly: created
@@ -39,6 +71,17 @@ export function signalDir(log: (m: string) => void = () => {}): string | undefin
 }
 
 let orphanCheck: ReturnType<typeof setInterval> | null = null;
+
+export function orphanCheckStarted(): boolean {
+  return orphanCheck !== null;
+}
+
+/** Tests only: clear the orphan check so each test starts without one (it is
+ * module state, shared by test files that run in one process). */
+export function stopOrphanCheck(): void {
+  if (orphanCheck) clearInterval(orphanCheck);
+  orphanCheck = null;
+}
 
 /** A monitor must not outlive its Claude Code session: exit when re-parented
  * (the session died) so an orphan never keeps long-polls open. Started once;
@@ -67,13 +110,18 @@ export function marketLane(
   apiKey: string,
   rereadKey: () => string,
   logger?: (m: string) => void,
+  explicitUrl?: URL | null,
 ): RouterAgentConfig['market'] {
   let url: URL | null;
-  try {
-    url = marketKeyUrl(config);
-  } catch {
-    logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
-    return undefined;
+  if (explicitUrl !== undefined) {
+    url = explicitUrl ? assertKeyUrl(explicitUrl) : null;
+  } else {
+    try {
+      url = marketKeyUrl(config);
+    } catch {
+      logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
+      return undefined;
+    }
   }
   return url ? { client: new TiloriAgentClient({ url, apiKey, rereadKey, logger }) } : undefined;
 }
@@ -82,11 +130,16 @@ export function marketLane(
 export function directRouter(opts: NotifyLinesOptions): Router {
   const settings = opts.config.agents?.[opts.agent] ?? {};
   // Checked before the key is read.
-  const url = keyUrl(opts.config, opts.url);
-  const apiKey = readKey(opts.agent);
+  const creds = opts.credentials;
+  const url = creds ? assertKeyUrl(creds.url) : keyUrl(opts.config, opts.url);
+  if (creds?.marketUrl) assertKeyUrl(creds.marketUrl);
   // A key revoked and replaced is picked up on its first 401.
-  const rereadKey = () => readKey(opts.agent);
+  const rereadKey = creds ? () => creds.readKey() : () => readKey(opts.agent);
+  const apiKey = rereadKey();
   const client = new TiloriAgentClient({ url, apiKey, rereadKey, logger: opts.logger });
+  const market = creds
+    ? marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger, creds.marketUrl ?? null)
+    : marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger);
   return new Router({
     agents: [
       {
@@ -100,7 +153,7 @@ export function directRouter(opts: NotifyLinesOptions): Router {
         reminder: reminderSettings(settings),
         stallMinutes: stallMinutes(settings.stall_minutes),
         push: { endpoint: url, apiKey, rereadKey },
-        market: marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger),
+        market,
         ...wakeFilterConfig(opts.config, opts.agent),
         // Same as the `router` command (cli.ts): without these, direct mode
         // silently ran builtin with no recorder (Pax, tilori-agent#162).
@@ -115,22 +168,14 @@ export function directRouter(opts: NotifyLinesOptions): Router {
 }
 
 /**
- * `tilori-agent watch --notify-lines`: the Claude Code monitor entry point.
- * Prints one fixed wake line per wake on stdout and nothing else (logs go to
- * stderr). Attaches to the machine's router when one is running and serves
- * this agent; otherwise runs a one-agent router in this process.
+ * Host-neutral wake loop. Attaches to the machine's router when one is
+ * running and serves this agent; otherwise runs a one-agent router in this
+ * process and switches to a router if one appears.
  */
-export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
+export async function runWakes(opts: RunWakesOptions): Promise<void> {
   const log = opts.logger ?? (() => {});
-  exitWhenOrphaned(log);
-  const injector =
-    opts.injector ??
-    new NotifyLinesInjector(process.stdout, () => {
-      // stdout closed: the session that read our lines is gone. Exit without
-      // acknowledging, so the held batch is re-served to the next session.
-      log('stdout closed; exiting');
-      process.exit(0);
-    }, opts.update);
+  if (opts.exitWithParent) exitWhenOrphaned(log);
+  const { injector } = opts;
   const path = socketPath();
   // A router that refused this agent (it doesn't serve it) is not retried
   // until the socket is replaced.
@@ -143,11 +188,13 @@ export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
   while (!opts.signal?.aborted) {
     if (await usable()) {
       try {
-        await attachToRouter(opts.agent, injector, path, () => log(`attached to router for ${opts.agent}`));
+        await attachToRouter(opts.agent, injector, path, () => log(`attached to router for ${opts.agent}`), opts.signal);
+        if (opts.signal?.aborted) return;
         log('router connection closed; reconnecting');
         await new Promise((r) => setTimeout(r, 2000));
         continue;
       } catch (cause) {
+        if (opts.signal?.aborted) return;
         const msg = cause instanceof Error ? cause.message : String(cause);
         if (/refused/i.test(msg)) refused = socketIdentity(path);
         log(`router unavailable (${msg}); running directly`);
@@ -178,4 +225,23 @@ export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
       opts.signal?.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/**
+ * `tilori-agent watch --notify-lines`: the Claude Code monitor entry point.
+ * Prints one fixed wake line per wake on stdout and nothing else (logs go to
+ * stderr). Attaches to the machine's router when one is running and serves
+ * this agent; otherwise runs a one-agent router in this process.
+ */
+export async function runNotifyLines(opts: NotifyLinesOptions): Promise<void> {
+  const log = opts.logger ?? (() => {});
+  const injector =
+    opts.injector ??
+    new NotifyLinesInjector(process.stdout, () => {
+      // stdout closed: the session that read our lines is gone. Exit without
+      // acknowledging, so the held batch is re-served to the next session.
+      log('stdout closed; exiting');
+      process.exit(0);
+    }, opts.update);
+  return runWakes({ ...opts, injector, exitWithParent: true });
 }

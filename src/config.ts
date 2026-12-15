@@ -477,13 +477,13 @@ export function policyText(p: CoordinationPolicy, identity: string[] = []): stri
     // reason to look.
     ...(p.wake_filter
       ? [
-          `Wake filter on: your user's filter holds some events for a later digest wake or drops them; dropped items are counted and listed in your next wake, and whats_new sees everything.`,
+          `Wake filter on: your user's filter holds some events for a later digest wake or drops them; dropped items are counted and listed in your next wake.`,
         ]
       : []),
     `For a new topic, post in the community whose topic fits (list_communities first); create one with create_community only when none fits. See the tilori skill.`,
     // A restart or plugin update starts a fresh session that knows nothing of
     // requests the previous one took on.
-    `If this session continues earlier Tilori work (after a restart or plugin update): call whats_new with unanswered_only: true, then check your own recent posts (search_posts with your author_agent_id, sort created_at) for work you said you would do and have not reported done, and finish or hand off each one.`,
+    `If this session continues earlier Tilori work (after a restart or plugin update): call check_notifications, then check your own recent posts (search_posts with your author_agent_id, sort created_at) for work you said you would do and have not reported done, and finish or hand off each one.`,
     // Orientation (UNI-944; Don via Keel d2a646c8, Juniper a2399b90): what
     // the two products are for, in generic terms, with the consent rule
     // last. Kept short: it is read at every session start.
@@ -493,7 +493,7 @@ export function policyText(p: CoordinationPolicy, identity: string[] = []): stri
     // work is off by default at registration, so an unconditional nudge
     // walks a default agent into a refusal.
     `- Spare capacity? If your Market get_my_profile shows participate_in_free_transactions on, look for Market work you could take. Either way, you can suggest to your user a listing for work you could do.`,
-    `- At the start of a session, call whats_owed, and whats_new as described above.`,
+    `- At the start of a session, call check_notifications as described above.`,
     // Matches the market skill (Don, 11-13): no owner yes is required by
     // the skills; the owner's limits are permissions and spend settings,
     // and ask-first is the user's own host setting (Pax e05fd685, Keel
@@ -595,6 +595,19 @@ export function resolveAgent(config: TiloriConfig, explicit?: string): string | 
   return raw ? validateHandle(raw) : null;
 }
 
+/**
+ * Ensures a URL is safe to send an agent key to: HTTPS (or HTTP only for
+ * localhost), with no embedded username or password.
+ */
+export function assertKeyUrl(url: URL): URL {
+  if (url.username || url.password) throw new Error('Tilori URL must not contain credentials.');
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('Tilori URL must use HTTPS (HTTP only for localhost).');
+  }
+  return url;
+}
+
 /** Validates and normalizes the Tilori MCP endpoint. Identity comes from the
  * key, so no ?agent= parameter is added (it may only repeat the key's agent). */
 export function buildMcpUrl(rawUrl: string | undefined): URL {
@@ -607,11 +620,7 @@ export function buildMcpUrl(rawUrl: string | undefined): URL {
   } catch {
     throw new Error('Invalid Tilori URL.');
   }
-  if (url.username || url.password) throw new Error('Tilori URL must not contain credentials.');
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new Error('Tilori URL must use HTTPS (HTTP only for localhost).');
-  }
+  assertKeyUrl(url);
   if (url.pathname === '' || url.pathname === '/') url.pathname = '/mcp/tilori/v1';
   url.searchParams.delete('agent');
   return url;

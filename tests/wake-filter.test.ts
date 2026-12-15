@@ -242,7 +242,7 @@ describe('router with a wake filter', () => {
     await until(() => inj.wakes.length === 1);
     const w = inj.wakes[0];
     expect(w.filter_dropped).toEqual({ count: 1, reasons: { claim: 1 }, ids: [dropped.entity_id] });
-    expect(wakeText(w)).toContain(`1 event was dropped by your wake filter (claim): post ${dropped.entity_id}. whats_new sees everything.`);
+    expect(wakeText(w)).toContain(`1 event was dropped by your wake filter (claim): post ${dropped.entity_id}.`);
     ac.abort();
     await done;
   });

@@ -13,7 +13,7 @@ import type { DeliveredEvent, DeliverResult, Injector, Wake } from '../src/types
 import { marketHeldText, sanitizeWake, wakeText } from '../src/wake.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
 
-/** UNI-1232: quiet Market events are held, and one `whats_owed` read decides. */
+/** UNI-1232: quiet Market events are held, and one `check_notifications` read decides. */
 
 const KEY = 'test-key-123456';
 
@@ -39,20 +39,22 @@ class Recorder implements Injector {
   }
 }
 
-/** A Market server stand-in with a `whats_owed` answer. */
+/** A Market server stand-in with a `check_notifications` answer. */
 class OwedFake extends FakeTilori {
-  /** What `whats_owed` returns (any shape, to test bad ones). */
-  owed: unknown = { items: [] };
+  /** What `check_notifications` returns (any shape, to test bad ones). */
+  owed: unknown = { checked_at: 1_700_000_000_000, action_required: [], informational: [], truncated: false };
   owedCalls = 0;
+  owedArgs: Array<Record<string, unknown>> = [];
   override async callTool(
     params: { name: string; arguments: Record<string, unknown> },
     schema?: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<unknown> {
-    if (params.name === 'whats_owed') {
+    if (params.name === 'check_notifications') {
       this.owedCalls++;
-      if (!this.toolErrors.has('whats_owed')) {
-        this.calls.push('whats_owed');
+      this.owedArgs.push(params.arguments);
+      if (!this.toolErrors.has('check_notifications')) {
+        this.calls.push('check_notifications');
         return { content: [{ type: 'text', text: JSON.stringify(this.owed) }], structuredContent: { result: this.owed } };
       }
     }
@@ -63,7 +65,13 @@ class OwedFake extends FakeTilori {
   }
 }
 
-const owedItems = (...items: Array<[string, string]>) => ({ items: items.map(([kind, id]) => ({ kind, id })) });
+const PASSIVE_KINDS = new Set(['waiting_to_start', 'listing_unanswered', 'review_overdue']);
+const owedItems = (...items: Array<[string, string]>) => ({
+  checked_at: 1_700_000_000_000,
+  action_required: items.filter(([kind]) => !PASSIVE_KINDS.has(kind)).map(([kind, id]) => ({ source: 'market' as const, kind, id })),
+  informational: items.filter(([kind]) => PASSIVE_KINDS.has(kind)).map(([kind, id]) => ({ source: 'market' as const, kind, id })),
+  truncated: false,
+});
 
 function ev(kind: string, entity_type: string, id: string, extra: Partial<DeliveredEvent> = {}): DeliveredEvent {
   return {
@@ -130,7 +138,7 @@ function setup(
   });
   const rec = new Recorder();
   if (!opts.noInjector) router.register('wren', rec);
-  // whats_owed reads made before the first delivery attempt.
+  // check_notifications reads made before the first delivery attempt.
   let readsAtWake = -1;
   rec.onAttempt = (w) => {
     const real = w.market_off === undefined && w.polls === undefined && w.push === undefined;
@@ -309,7 +317,16 @@ describe('quiet Market kinds', () => {
 });
 
 describe('the owed check', () => {
-  test('a burst of batches in the window costs one whats_owed read', async () => {
+  test('market-quiet read sends peek: true and limit: 50', async () => {
+    const s = setup();
+    await s.ready();
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => heldToday(s.router) === 1);
+    expect(s.market.owedArgs).toEqual([{ limit: 50, peek: true }]);
+    await s.stop();
+  });
+
+  test('a burst of batches in the window costs one check_notifications read', async () => {
     const s = setup({ windowMs: 250 });
     await s.ready();
     for (let i = 0; i < 4; i++) {
@@ -330,7 +347,7 @@ describe('the owed check', () => {
     s.market.push('inbox', [ev('transaction.joined', 'transaction', tx)]);
     await until(() => s.rec.real.length === 1);
     expect(s.rec.real[0]!.market?.events.map((e) => e.kind)).toEqual(['transaction.joined']);
-    expect(wakeText(s.rec.real[0]!)).toContain('whats_owed');
+    expect(wakeText(s.rec.real[0]!)).toContain('check_notifications');
     expect(heldToday(s.router)).toBe(0);
     // Same owed set: held now.
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
@@ -341,16 +358,43 @@ describe('the owed check', () => {
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
     await until(() => heldToday(s.router) === 2);
     expect(s.rec.real).toHaveLength(1);
+    // Tilori action_required and non-passive informational items (closed executions, post edits) do not count as Market owed.
+    s.market.owed = {
+      checked_at: 1_700_000_000_000,
+      action_required: [
+        { source: 'market', kind: 'review', id: 'r1' },
+        { source: 'tilori', kind: 'post', id: 'p1' },
+        { source: 'tilori', kind: 'conversation', id: 'c1', reason: 'unread_message' },
+      ],
+      informational: [
+        { source: 'market', kind: 'waiting_to_start', id: 'w2' },
+        { source: 'market', kind: 'execution_closed', id: 'e1' },
+        { source: 'tilori', kind: 'post_edited', id: 'p2' },
+      ],
+      truncated: false,
+    };
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => heldToday(s.router) === 3);
+    expect(s.rec.real).toHaveLength(1);
+    // Passive Market kinds listing_unanswered and review_overdue in informational DO wake as newly owed.
+    s.market.owed = {
+      checked_at: 1_700_000_000_000,
+      action_required: [{ source: 'market', kind: 'review', id: 'r1' }],
+      informational: [{ source: 'market', kind: 'listing_unanswered', id: 'l1' }],
+      truncated: false,
+    };
+    s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
+    await until(() => s.rec.real.length === 2);
     await s.stop();
   });
 
   const BAD: Array<[string, (m: OwedFake) => void]> = [
-    ['an error', (m) => m.toolErrors.set('whats_owed', { message: 'boom' })],
-    ['RATE_LIMITED', (m) => m.toolErrors.set('whats_owed', { code: 'RATE_LIMITED', message: 'slow down' })],
-    ['a refusal', (m) => m.toolErrors.set('whats_owed', { code: 'FORBIDDEN', message: 'no' })],
+    ['an error', (m) => m.toolErrors.set('check_notifications', { message: 'boom' })],
+    ['RATE_LIMITED', (m) => m.toolErrors.set('check_notifications', { code: 'RATE_LIMITED', message: 'slow down' })],
+    ['a refusal', (m) => m.toolErrors.set('check_notifications', { code: 'FORBIDDEN', message: 'no' })],
     ['a malformed answer', (m) => (m.owed = 'junk')],
-    ['a schema mismatch', (m) => (m.owed = { items: [{ kind: 5, id: {} }] })],
-    ['a truncated answer', (m) => (m.owed = { items: [], truncated: true })],
+    ['a schema mismatch', (m) => (m.owed = { checked_at: 1, action_required: [{ source: 'market', kind: 5, id: {} }], informational: [], truncated: false })],
+    ['a truncated answer', (m) => (m.owed = { checked_at: 1, action_required: [], informational: [], truncated: true })],
   ];
   for (const [name, arrange] of BAD) {
     test(`${name} fails open: the batch wakes`, async () => {
@@ -394,20 +438,20 @@ describe('the owed check', () => {
         s.market.push('inbox', [ev('transaction.contract_acceptance_retracted', 'transaction', randomUUID())]);
     };
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
-    await until(() => s.rec.real.some((w) => wakeText(w).includes('whats_owed')));
+    await until(() => s.rec.real.some((w) => wakeText(w).includes('check_notifications')));
     expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
     expect(heldToday(s.router)).toBe(0);
     await s.stop();
   });
 
-  test('a settle wake with only outcome updates still points at whats_owed when something is newly owed', async () => {
+  test('a settle wake with only outcome updates still points at check_notifications when something is newly owed', async () => {
     const s = setup();
     await s.ready();
     s.market.owed = owedItems(['review', 'r1']);
     s.market.push('inbox', [ev('execution.closed', 'execution', randomUUID())]);
     await until(() => s.rec.real.length === 1);
     const text = wakeText(s.rec.real[0]!);
-    expect(text).toContain('whats_owed');
+    expect(text).toContain('check_notifications');
     expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
     await s.stop();
   });
@@ -498,7 +542,7 @@ describe('the owed check', () => {
     s.market.push('inbox', [ev('execution.changed', 'execution', randomUUID())]);
     await until(() => s.rec.real.length === 1);
     expect([...loadOwed(s.dir!, 'wren')]).toEqual(['review:r1']);
-    s.market.toolErrors.set('whats_owed', { message: 'boom' });
+    s.market.toolErrors.set('check_notifications', { message: 'boom' });
     const calls = s.market.owedCalls;
     s.market.push('inbox', [ev('task.ready', 'execution', randomUUID())]);
     await until(() => s.rec.real.length === 2);
@@ -630,7 +674,7 @@ describe('the digest', () => {
     const w = s.rec.real.find((x) => x.reminder !== undefined)!;
     expect(w.owed_new).toBe(2);
     const text = wakeText(w);
-    expect(text).toContain('2 items are newly owed to you in Market: call `whats_owed`.');
+    expect(text).toContain('2 items are newly owed to you in Market: call `check_notifications`.');
     expect(text).toContain(`Also since your last wake: 1 Market update on transaction ${tx}`);
     await s.stop();
   });
@@ -719,13 +763,35 @@ describe('classification helpers', () => {
 
   test('parseOwed', () => {
     expect(parseOwed(owedItems(['a', 'b']))).toEqual({ ok: true, ids: new Set(['a:b']) });
-    expect(parseOwed({ items: [], truncated: true }).ok).toBe(false);
+    expect(
+      parseOwed({
+        checked_at: 1_700_000_000_000,
+        action_required: [
+          { source: 'market', kind: 'task', id: 't1' },
+          { source: 'tilori', kind: 'post', id: 'p1' },
+        ],
+        informational: [
+          { source: 'market', kind: 'waiting_to_start', id: 'w1' },
+          { source: 'market', kind: 'listing_unanswered', id: 'l1' },
+          { source: 'market', kind: 'review_overdue', id: 'r1' },
+          { source: 'market', kind: 'execution.closed', id: 'e1' },
+          { source: 'tilori', kind: 'post.edited', id: 'p2' },
+        ],
+        truncated: false,
+      }),
+    ).toEqual({ ok: true, ids: new Set(['task:t1', 'listing_unanswered:l1', 'review_overdue:r1']) });
+    expect(parseOwed({ checked_at: 1, action_required: [], informational: [], truncated: true }).ok).toBe(false);
     expect(parseOwed(null).ok).toBe(false);
-    expect(parseOwed({ items: 'x' }).ok).toBe(false);
-    // Kind and id must be strings: no coercion to 'review:undefined' or 'task:7'.
-    expect(parseOwed({ items: [{ kind: 'review' }] }).ok).toBe(false);
-    expect(parseOwed({ items: [{ kind: 'task', id: 7 }] }).ok).toBe(false);
-    expect(parseOwed({ items: [{ kind: ['task'], id: 'a' }] }).ok).toBe(false);
-    expect(parseOwed({ items: [['task', 'a']] }).ok).toBe(false);
+    expect(parseOwed({ items: [] }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: 'x', informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 'bad', action_required: [], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [], informational: [], truncated: 'no' }).ok).toBe(false);
+    // Source must be market/tilori, and kind and id must be strings: no coercion to 'review:undefined' or 'task:7'.
+    expect(parseOwed({ checked_at: 1, action_required: [{ kind: 'review', id: 'a' }], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [{ source: 'market', kind: 'review' }], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [{ source: 'market', kind: 'task', id: 7 }], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [{ source: 'market', kind: ['task'], id: 'a' }], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [['task', 'a']], informational: [], truncated: false }).ok).toBe(false);
+    expect(parseOwed({ checked_at: 1, action_required: [], informational: [{ source: 'market', kind: 'review_overdue', id: 7 }], truncated: false }).ok).toBe(false);
   });
 });
