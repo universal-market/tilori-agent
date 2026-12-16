@@ -1,12 +1,12 @@
 import './setup.ts';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createConnection, createServer } from 'node:net';
 import { NotifyLinesInjector } from '../src/injectors/notify-lines.ts';
-import { attachToRouter, IPC_VERSION, routerAvailable, serveRouter } from '../src/ipc.ts';
+import { attachToRouter, IPC_VERSION, probeRouter, routerAvailable, serveRouter } from '../src/ipc.ts';
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { wakeText } from '../src/wake.ts';
@@ -175,6 +175,79 @@ describe('router socket', () => {
     await new Promise<void>((r) => a.close(() => r()));
     const b = await serveRouter(routerWith(new FakeTilori()), sock);
     b.close();
+  });
+
+  test('closing a first router after a second bound the same path leaves the second socket intact', async () => {
+    const sock = join(dir, 'r.sock');
+    const a = await serveRouter(routerWith(new FakeTilori()), sock);
+    await new Promise<void>((r) => a.close(() => r()));
+    const b = await serveRouter(routerWith(new FakeTilori()), sock);
+    try {
+      await new Promise<void>((r) => a.close(() => r()));
+      expect(existsSync(sock)).toBe(true);
+      expect(await probeRouter(sock)).toBe(true);
+    } finally {
+      await new Promise<void>((r) => b.close(() => r()));
+    }
+  });
+
+  test('retract timeout logs one line, treats as not removed, and lets flush loop deliver a later wake', async () => {
+    const fake = new FakeTilori();
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options() }],
+      logger: (m) => logs.push(m),
+      retryMs: 10,
+    });
+    const sock = join(dir, 'r.sock');
+    const server = await serveRouter(router, sock, (m) => logs.push(m), 50);
+    const ac = new AbortController();
+    const running = router.run(ac.signal);
+
+    const received: any[] = [];
+    let registered = false;
+    const sockClient = createConnection(sock);
+    let buf = '';
+    sockClient.setEncoding('utf8');
+    sockClient.on('connect', () => {
+      sockClient.write(
+        JSON.stringify({ op: 'register', v: IPC_VERSION, agent: 'wren', injector: 'hang', pending: true, retract: true }) + '\n',
+      );
+    });
+    sockClient.on('data', (chunk: string) => {
+      buf += chunk;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const msg = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        if (msg.op === 'registered') {
+          registered = true;
+        } else if (msg.op === 'wake') {
+          received.push(msg);
+          sockClient.write(JSON.stringify({ op: 'accepted', wake_id: msg.wake_id, pending: true }) + '\n');
+        } else if (msg.op === 'retract') {
+          // Never answer retract.
+        }
+      }
+    });
+
+    try {
+      await until(() => registered && fake.gateway.open === 1);
+      fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
+      await until(() => received.length === 1);
+
+      fake.gateway.emitWake({ seq: 1, action_required: 0, new: 0, informational: 0, retracted: 1 });
+      await until(() => logs.some((l) => l.includes('retract timed out')));
+      expect(logs.filter((l) => l.includes('retract timed out'))).toHaveLength(1);
+
+      fake.gateway.emitWake({ seq: 2, action_required: 2, new: 2, informational: 0 });
+      await until(() => received.length === 2);
+      expect(received[1].action_required).toBe(2);
+    } finally {
+      sockClient.destroy();
+      ac.abort();
+      server.close();
+      await running;
+    }
   });
 
   test('clients refuse a socket directory other users can enter', () => {

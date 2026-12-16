@@ -210,6 +210,26 @@ describe('runGate', () => {
     expect(await runGate(gateOf('cat >/dev/null; echo "{\\"wake\\":\\"yes\\"}"'), 'keel')).toEqual({ ok: false, why: 'output' });
     expect(await runGate(gateOf('cat >/dev/null; head -c 70000 /dev/zero | tr "\\0" a'), 'keel')).toEqual({ ok: false, why: 'output' });
   });
+
+  test('a gate that exits but leaves a child holding stdout still returns, and the child is killed', async () => {
+    const pidFile = join(scratch(), 'pid');
+    const started = Date.now();
+    const r = await runGate(
+      gateOf(`cat >/dev/null; echo '{"wake":false}'; sleep 30 & echo $! > '${pidFile}'`, 10_000),
+      'keel',
+    );
+    expect(r).toEqual({ ok: true, wake: false });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+  });
 });
 
 describe('router with a reminder gate', () => {

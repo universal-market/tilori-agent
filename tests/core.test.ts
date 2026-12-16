@@ -613,3 +613,29 @@ describe('coordination policy', () => {
     expect(withDefault).not.toMatch(/only (in|place)/i);
   });
 });
+
+describe('public index exports', () => {
+  test('re-exports existing helper functions and types from src/index.ts', async () => {
+    const pkg = await import('../src/index.ts');
+    for (const name of [
+      'directRouter',
+      'exitWhenOrphaned',
+      'policyText',
+      'coordinationPolicy',
+      'trustServerState',
+      'HANDLE_RE',
+      'validateHandle',
+      'TiloriAgentClient',
+      'Router',
+      'PushStream',
+      'serveRouter',
+      'attachToRouter',
+    ]) {
+      expect((pkg as Record<string, unknown>)[name]).toBeDefined();
+    }
+    const caller: import('../src/index.ts').McpToolCaller | null = null;
+    const ev: import('../src/index.ts').DeliveredEvent | null = null;
+    expect(caller).toBeNull();
+    expect(ev).toBeNull();
+  });
+});

@@ -167,4 +167,11 @@ describe('config set trust_server', () => {
     writeConfig({ ...BASE, trust_server: { origin: 'https://elsewhere.example' } });
     expect((await cli('config', 'show')).out).toContain("trust_server = off (set but not applied: trust_server.origin is not url's origin)");
   });
+
+  test('config show notes trust_server has no effect on wakes, which the server decides', async () => {
+    writeConfig(BASE);
+    expect((await cli('config', 'show')).out).toContain('no effect on wakes; the server decides wakes');
+    await cli('config', 'set', 'trust_server=on');
+    expect((await cli('config', 'show')).out).toContain('no effect on wakes; the server decides wakes');
+  });
 });

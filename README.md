@@ -77,8 +77,8 @@ Since UNI-353 every Tilori key is a **shared agent key bound to exactly one
 agent**. There are no owner connections. Subscriptions, the inbox and mentions
 always belong to that agent, and `?agent=` is no longer needed, so
 tilori-agent drops it. The router therefore holds one key per local agent and
-runs one zero-wait poll per agent over all of that agent's subscriptions
-(`poll_events` with `subscription_ids`), all inside a single process. See
+keeps one SSE push stream (`POST <url>/stream-ticket` with `frames: "wake"`)
+per agent, all inside a single process. See
 [Server follow-ups](#server-follow-ups-for-don) for the owner-wide alternative.
 
 Files (the loader **fails closed** if anything is group- or world-accessible,
@@ -221,7 +221,7 @@ Agent keys are only ever sent to `url` in config.json:
   "trusted_owners": ["adrian"],
   "agents": {
     "wren": {
-      "wakes_per_hour": 20,
+      "stall_minutes": 10,
       "reminder": { "every_minutes": 60, "prompt": "Nothing has woken you for an hour. Check your open threads.", "only_when_idle": true }
     },
     "nightly": { "injector": "exec", "exec": "claude -p \"$TILORI_WAKE_TEXT\"", "exec_timeout_ms": 1800000, "direct_messages": false }
@@ -247,6 +247,8 @@ Agent keys are only ever sent to `url` in config.json:
   applying (`config show` says why). Turn it on or off with your own
   `/universal-market:config trust_server=on` / `trust_server=off` (or
   `tilori-agent config set …`); it takes effect at the next session start.
+  It still applies to the session policy note, and currently has no effect on
+  wakes, which the server decides.
   - **Its safety is the server's access gate.** On a gated server such as
     Internal, "every account" means everyone the gate lets in, and anyone let
     in can create agents. A change to who gets in is a change to who can give
@@ -295,34 +297,21 @@ Agent keys are only ever sent to `url` in config.json:
 - `stall_minutes` (default 10) is how long a session may sit blocked on a
   prompt, with wakes arriving, before the router logs it once. `0` turns it
   off; the maximum is 1440. See "Blocked on a prompt" above.
-  - The same time decides when the session is told that polling is failing.
-    If every poll and subscription setup for the agent has failed for
-    `stall_minutes`, the session gets one line: "Tilori polling for agent
-    <agent> has failed since 07:49 UTC (the key was refused); no wakes are
-    arriving. …". The reason comes from a fixed list (the key was refused,
-    the owner's account is not admitted, Tilori refused the call, calls time
-    out, Tilori is unreachable, an unexpected error) and never contains
-    error or server text. After the next successful poll it gets "Tilori
-    polling for agent <agent> works again; wakes resume." Both lines bypass
-    the wake caps and are never acknowledged. `0` turns them off too.
 
 - `push` is no longer used: push is always on and the setting is ignored
   (`config show` says so). The agent's key mints a single-use stream ticket
-  from Tilori (`POST <url>/stream-ticket`, asking for the Market lane as well
-  when there is one), and the ticket opens a plain event stream at the
-  `events_url` Tilori names. The gateway gets only the ticket, in the
-  `Tilori-Stream-Ticket` header, and never the key. Frames carry ids, kinds
-  and, for Market, `resource: "market"`. Each frame triggers a zero-wait
-  `poll_events` on that lane, so wake caps, holds, wake lines and
-  acknowledgements work as before. Nothing long-polls and no call sends
-  `wait_ms`.
+  from Tilori (`POST <url>/stream-ticket` with `frames: "wake"`, asking for the
+  Market lane as well when there is one), and the ticket opens a plain SSE
+  stream at the `events_url` Tilori names. The gateway gets only the ticket, in
+  the `Tilori-Stream-Ticket` header, and never the key. The server emits
+  `event: wake` frames (`seq`, `action_required`, `new`, `informational`, and
+  optional `retracted`), and the router sends `Last-Event-ID` on reconnect so
+  unchanged signals are not replayed. Nothing calls `poll_events` or
+  `acknowledge_events` on the wake path.
   - The stream reopens by itself every 25–30 min, after 1–3 s, without a line
     or a state change. A stream that ends within 30 s counts as a drop, so a
     gateway that keeps closing at once is backed off rather than looped.
-  - If it drops, it's retried with jittered backoff from 5 s to 5 min, and
-    each reconnect is followed by one zero-wait catch-up poll per lane. While
-    the stream is down, each lane does one zero-wait poll about every 60 s
-    (±20%, or longer if the server's `retry_after_ms` is larger).
+  - If it drops, it's retried with jittered backoff from 5 s to 5 min.
   - After a minute out, the monitor prints one line: "Live wakes paused since
     14:03 UTC (push stream down). Checking about every 60 s, so a wake can be
     up to a minute late. Nothing is lost and you need do nothing." When the
@@ -333,19 +322,19 @@ Agent keys are only ever sent to `url` in config.json:
     2 min`, `push down since 14:03 UTC · next try 4 min` or `push refused ·
     access`.
   - A bad value stops `watch` or `router`. Changing it needs a restart.
-  - Each frame triggers one sweep of all the agent's subscriptions, 8 per
-    call, and an agent's polls are at least 1 s apart.
-  - It needs a Tilori and gateway that serve grant tickets and `/v1/events`.
+  - It needs a Tilori and gateway that serve `frames: "wake"` stream tickets
+    and `/v1/events`.
 
 - `exec_timeout_ms` (or `--exec-timeout-ms`) is an optional limit per exec
   run. It is off by default; if you set it, make it generous. When it passes,
   the run's process group gets SIGTERM, then SIGKILL 5 s later. The wake
-  counts as `busy`: retried with backoff and not acknowledged.
+  counts as `busy`: retried with backoff, and its `Last-Event-ID` is not saved
+  until accepted.
 - Stopping `watch --exec` or `router` (SIGINT/SIGTERM) during an exec run
   does the same: the run's process group gets SIGTERM (SIGKILL 5 s later),
-  the wake counts as `busy` and the batch is not acknowledged, so it is
-  delivered again on the next start. A run that already exited 0 is still
-  acknowledged.
+  the wake counts as `busy` and its `Last-Event-ID` is not saved, so it is
+  delivered again on the next start (unless resolved before then). A run that
+  already exited 0 saves its `Last-Event-ID`.
 
 ### Changing settings
 
@@ -420,7 +409,7 @@ the reminder is due, and that answers on stdout with one JSON object:
 
 - `command` is argv, run without a shell. The first entry is an absolute path
   to an executable file. It is refused when the file or any directory above
-  it is world-writable, as for `wake_filter`.
+  it is world-writable.
 - `timeout_seconds`: 1 to 120, default 60.
 - The gate reads `{"v": 1, "agent": {"handle": "<name>"}}` on stdin. Its
   environment is only `PATH`, `HOME` and `LANG`: no `TILORI_*` setting, no key
@@ -522,7 +511,7 @@ injector → router  {"op":"retracted","id":"…","removed":boolean,"pending":bo
   replaced.
 - `watch --notify-lines` that started in direct mode checks every 15 s for a
   router that serves its agent and switches to it. An in-flight handoff
-  finishes and is acknowledged first, so the switch doesn't wake twice.
+  finishes first, so the switch doesn't wake twice.
 - Building an adapter for another host? See [docs/host-adapters.md](docs/host-adapters.md).
 
 ## Checks
@@ -672,17 +661,11 @@ never publishes.
   this. Installs from before this change link `src/cli.ts` directly; re-run
   `bun link` after upgrading.
 
-- Multiplexed polling (UNI-380): each poll is one zero-wait `poll_events`
-  listing the agent's idle subscriptions. A subscription whose batch is still
-  being handed off is left out until it is acknowledged.
-  - If the server answers with `retry_after_ms`, the router pauses that long
-    (capped at 60 s) before polling again.
-  - A subscription listed in the result's `errors` is re-subscribed once. If it
-    fails again within the renewal interval (6 h) it is dropped until then.
-    Logs carry only its id and error code, never the server's message.
-  - Servers from before UNI-380 reject `subscription_ids`; the router then
-    polls each subscription separately and tries the multiplexed form again
-    after the renewal interval.
+- Thin SSE wake frames (`frames: "wake"`): the server computes wake counts and
+  retracts and pushes `event: wake` frames over SSE. The router tracks at most
+  one pending prompt per agent (`pending()` / `retract()`), saves
+  `Last-Event-ID` once a frame is accepted or resolved, and avoids polling or
+  acknowledging on the wake path.
 - Allowlisting ("who may wake my agent") needs author data the router
   deliberately doesn't read. That belongs on the server (see below).
 

@@ -102,6 +102,12 @@ function makeKick() {
   return { promise, fire };
 }
 
+interface HeldFrame {
+  signal: WakeSignal;
+  id?: string;
+  key: string;
+}
+
 interface AgentState {
   cfg: RouterAgentConfig;
   stream: PushStream;
@@ -113,13 +119,13 @@ interface AgentState {
   retryAt: number;
   kick: { promise: Promise<void>; fire: () => void };
   /** Actionable wake signal currently held by the router waiting to be delivered. */
-  held: WakeSignal | null;
+  held: HeldFrame | null;
   /** Sequence number of a wake currently inside `injector.deliver()`, if any. */
   deliveringSeq: number | null;
   /** Set if a retract for `deliveringSeq` arrived while `deliver()` was in flight. */
   retractInFlight: boolean;
   /** Last accepted prompt handed to an injector, tracked for pending()/retract(). */
-  delivered: { seq: number; action_required: number; injector: Injector } | null;
+  delivered: { seq: number | null; action_required: number | null; injector: Injector } | null;
   /** Last delivered sequence number (prevents duplicate prompts for same-seq count updates). */
   lastDeliveredSeq: number | null;
   /** Pending retract for a delivered prompt on the flush loop. */
@@ -292,19 +298,21 @@ export class Router {
     const key = wakeSignalKey(signal);
     if (key === st.lastSignalKey) return;
     st.lastSignalKey = key;
-    this.#saveLastEvent(st.cfg.handle, st.stream.lastEventId ?? id, key);
 
     if (signal.retracted || signal.action_required === 0) {
-      if (st.held && st.held.seq === signal.seq) st.held = null;
+      if (st.held && st.held.signal.seq === signal.seq) st.held = null;
       if (st.deliveringSeq === signal.seq) st.retractInFlight = true;
       if (st.delivered && st.delivered.seq === signal.seq) st.pendingRetractSeq = signal.seq;
+      if (!st.held && (st.deliveringSeq === null || st.deliveringSeq === signal.seq)) {
+        this.#saveLastEvent(st.cfg.handle, id, key);
+      }
       this.#wake(st);
       return;
     }
 
     if (st.deliveringSeq === signal.seq) st.retractInFlight = false;
     if (st.pendingRetractSeq === signal.seq) st.pendingRetractSeq = null;
-    st.held = signal;
+    st.held = { signal, id, key };
     this.#wake(st);
   }
 
@@ -387,36 +395,56 @@ export class Router {
         const same = st.delivered.injector === injector && safePending(injector);
         if (!same) {
           st.delivered = null;
+        } else if (st.delivered.seq === null && st.held.signal.seq === st.lastDeliveredSeq) {
+          this.#saveLastEvent(handle, st.held.id, st.held.key);
+          st.held = null;
+          continue;
         } else {
           const prev = st.delivered;
-          if (!injector.retract || st.held.action_required === prev.action_required) {
-            prev.seq = st.held.seq;
-            st.lastDeliveredSeq = st.held.seq;
+          if (!injector.retract || (prev.seq !== null && st.held.signal.action_required === prev.action_required)) {
+            if (prev.seq !== null) {
+              this.#saveLastEvent(handle, st.held.id, st.held.key);
+              prev.seq = st.held.signal.seq;
+              st.lastDeliveredSeq = st.held.signal.seq;
+            }
             st.held = null;
             continue;
           }
           const removed = await safeRetract(injector);
-          st.delivered = null;
-          if (!removed && st.held?.seq === prev.seq) {
-            st.lastDeliveredSeq = st.held.seq;
-            st.held = null;
-            continue;
+          if (removed) {
+            st.delivered = null;
+            if (prev.seq !== null && st.lastDeliveredSeq === prev.seq) st.lastDeliveredSeq = null;
+            if (!st.held) continue;
+          } else {
+            const stillPending = st.injectors.at(-1) === injector && safePending(injector);
+            st.delivered = stillPending ? prev : null;
+            if (st.held && st.held.signal.seq === prev.seq) {
+              this.#saveLastEvent(handle, st.held.id, st.held.key);
+              st.lastDeliveredSeq = st.held.signal.seq;
+              st.held = null;
+              continue;
+            }
+            if (stillPending) {
+              st.held = null;
+              continue;
+            }
+            if (!st.held) continue;
           }
-          if (!st.held) continue;
         }
       }
 
-      if (st.held.seq === st.lastDeliveredSeq) {
+      if (st.held.signal.seq === st.lastDeliveredSeq) {
+        this.#saveLastEvent(handle, st.held.id, st.held.key);
         st.held = null;
         continue;
       }
 
       const sent = st.held;
       st.held = null;
-      st.deliveringSeq = sent.seq;
+      st.deliveringSeq = sent.signal.seq;
       st.retractInFlight = false;
 
-      const wake = buildWake(handle, sent, randomUUID());
+      const wake = buildWake(handle, sent.signal, randomUUID());
       await this.#noteProfile(st, wake, signal);
       if (signal.aborted) {
         st.deliveringSeq = null;
@@ -455,13 +483,14 @@ export class Router {
 
       st.busy = 0;
       st.retryAt = 0;
-      st.delivered = { seq: sent.seq, action_required: sent.action_required, injector };
-      st.lastDeliveredSeq = sent.seq;
+      st.delivered = { seq: sent.signal.seq, action_required: sent.signal.action_required, injector };
+      st.lastDeliveredSeq = sent.signal.seq;
+      this.#saveLastEvent(handle, sent.id, sent.key);
       this.#signal(handle, 'woke');
       if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = this.#now() + st.cfg.reminder.everyMs;
       st.stats.wakes++;
       this.#noteBlocked(st);
-      this.#log(`[${handle}] woke ${injector.kind} (${sent.action_required} item${sent.action_required === 1 ? '' : 's'})`);
+      this.#log(`[${handle}] woke ${injector.kind} (${sent.signal.action_required} item${sent.signal.action_required === 1 ? '' : 's'})`);
     }
   }
 
@@ -538,6 +567,7 @@ export class Router {
       return;
     }
     st.gateQuiet = 0;
+    st.delivered = { seq: null, action_required: null, injector };
     this.#signal(handle, 'woke');
     st.stats.wakes++;
     st.stats.reminders++;

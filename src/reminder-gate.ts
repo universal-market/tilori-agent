@@ -146,8 +146,8 @@ export function runBounded(
  * sends the plain reminder, saying the gate failed (Juniper b2a0cbf0 1).
  *
  * Safety (Bastion c3f5cd8f 1-5): the command comes from local config.json
- * only, as argv with an absolute program, validated like `wake_filter`; it
- * runs through the same bounded runner (minimal environment with no TILORI_*,
+ * only, as argv with an absolute program; it runs through the same bounded
+ * runner (minimal environment with no TILORI_*, key or ANTHROPIC_* variable,
  * key or ANTHROPIC_* variable, fixed cwd, own process group killed whole on
  * timeout, stdout capped); its output is parsed strictly; findings are
  * stripped of control and format characters and capped before they reach a
@@ -186,7 +186,7 @@ export type GateResult = { ok: true; wake: false } | { ok: true; wake: true; fin
 
 /**
  * Validates `reminder.gate`; undefined when unset. Throws on anything
- * doubtful, as `wake_filter` does. `stat` and `realpath` are test seams.
+ * doubtful. `stat` and `realpath` are test seams.
  */
 export function reminderGateSettings(
   value: unknown,

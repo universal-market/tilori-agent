@@ -1,6 +1,6 @@
 import './setup.ts';
 import { afterAll, describe, expect, test } from 'bun:test';
-import { pushChip, readPushSignal, statusLine, writePushSignal } from '../src/activity.ts';
+import { pushChip, readLastEventSignal, readPushSignal, statusLine, writeLastEventSignal, writePushSignal } from '../src/activity.ts';
 import { pushEnabled } from '../src/config.ts';
 import {
   DOWN_AFTER_MS,
@@ -465,6 +465,43 @@ describe('push stream', () => {
     b.send('event: wake\ndata: ' + 'x'.repeat(300 * 1024));
     await done;
     expect(r.logs.some((m) => m.includes('stream broke'))).toBe(true);
+  });
+
+  test('invalid frame ids (CR, NUL, 300-char) are dropped without dropping the frame, and agree across store/send/read', async () => {
+    const b = sseBody();
+    const { f, calls } = fakeFetch({ opens: [stream(b)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    // Seed with an invalid lastEventId (CR) -> must not be sent as Last-Event-ID.
+    const ps = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, lastEventId: 'bad\rid', fetch: f }, hooks);
+    const done = ps.run(ac.signal);
+    await until(() => r.connected.length === 1);
+
+    const longId = 'a'.repeat(300);
+    b.send(`id: bad\0id\nevent: wake\ndata: {"type":"wake","seq":1,"action_required":1,"new":1,"informational":0}\n\n`);
+    b.send(`id: ${longId}\nevent: wake\ndata: {"type":"wake","seq":2,"action_required":1,"new":1,"informational":0}\n\n`);
+    b.send(`id: bad id\nevent: wake\ndata: {"type":"wake","seq":3,"action_required":1,"new":1,"informational":0}\n\n`);
+    await until(() => r.frames.length === 3);
+    ac.abort();
+    await done;
+
+    expect(r.frames.map((x) => ({ seq: x.signal.seq, id: x.id }))).toEqual([
+      { seq: 1, id: undefined },
+      { seq: 2, id: undefined },
+      { seq: 3, id: undefined },
+    ]);
+    expect(ps.lastEventId).toBeUndefined();
+    const open = calls.find((c) => c.url === EVENTS)!;
+    expect(open.headers['last-event-id']).toBeUndefined();
+
+    // Stored and read-back signal validation agrees for CR, NUL, and 300-char ids.
+    const dir = tempDir('tilori-last-id-');
+    for (const bad of ['bad\rid', 'bad\0id', longId]) {
+      writeLastEventSignal(dir, 'wren', { id: bad, key: '1:1:1:0:0' });
+      expect(readLastEventSignal('wren', dir)).toEqual({ key: '1:1:1:0:0' });
+    }
+    writeLastEventSignal(dir, 'wren', { id: 'wake:4:1:1:0:0', key: '4:1:1:0:0' });
+    expect(readLastEventSignal('wren', dir)).toEqual({ id: 'wake:4:1:1:0:0', key: '4:1:1:0:0' });
   });
 });
 

@@ -37,6 +37,7 @@ import {
   applyChanges,
   shownValue,
   followConfig,
+  logIgnoredKeys,
   parseAssignment,
   parseTrustServer,
   resetEdit,
@@ -1309,6 +1310,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           logger: log,
           signalDir: signalDir(log),
         });
+        logIgnoredKeys(config, [agent], log);
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
         followConfig(router, log, signal);
@@ -1341,6 +1343,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           }
         }
         const server = await serveRouter(router, socketPath(), log);
+        logIgnoredKeys(config, handles, log);
         log(`router serving ${handles.join(', ')} on ${socketPath()}`);
         signal.addEventListener('abort', () => server.close(), { once: true });
         followConfig(router, log, signal);

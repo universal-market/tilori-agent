@@ -39,6 +39,7 @@ export const IPC_VERSION = 2;
 const MAX_LINE = 64 * 1024;
 const INJECTOR_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const PENDING_POLL_MS = 25;
+const RETRACT_TIMEOUT_MS = 5_000;
 
 export function socketPath(): string {
   if (process.env.TILORI_SOCKET) return process.env.TILORI_SOCKET;
@@ -89,7 +90,7 @@ const send = (sock: Socket, msg: unknown) => {
 /** Router side: an injector that lives in another process. */
 class RemoteInjector implements Injector {
   readonly #waiting = new Map<string, (r: DeliverResult) => void>();
-  readonly #waitingRetract = new Map<string, (removed: boolean) => void>();
+  readonly #waitingRetract = new Map<string, { resolve: (removed: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
   #closed = false;
   #pending = false;
 
@@ -101,6 +102,9 @@ class RemoteInjector implements Injector {
     private readonly sock: Socket,
     hasPending: boolean,
     hasRetract: boolean,
+    private readonly agent: string,
+    private readonly log: (m: string) => void,
+    private readonly retractTimeoutMs: number,
   ) {
     if (hasPending) this.pending = () => this.#pending;
     if (hasRetract) this.retract = () => this.#retract();
@@ -109,7 +113,10 @@ class RemoteInjector implements Injector {
       this.#pending = false;
       for (const resolve of this.#waiting.values()) resolve('gone');
       this.#waiting.clear();
-      for (const resolve of this.#waitingRetract.values()) resolve(false);
+      for (const entry of this.#waitingRetract.values()) {
+        clearTimeout(entry.timer);
+        entry.resolve(false);
+      }
       this.#waitingRetract.clear();
     });
   }
@@ -128,10 +135,11 @@ class RemoteInjector implements Injector {
 
   retracted(msg: any) {
     if (typeof msg?.pending === 'boolean') this.#pending = msg.pending;
-    const resolve = this.#waitingRetract.get(msg?.id);
-    if (!resolve) return;
+    const entry = this.#waitingRetract.get(msg?.id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
     this.#waitingRetract.delete(msg.id);
-    resolve(msg?.removed === true);
+    entry.resolve(msg?.removed === true);
   }
 
   deliver(wake: Wake): Promise<DeliverResult> {
@@ -146,13 +154,23 @@ class RemoteInjector implements Injector {
     if (this.#closed) return Promise.resolve(false);
     const id = randomUUID();
     return new Promise((resolve) => {
-      this.#waitingRetract.set(id, resolve);
+      const timer = setTimeout(() => {
+        if (!this.#waitingRetract.delete(id)) return;
+        this.log(`[${this.agent}] ${this.kind} retract timed out; treating as not removed`);
+        resolve(false);
+      }, this.retractTimeoutMs);
+      this.#waitingRetract.set(id, { resolve, timer });
       send(this.sock, { op: 'retract', id });
     });
   }
 }
 
-export async function serveRouter(router: Router, path = socketPath(), log: (m: string) => void = () => {}): Promise<Server> {
+export async function serveRouter(
+  router: Router,
+  path = socketPath(),
+  log: (m: string) => void = () => {},
+  retractTimeoutMs = RETRACT_TIMEOUT_MS,
+): Promise<Server> {
   ensurePrivateDir(dirname(path));
   if (existsSync(path)) {
     assertOwnedSocket(path);
@@ -181,7 +199,7 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
           if (msg?.op !== 'register' || msg.v !== IPC_VERSION) throw new Error(`Expected a v${IPC_VERSION} register message.`);
           const agent = validateHandle(String(msg.agent ?? ''));
           const kind = typeof msg.injector === 'string' && INJECTOR_KIND_RE.test(msg.injector) ? msg.injector : 'remote';
-          injector = new RemoteInjector(kind, sock, msg.pending === true, msg.retract === true);
+          injector = new RemoteInjector(kind, sock, msg.pending === true, msg.retract === true, agent, log, retractTimeoutMs);
           unregister = router.register(agent, injector);
           send(sock, { op: 'registered', agent });
           log(`[${agent}] ${kind} injector attached`);
@@ -196,17 +214,29 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
       else if (msg?.op === 'retracted') injector.retracted(msg);
     });
   });
+  let bound: { dev: number; ino: number } | null = null;
+  const close = server.close.bind(server);
+  server.close = ((cb?: (err?: Error) => void) => {
+    for (const c of conns) c.destroy();
+    if (bound) {
+      const mine = bound;
+      bound = null;
+      try {
+        const cur = lstatSync(path);
+        if (cur.dev === mine.dev && cur.ino === mine.ino) unlinkSync(path);
+      } catch {
+        // Already removed or replaced.
+      }
+    }
+    return close(cb);
+  }) as typeof server.close;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(path, () => resolve());
   });
   chmodSync(path, 0o600);
-  const close = server.close.bind(server);
-  server.close = ((cb?: (err?: Error) => void) => {
-    for (const c of conns) c.destroy();
-    if (existsSync(path)) unlinkSync(path);
-    return close(cb);
-  }) as typeof server.close;
+  const st = lstatSync(path);
+  bound = { dev: st.dev, ino: st.ino };
   return server;
 }
 

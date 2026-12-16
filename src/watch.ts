@@ -5,7 +5,7 @@ import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir, readKey } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
-import { followConfig } from './settings.ts';
+import { followConfig, logIgnoredKeys } from './settings.ts';
 import type { Injector } from './types.ts';
 import type { UpdateNotice } from './update-notice.ts';
 
@@ -139,6 +139,7 @@ export function directRouter(opts: NotifyLinesOptions): Router {
   const market = creds
     ? marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger, creds.marketUrl ?? null)
     : marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger);
+  if (opts.logger) logIgnoredKeys(opts.config, [opts.agent], opts.logger);
   return new Router({
     agents: [
       {

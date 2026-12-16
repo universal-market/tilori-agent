@@ -61,6 +61,12 @@ export interface WakeSignal {
   retracted?: 1;
 }
 
+export const FRAME_ID_RE = /^[\x21-\x7e]{1,256}$/;
+
+export function parseFrameId(id: unknown): string | undefined {
+  return typeof id === 'string' && FRAME_ID_RE.test(id) ? id : undefined;
+}
+
 export function wakeSignalKey(signal: WakeSignal): string {
   return `${signal.seq}:${signal.action_required}:${signal.new}:${signal.informational}:${signal.retracted ?? 0}`;
 }
@@ -203,7 +209,7 @@ export class PushStream {
     };
     this.#rereadKey = options.rereadKey;
     this.#lanes = options.lanes ?? ['tilori'];
-    this.#lastEventId = options.lastEventId;
+    this.#lastEventId = parseFrameId(options.lastEventId);
     this.#status = { state: 'connecting', since: this.#o.now() };
   }
 
@@ -444,9 +450,8 @@ export class PushStream {
           const field = colon < 0 ? line : line.slice(0, colon);
           const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
           if (field === 'event') event = value;
-          else if (field === 'id') {
-            if (!value.includes('\0')) frameId = value;
-          } else if (field === 'data') {
+          else if (field === 'id') frameId = parseFrameId(value);
+          else if (field === 'data') {
             data = data ? `${data}\n${value}` : value;
             if (data.length > MAX_EVENT_BYTES) throw new Error('event too large');
           } else if (field === 'retry' && /^\d{1,7}$/.test(value)) retryMs = Number(value);
@@ -479,9 +484,10 @@ export class PushStream {
     }
     const signal = parseWakeSignal(raw);
     if (!signal) return;
-    if (frameId) this.#lastEventId = frameId;
+    const validId = parseFrameId(frameId);
+    if (validId) this.#lastEventId = validId;
     this.hooks.alive();
     this.#steady();
-    this.hooks.frame(signal, frameId);
+    this.hooks.frame(signal, validId);
   }
 }

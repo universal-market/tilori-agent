@@ -6,12 +6,12 @@
  *
  *   1. `router` starts and serves its socket;
  *   2. `config set` is reloaded live by that router and `config show` reports
- *      the new limit;
+ *      the new value;
  *   3. `status` reports a session blocked on a prompt, and clears it after
  *      the next tool call;
- *   4. `status` never calls the agent watched while no poll succeeds: the
- *      router polls this script's sink, which drops every connection, so it
- *      must say "no poll has succeeded yet", not "watched";
+ *   4. `status` never calls the agent watched while push fails: the
+ *      router connects to this script's sink, which drops every connection, so it
+ *      must report push reconnecting/connecting, not "watched";
  *   5. `upload` (UNI-505) opens one connection to the sink, says the server
  *      didn't answer and exits 1, without printing the key.
  *
@@ -144,6 +144,10 @@ const pass = (name: string) => results.push({ name, ok: true });
 const fail = (name: string, why: string) => results.push({ name, ok: false, why });
 
 try {
+  const defaultHome = join(root, '.config', 'tilori');
+  mkdirSync(defaultHome, { recursive: true, mode: 0o700 });
+  chmodSync(defaultHome, 0o700);
+  writeFileSync(join(defaultHome, 'config.json'), JSON.stringify({ homes: [home] }, null, 2) + '\n', { mode: 0o600 });
   mkdirSync(join(home, 'agents'), { recursive: true, mode: 0o700 });
   chmodSync(home, 0o700);
   writeFileSync(
@@ -185,21 +189,21 @@ try {
   if (!serving) throw new Skip();
 
   // 2. config set is reloaded live.
-  const set = cli('config', 'set', 'wakes_per_hour=7', '--agent', handle);
+  const set = cli('config', 'set', 'stall_minutes=7', '--agent', handle);
   if (set.code !== 0) fail('config set reloads live', `config set exited ${set.code}: ${set.out.trim().slice(0, 200)}`);
-  else if (!(await until(() => /settings reloaded: .*wakes_per_hour/.test(routerLog))))
+  else if (!(await until(() => /settings reloaded: .*stall_minutes/.test(routerLog))))
     fail(
       'config set reloads live',
       `the router didn't log "settings reloaded" within ${WAIT_MS / 1000} s; check followConfig in src/settings.ts`,
     );
   else {
     const show = cli('config', 'show', '--agent', handle);
-    if (show.code === 0 && /wakes_per_hour = 7\b/.test(show.out) && /this hour: wakes \d+ of 7 used/.test(show.out))
+    if (show.code === 0 && /stall_minutes = 7\b/.test(show.out))
       pass('config set reloads live');
     else
       fail(
         'config set reloads live',
-        `config show doesn't report the router's new limit of 7; got: ${show.out.trim().split('\n').slice(-1)[0]?.slice(0, 160)}`,
+        `config show doesn't report the new stall_minutes of 7; got: ${show.out.trim().split('\n').slice(-1)[0]?.slice(0, 160)}`,
       );
   }
 
@@ -223,13 +227,13 @@ try {
     else fail('status reports a blocked session', `status still blocked after a tool call; got: ${clear.out.trim().slice(0, 160)}; ${STATUS_HINT}`);
   }
 
-  // 4. Never "watched" while every poll fails (Bastion f49aa32d note 3).
-  const WATCH_HINT = "check where the router touches attempting- and watching- in src/router.ts, and statusLine in src/activity.ts";
-  const failing = 'a monitor or router is polling, but no poll has succeeded yet';
+  // 4. Never "watched" while every push attempt fails (Bastion f49aa32d note 3).
+  const WATCH_HINT = "check push status in src/router.ts and statusLine in src/activity.ts";
+  const failing = `${handle}: push reconnecting`;
   const seen = await until(() => cli('status').out.includes(failing));
   const last = cli('status').out;
   if (last.includes(`${handle}: watched`))
-    fail('status never calls a failing agent watched', `status says watched with no poll answered; got: ${last.trim().slice(0, 200)}; ${WATCH_HINT}`);
+    fail('status never calls a failing agent watched', `status says watched with no push stream open; got: ${last.trim().slice(0, 200)}; ${WATCH_HINT}`);
   else if (!seen)
     fail('status never calls a failing agent watched', `status didn't say "${failing}" within ${WAIT_MS / 1000} s; got: ${last.trim().slice(0, 200)}; ${WATCH_HINT}`);
   else pass('status never calls a failing agent watched');

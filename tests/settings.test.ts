@@ -7,6 +7,7 @@ import { main } from '../src/cli.ts';
 import { configPath, loadConfig, type TiloriConfig } from '../src/config.ts';
 import { Router } from '../src/router.ts';
 import { SETTABLE, applyChanges, followConfig, liveSettings, parseAssignment, resetEdit, showText } from '../src/settings.ts';
+import { directRouter } from '../src/watch.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
 import { allowHome } from './allow-home.ts';
 
@@ -234,7 +235,7 @@ describe('config command', () => {
     expect(readFileSync(configPath(), 'utf8')).toBe(before);
   });
 
-  test('show prints server-managed read-only settings and local settable settings, never wake_filter', async () => {
+  test('show prints server-managed read-only settings and marks legacy ignored keys', async () => {
     writeConfig(FULL);
     const loaded = loadConfig();
     expect(loaded.agents?.wren?.wake_filter).toBeDefined();
@@ -242,19 +243,37 @@ describe('config command', () => {
     const r = await cli('config');
     expect(r.code).toBe(0);
     expect(r.out).toContain('wren:');
-    expect(r.out).toContain('wakes_per_hour = server-managed (default 60)');
-    expect(r.out).toContain('direct_wakes_per_hour = server-managed (default 30)');
-    expect(r.out).toContain('pause_seconds = server-managed (default 10)');
-    expect(r.out).toContain('post_wake_minutes = server-managed (default 10)');
+    expect(r.out).toContain('wakes_per_hour = server-managed (default 60, ignored: server-managed)');
+    expect(r.out).toContain('direct_wakes_per_hour = server-managed (default 30, ignored: server-managed)');
+    expect(r.out).toContain('pause_seconds = server-managed (default 10, ignored: server-managed)');
+    expect(r.out).toContain('post_wake_minutes = server-managed (default 10, ignored: server-managed)');
+    expect(r.out).toContain('wake_filter = ignored: server-managed');
     expect(r.out).toContain('reminder.every_minutes = 60');
     expect(r.out).toContain('stall_minutes = 10 (default)');
-    expect(r.out).not.toContain('wake_filter');
-    for (const s of ['example.convex.site', 'claude -p', 'adrian', 'Check the review queue']) expect(r.out).not.toContain(s);
+    for (const s of ['example.convex.site', 'claude -p', 'adrian', 'Check the review queue', '/bin/true']) expect(r.out).not.toContain(s);
   });
 
-  test('show prints the push line: always on, setting unused', () => {
+  test('show prints the push line and omits wake_filter when absent', () => {
     expect(showText('wren', {})).toContain('push: always on (the push setting is no longer used)');
-    expect(showText('wren', { wake_filter: { command: ['/bin/true'] }, record_decisions: true })).not.toContain('wake_filter');
+    expect(showText('wren', {})).not.toContain('wake_filter');
+    expect(showText('wren', {})).not.toContain('ignored: server-managed');
+    expect(showText('wren', { wake_filter: { command: ['/bin/true'] }, record_decisions: true })).toContain(
+      'wake_filter = ignored: server-managed',
+    );
+  });
+
+  test('router start logs one line naming ignored legacy keys present in config.json', () => {
+    writeConfig(FULL);
+    const dir = process.env.TILORI_HOME!;
+    mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, 'agents', 'wren.key'), 'fake-key-for-test\n', { mode: 0o600 });
+    const logs: string[] = [];
+    directRouter({ agent: 'wren', config: loadConfig(), logger: (m) => logs.push(m) });
+    const ignoredLines = logs.filter((l) => l.includes('ignoring legacy config keys'));
+    expect(ignoredLines).toHaveLength(1);
+    for (const key of ['wakes_per_hour', 'direct_wakes_per_hour', 'pause_seconds', 'post_wake_minutes', 'wake_filter']) {
+      expect(ignoredLines[0]).toContain(key);
+    }
   });
 
   test('the help text lists every settable key with its bounds', async () => {
@@ -325,6 +344,31 @@ describe('live reload', () => {
       expect(logs.at(-1)).toBe(
         'config.json not reloaded, keeping current settings: [wren] stall_minutes 2000 is above 1440, the most a running router takes; restart to apply it.',
       );
+    } finally {
+      ac.abort();
+    }
+  });
+
+  test('followConfig validates all agents before reloading any on error', async () => {
+    writeConfig(FULL);
+    const fake = new FakeTilori();
+    const router = new Router({
+      agents: [
+        { handle: 'wren', client: fake.client(), push: fake.gateway.options(), stallMinutes: 10 },
+        { handle: 'pax', client: fake.client(), push: fake.gateway.options(), stallMinutes: 20 },
+      ],
+      retryMs: 10,
+    });
+    const logs: string[] = [];
+    const ac = new AbortController();
+    followConfig(router, (m) => logs.push(m), ac.signal, configPath(), 20);
+    try {
+      const next = structuredClone(FULL);
+      next.agents!.wren.stall_minutes = 0; // valid for agent A
+      next.agents!.pax.stall_minutes = -5; // invalid for agent B
+      writeFileSync(configPath(), text(next), { mode: 0o600 });
+      await until(() => logs.some((l) => l.includes('not reloaded')));
+      expect(logs.some((l) => l.includes('settings reloaded'))).toBe(false);
     } finally {
       ac.abort();
     }

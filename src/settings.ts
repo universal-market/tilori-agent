@@ -37,6 +37,19 @@ export const SERVER_MANAGED: readonly ServerManagedSetting[] = [
 ];
 
 export const SERVER_MANAGED_KEYS = new Set(SERVER_MANAGED.map((x) => x.key));
+export const LEGACY_IGNORED_KEYS: readonly string[] = [...SERVER_MANAGED_KEYS, 'wake_filter'];
+
+/** Returns any legacy server-managed or `wake_filter` keys present on an agent entry. */
+export function ignoredAgentKeys(s: AgentSettings = {}): string[] {
+  const r = s as Record<string, unknown>;
+  return LEGACY_IGNORED_KEYS.filter((k) => r[k] !== undefined);
+}
+
+/** Logs one line naming any ignored legacy keys present in config.json across `handles`. */
+export function logIgnoredKeys(config: TiloriConfig, handles: string[], log: (m: string) => void): void {
+  const ignored = [...new Set(handles.flatMap((h) => ignoredAgentKeys(config.agents?.[h])))];
+  if (ignored.length) log(`ignoring legacy config keys (server-managed): ${ignored.join(', ')}`);
+}
 
 export function serverManagedMessage(key: string): string {
   return `${key} is now managed by the Tilori server and cannot be changed locally.`;
@@ -196,8 +209,9 @@ export function setTrustServer(to: 'on' | 'off', path = configPath(), now = () =
 /** The `config show` line for trust_server. */
 export function trustServerLine(config: TiloriConfig): string {
   const t = trustServerState(config);
-  if (t.on) return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}    every account on this server may assign work`;
-  return t.inert ? `trust_server = off (set but not applied: ${t.inert})` : 'trust_server = off';
+  const note = 'no effect on wakes; the server decides wakes';
+  if (t.on) return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}    every account on this server may assign work (${note})`;
+  return t.inert ? `trust_server = off (set but not applied: ${t.inert})    (${note})` : `trust_server = off    (${note})`;
 }
 
 export const resetEdit = (key: string) => ({ key: settable(key), value: undefined });
@@ -251,15 +265,18 @@ export function followConfig(
   const apply = () => {
     try {
       const config = loadConfig(path);
-      for (const handle of router.agents) {
+      const next = router.agents.map((handle) => {
         const s = config.agents?.[handle] ?? {};
         try {
           withinReloadCeiling(s);
-          const changed = router.reload(handle, liveSettings(s));
-          if (changed.length) log(`[${handle}] settings reloaded: ${changed.join(', ')}`);
+          return { handle, live: liveSettings(s) };
         } catch (cause) {
           throw new Error(`[${handle}] ${cause instanceof Error ? cause.message : String(cause)}`);
         }
+      });
+      for (const { handle, live } of next) {
+        const changed = router.reload(handle, live);
+        if (changed.length) log(`[${handle}] settings reloaded: ${changed.join(', ')}`);
       }
       lastErr = '';
     } catch (cause) {
@@ -297,9 +314,14 @@ export function followConfig(
 
 /** `config show`: settable values and read-only server-managed wake settings. */
 export function showText(agent: string, s: AgentSettings): string {
+  const r = s as Record<string, unknown>;
   const lines = [`${agent}:`];
   for (const m of SERVER_MANAGED) {
-    lines.push(`  ${m.key} = server-managed (default ${m.defaultValue})    [read-only] ${m.note}`);
+    const tag = r[m.key] !== undefined ? ', ignored: server-managed' : '';
+    lines.push(`  ${m.key} = server-managed (default ${m.defaultValue}${tag})    [read-only] ${m.note}`);
+  }
+  if (r.wake_filter !== undefined) {
+    lines.push('  wake_filter = ignored: server-managed    [legacy] wake filtering runs on the server');
   }
   for (const k of SETTABLE) {
     const v = k.get(s);

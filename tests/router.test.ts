@@ -234,6 +234,153 @@ describe('thin wake router', () => {
     await done;
   });
 
+  test('partly resolved wake (same seq, lower count) replaces pending prompt when retract succeeds, and keeps old one if retract returns false', async () => {
+    // Part A: retract returns true -> old prompt retracted, new 1-item prompt queued.
+    const okCase = setup();
+    const queue: Wake[] = [];
+    let retractCalls = 0;
+    okCase.router.register('wren', {
+      kind: 'queued',
+      deliver: async (w) => {
+        queue.push(w);
+        return 'accepted';
+      },
+      pending: () => queue.length > 0,
+      retract: async () => {
+        retractCalls++;
+        if (!queue.length) return false;
+        queue.pop();
+        return true;
+      },
+    });
+    await until(() => okCase.fake.gateway.open === 1);
+
+    okCase.fake.gateway.emitWake({ seq: 7, action_required: 3, new: 3, informational: 0 });
+    await until(() => queue.length === 1);
+    okCase.fake.gateway.emitWake({ seq: 7, action_required: 1, new: 1, informational: 0 });
+    await until(() => retractCalls === 1 && queue.length === 1 && queue[0]!.action_required === 1);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(queue).toHaveLength(1);
+    expect(wakeText(queue[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    okCase.ac.abort();
+    await okCase.done;
+
+    // Part B: retract returns false -> still one prompt total (the old one).
+    const failCase = setup();
+    const kept: Wake[] = [];
+    let failRetracts = 0;
+    failCase.router.register('wren', {
+      kind: 'queued',
+      deliver: async (w) => {
+        kept.push(w);
+        return 'accepted';
+      },
+      pending: () => kept.length > 0,
+      retract: async () => {
+        failRetracts++;
+        return false;
+      },
+    });
+    await until(() => failCase.fake.gateway.open === 1);
+
+    failCase.fake.gateway.emitWake({ seq: 7, action_required: 3, new: 3, informational: 0 });
+    await until(() => kept.length === 1);
+    failCase.fake.gateway.emitWake({ seq: 7, action_required: 1, new: 1, informational: 0 });
+    await until(() => failRetracts === 1);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(kept).toHaveLength(1);
+    expect(wakeText(kept[0]!)).toBe('Universal Market: 3 items need you. Call check_notifications.');
+    failCase.ac.abort();
+    await failCase.done;
+  });
+
+  test('held wake is not saved as Last-Event-ID on restart when injector is busy', async () => {
+    const dir = tempDir('tilori-busy-restart-');
+    const first = setup({ signalDir: dir, retryMs: 5_000 });
+    let busyAttempts = 0;
+    first.router.register('wren', {
+      kind: 'busy-inj',
+      deliver: async () => {
+        busyAttempts++;
+        return 'busy';
+      },
+    });
+    await until(() => first.fake.gateway.open === 1);
+
+    first.fake.gateway.emitWake({ seq: 9, action_required: 2, new: 2, informational: 0 }, 'wake:9:2:2:0:0');
+    await until(() => busyAttempts === 1);
+    first.ac.abort();
+    await first.done;
+
+    const second = setup({ signalDir: dir });
+    const inj2 = new Recorder();
+    second.router.register('wren', inj2);
+    await until(() => second.fake.gateway.open === 1);
+    expect(second.fake.gateway.lastEventIds[0]).toBeUndefined();
+
+    // Replayed frame after restart now delivers once accepted.
+    second.fake.gateway.emitWake({ seq: 9, action_required: 2, new: 2, informational: 0 }, 'wake:9:2:2:0:0');
+    await until(() => inj2.wakes.length === 1);
+    second.ac.abort();
+    await second.done;
+  });
+
+  test('delivered reminder is tracked as pending: wake replaces it via retract when possible, else does not queue a second', async () => {
+    // Part A: injector with pending() and retract() replaces pending reminder with wake.
+    const replaceCase = setup({
+      reminder: { everyMs: 40, prompt: 'Check in.', onlyWhenIdle: true },
+    });
+    const queue: Wake[] = [];
+    let retracts = 0;
+    replaceCase.router.register('wren', {
+      kind: 'queued',
+      deliver: async (w) => {
+        queue.push(w);
+        return 'accepted';
+      },
+      pending: () => queue.length > 0,
+      retract: async () => {
+        retracts++;
+        if (!queue.length) return false;
+        queue.pop();
+        return true;
+      },
+    });
+    await until(() => replaceCase.fake.gateway.open === 1);
+    await until(() => queue.length === 1 && queue[0]!.reminder === 'Check in.');
+
+    replaceCase.fake.gateway.emitWake({ seq: 1, action_required: 2, new: 2, informational: 0 });
+    await until(() => retracts === 1 && queue.length === 1 && queue[0]!.action_required === 2);
+    expect(queue).toHaveLength(1);
+    replaceCase.ac.abort();
+    await replaceCase.done;
+
+    // Part B: injector with pending() and no retract() does not queue wake while reminder is pending.
+    const noRetractCase = setup({
+      reminder: { everyMs: 40, prompt: 'Check in.', onlyWhenIdle: true },
+    });
+    const held: Wake[] = [];
+    noRetractCase.router.register('wren', {
+      kind: 'pending-only',
+      deliver: async (w) => {
+        held.push(w);
+        return 'accepted';
+      },
+      pending: () => held.length > 0,
+    });
+    await until(() => noRetractCase.fake.gateway.open === 1);
+    await until(() => held.length === 1 && held[0]!.reminder === 'Check in.');
+
+    noRetractCase.fake.gateway.emitWake({ seq: 2, action_required: 1, new: 1, informational: 0 });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(held).toHaveLength(1);
+    expect(held[0]!.reminder).toBe('Check in.');
+    noRetractCase.ac.abort();
+    await noRetractCase.done;
+  });
+
   test('listener restart sends Last-Event-ID and a resent identical frame queues nothing new', async () => {
     const dir = tempDir('tilori-restart-');
     const first = setup({ signalDir: dir });

@@ -2,7 +2,7 @@ import { closeSync, constants, futimesSync, lstatSync, openSync, readFileSync, w
 import { dirname, join } from 'node:path';
 import { socketPath } from './ipc.ts';
 import { HANDLE_RE, validateHandle } from './keys.ts';
-import type { PushState, PushStatus } from './push.ts';
+import { parseFrameId, type PushState, type PushStatus } from './push.ts';
 import { hostText } from './host-text.ts';
 
 /**
@@ -108,7 +108,8 @@ export function writeLastEventSignal(dir: string, handle: string, entry: LastEve
     0o600,
   );
   try {
-    writeSync(fd, JSON.stringify({ ...(entry.id ? { id: entry.id } : {}), key: entry.key }));
+    const id = parseFrameId(entry.id);
+    writeSync(fd, JSON.stringify({ ...(id ? { id } : {}), key: entry.key }));
   } finally {
     closeSync(fd);
   }
@@ -126,7 +127,7 @@ export function readLastEventSignal(handle: string, dir = activityDir()): LastEv
     if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string' || !/^\d+:\d+:\d+:\d+:\d+$/.test(raw.key)) {
       return null;
     }
-    const id = typeof raw.id === 'string' && raw.id.length > 0 && raw.id.length <= 256 && !raw.id.includes('\0') ? raw.id : undefined;
+    const id = parseFrameId(raw.id);
     return { ...(id ? { id } : {}), key: raw.key };
   } catch {
     return null;
