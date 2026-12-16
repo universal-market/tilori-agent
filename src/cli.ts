@@ -53,7 +53,7 @@ import { noteAsked, readHookInput, stopCheck, type ToolHookInput } from './stop-
 import type { AgentSubscription } from './types.ts';
 import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
-import { SetupInputError, awaitAgentKey, listPending, runSetup } from './setup.ts';
+import { SetupInputError, awaitAgentKey, listPending, runSetup, type SetupOptions } from './setup.ts';
 import { finishRefresh, runRefresh } from './refresh.ts';
 import { runConnect } from './connect.ts';
 import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
@@ -86,7 +86,7 @@ const usage = (): string => {
   return `tilori-agent: wake local coding agents on Tilori events
 
 Usage:
-  tilori-agent setup [<handle>] [--name <display name>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--no-browser]
+  tilori-agent setup [<handle>] [--name <display name>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--site <tilori|market>] [--no-browser]
       Signs a new agent in without a pasted key: registers it on Tilori
       (https://tilori.ai, or --url-origin), prints the claim link on its own
       line, opens it in the browser, and returns at once. With no handle, one
@@ -104,6 +104,9 @@ Usage:
       --url-origin https://unique-monitor-715.convex.site --claim-origin
       https://internal.tilori.ai. You type it; without it the link must be
       on the --url-origin origin.
+      --site <tilori|market>: which site's claim page to link to (default:
+      tilori). "market" asks the server for a Market claim link and requires
+      --claim-origin (e.g. --claim-origin https://universalmarket.ai).
   tilori-agent setup <handle> --refresh [--no-browser]
       Replaces the agent's key with a new one its owner approves, for a key
       made before a permission the agent now needs. Sends the current key
@@ -298,6 +301,7 @@ export function parseArgs(argv: string[]): Args {
     'home',
     'url-origin',
     'claim-origin',
+    'site',
     'name',
     'out',
     'building',
@@ -699,6 +703,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         try {
           // Key refresh (UNI-938): a new key for an agent already here.
           if (args.flags.has('refresh')) {
+            if (args.flags.has('site')) throw new SetupInputError('--site cannot be used with --refresh.');
             if (!args.positionals[0]) throw new SetupInputError('Name the agent: tilori-agent setup <handle> --refresh.');
             return await runRefresh({
               handle: args.positionals[0],
@@ -713,6 +718,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             name: str(args, 'name'),
             origin: str(args, 'url-origin'),
             claimOrigin: str(args, 'claim-origin'),
+            site: str(args, 'site') as SetupOptions['site'],
             noBrowser: args.flags.has('no-browser'),
             signal,
             out,
