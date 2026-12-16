@@ -1,10 +1,9 @@
-import { join } from 'node:path';
 import { activityDir, stallMinutes } from './activity.ts';
 import { TiloriAgentClient } from './client.ts';
-import { assertKeyUrl, pauseSeconds, policyConfig, postWakeMinutes, desiredSubscriptions, keyUrl, marketKeyUrl, recorderConfig, reminderSettings, wakeFilterConfig, type TiloriConfig } from './config.ts';
+import { assertKeyUrl, keyUrl, marketKeyUrl, reminderSettings, type TiloriConfig } from './config.ts';
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
-import { ensurePrivateDir, readKey, tiloriHome } from './keys.ts';
+import { ensurePrivateDir, readKey } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import { followConfig } from './settings.ts';
 import type { Injector } from './types.ts';
@@ -111,7 +110,7 @@ export function marketLane(
   rereadKey: () => string,
   logger?: (m: string) => void,
   explicitUrl?: URL | null,
-): RouterAgentConfig['market'] {
+): { client: TiloriAgentClient } | undefined {
   let url: URL | null;
   if (explicitUrl !== undefined) {
     url = explicitUrl ? assertKeyUrl(explicitUrl) : null;
@@ -145,25 +144,14 @@ export function directRouter(opts: NotifyLinesOptions): Router {
       {
         handle: opts.agent,
         client,
-        subscriptions: desiredSubscriptions(settings),
-        wakesPerHour: settings.wakes_per_hour,
-        directWakesPerHour: settings.direct_wakes_per_hour,
-        pauseSeconds: pauseSeconds(settings.pause_seconds),
-        postWakeMinutes: postWakeMinutes(settings.post_wake_minutes),
         reminder: reminderSettings(settings),
         stallMinutes: stallMinutes(settings.stall_minutes),
         push: { endpoint: url, apiKey, rereadKey },
         market,
-        ...wakeFilterConfig(opts.config, opts.agent),
-        // Same as the `router` command (cli.ts): without these, direct mode
-        // silently ran builtin with no recorder (Pax, tilori-agent#162).
-        ...recorderConfig(opts.config, opts.agent),
-        ...policyConfig(opts.config, opts.agent),
       },
     ],
     logger: opts.logger,
     signalDir: signalDir(opts.logger),
-    recordingsDir: join(tiloriHome(), 'recordings'),
   });
 }
 

@@ -16,7 +16,7 @@ import {
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { sanitizeWake, wakeText } from '../src/wake.ts';
-import { FakeTilori, mention, until } from './fake-tilori.ts';
+import { FakeTilori, until } from './fake-tilori.ts';
 
 class Recorder implements Injector {
   readonly kind = 'test';
@@ -58,18 +58,13 @@ function setup(gate: ReminderGate, onlyWhenIdle = true, everyMs = 100) {
     agents: [
       {
         handle: 'wren',
-        client: fake.client(), push: fake.gateway.options(),
-        subscriptions: [{ scope: { type: 'inbox' } }],
+        client: fake.client(),
+        push: fake.gateway.options(),
         reminder: { everyMs, prompt: 'Run the check-in.', onlyWhenIdle, gate },
       },
     ],
     logger: (m) => logs.push(m),
-    pushPollGapMs: 0,
     retryMs: 10,
-    coalesceMs: 0,
-    plainHoldMs: 0,
-    directPauseMs: 0,
-    broadPauseMs: 0,
   });
   const inj = new Recorder();
   router.register('wren', inj);
@@ -242,18 +237,13 @@ describe('router with a reminder gate', () => {
       agents: [
         {
           handle: 'wren',
-          client: fake.client(), push: fake.gateway.options(),
-          subscriptions: [{ scope: { type: 'inbox' } }],
+          client: fake.client(),
+          push: fake.gateway.options(),
           reminder: { everyMs: 100, prompt: 'Run the check-in.', onlyWhenIdle: false, gate: printing({ wake: false }) },
         },
       ],
       logger: (m) => logs.push(m),
-      pushPollGapMs: 0,
       retryMs: 10,
-      coalesceMs: 0,
-      plainHoldMs: 0,
-      directPauseMs: 0,
-      broadPauseMs: 0,
     });
     const inj = new Recorder();
     inj.busyFirst = 1;
@@ -273,7 +263,7 @@ describe('router with a reminder gate', () => {
     const { ac, done, inj } = setup(printing({ wake: true, findings: ['agent-lark: no action for 52 min. Look at the pane.', 'READY: #1249. Merge it.'] }));
     await until(() => inj.wakes.length >= 1);
     const w = inj.wakes[0];
-    expect(w).toMatchObject({ events: [], reminder: 'Run the check-in.', gate: { findings: ['agent-lark: no action for 52 min. Look at the pane.', 'READY: #1249. Merge it.'] } });
+    expect(w).toMatchObject({ reminder: 'Run the check-in.', gate: { findings: ['agent-lark: no action for 52 min. Look at the pane.', 'READY: #1249. Merge it.'] } });
     const line = wakeText(w);
     expect(line).toStartWith('Check-in gate for agent wren: 2 findings: (1) agent-lark: no action for 52 min. Look at the pane. (2) READY: #1249. Merge it. Tilori reminder for agent wren');
     expect(line).not.toContain('\n');
@@ -302,10 +292,10 @@ describe('router with a reminder gate', () => {
       }
     });
     const started = Date.now();
-    fake.push('inbox', [mention()]);
-    await until(() => inj.wakes.some((w) => w.events.length === 1));
+    fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
+    await until(() => inj.wakes.some((w) => w.action_required === 1));
     expect(Date.now() - started).toBeLessThan(5_000);
-    expect(logs.some((l) => l.includes('reminder gate stopped: woken (events, a session or config)'))).toBe(true);
+    expect(logs.some((l) => l.includes('reminder gate stopped: woken'))).toBe(true);
     const pid = Number(readFileSync(pidFile, 'utf8'));
     await until(() => {
       try {
@@ -339,16 +329,16 @@ describe('router with a reminder gate', () => {
     router.register('wren', newer);
     await until(() => newer.wakes.length >= 1);
     expect(Date.now() - started).toBeLessThan(1_500);
-    expect(newer.wakes[0]).toMatchObject({ events: [], gate: { findings: ['x'] } });
+    expect(newer.wakes[0]).toMatchObject({ gate: { findings: ['x'] } });
     expect(inj.wakes).toHaveLength(0);
-    expect(logs.some((l) => l.includes('reminder gate stopped: woken (events, a session or config)'))).toBe(true);
+    expect(logs.some((l) => l.includes('reminder gate stopped: woken'))).toBe(true);
     ac.abort();
     await done;
   });
 });
 
 describe('a gated reminder over IPC', () => {
-  const base = { wake_id: 'w1', agent: 'wren', events: [], resync_required: false, reminder: 'Run the check-in.' };
+  const base = { wake_id: 'w1', agent: 'wren', reminder: 'Run the check-in.' };
   test('keeps clean findings and known failure classes', () => {
     expect(sanitizeWake({ ...base, gate: { findings: ['READY: #1249. Merge it.'] } }, 'wren')?.gate).toEqual({ findings: ['READY: #1249. Merge it.'] });
     expect(sanitizeWake({ ...base, gate: { failed: 'timeout' } }, 'wren')?.gate).toEqual({ failed: 'timeout' });

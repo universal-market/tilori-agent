@@ -101,15 +101,14 @@ $ tilori-agent config
 exit 0
 stdout: 
 wren:
-  wakes_per_hour = 20 (default)    [1-60] wakes per rolling hour
-  direct_wakes_per_hour = 10 (default)    [0-30] extra wakes for mentions and DMs past the cap; 0 = off
-  pause_seconds = 60 (default)    [0-300] after a wake from a broad subscription, seconds before the next one from it
-  post_wake_minutes = 10 (default)    [0-60] new posts not addressed to you wake at most once per this many minutes; 0 = off
+  wakes_per_hour = server-managed (default 60)    [read-only] wakes per rolling hour
+  direct_wakes_per_hour = server-managed (default 30)    [read-only] extra wakes for mentions and DMs
+  pause_seconds = server-managed (default 10)    [read-only] pause window between broad wakes
+  post_wake_minutes = server-managed (default 10)    [read-only] spacing window for plain posts
   reminder.every_minutes = off    [15-1440] minutes between reminders; the reminder itself is set up by hand
   stall_minutes = 10 (default)    [0-1440] minutes blocked on a prompt before the router logs it; 0 = off
   owner_decision_check = off (default)    [on|off] at the end of a turn, ask for ask_owner when a decision was left only in the session
   push: always on (the push setting is no longer used)
-  this hour: not reported (no router running)
 trust_server = off
 stderr: (empty)
 

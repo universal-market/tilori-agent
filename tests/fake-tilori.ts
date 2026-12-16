@@ -12,6 +12,9 @@ import type { AgentDelivery, AgentSubscription, DeliveredEvent } from '../src/ty
 export class FakeGateway {
   /** Each stream-ticket request: its body (undefined when none). */
   tickets: Array<{ body: string | undefined }> = [];
+  /** Headers received on each SSE stream open (including Last-Event-ID). */
+  streamHeaders: Array<Record<string, string>> = [];
+  lastEventIds: Array<string | undefined> = [];
   opens = 0;
   /** Mints answer this status while set (e.g. 503 for an outage). */
   mintStatus: number | null = null;
@@ -31,6 +34,14 @@ export class FakeGateway {
         return Response.json({ ticket: 'tst_' + 'A'.repeat(42) + 'g', events_url: 'http://127.0.0.1:2/v1/events', expires_at: Date.now() + 60_000 });
       }
       this.opens++;
+      const headers: Record<string, string> = {};
+      if (init?.headers) {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headers[k.toLowerCase()] = String(v);
+        }
+      }
+      this.streamHeaders.push(headers);
+      this.lastEventIds.push(headers['last-event-id']);
       let ctl!: ReadableStreamDefaultController<Uint8Array>;
       const body = new ReadableStream<Uint8Array>({
         start: (c) => void (ctl = c),
@@ -42,10 +53,21 @@ export class FakeGateway {
     return { endpoint: new URL('http://127.0.0.1:1/mcp/tilori/v1'), apiKey: 'test-key-123456', fetch: f, random: () => 0.5, ...extra };
   }
 
-  /** Send a frame (a Market one when `resource` is 'market') to every open stream. */
+  /** Send a legacy events frame (kept for any low-level framing tests). */
   emit(subscriptionId: string, resource?: PushResource) {
     const frame = { subscriptionId, deliveryId: randomUUID(), events: [], ...(resource ? { resource } : {}) };
     this.write(`event: events\ndata: ${JSON.stringify(frame)}\n\n`);
+  }
+
+  /** Send a wake SSE frame to every open stream. */
+  emitWake(
+    signal: { type?: string; seq: number; action_required: number; new: number; informational: number; retracted?: 1 },
+    id?: string,
+  ) {
+    const payload = { type: 'wake', ...signal };
+    const frameId =
+      id ?? `wake:${payload.seq}:${payload.action_required}:${payload.new}:${payload.informational}:${payload.retracted ?? 0}`;
+    this.write(`id: ${frameId}\nevent: wake\ndata: ${JSON.stringify(payload)}\n\n`);
   }
 
   write(text: string) {

@@ -3,31 +3,26 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assertPrivate, ensurePrivateDir, isOtherHome, tiloriHome, validateHandle } from './keys.ts';
-import type { AgentUsage, Router } from './router.ts';
+import type { Router } from './router.ts';
 import type { DeliverResult, Injector, Wake } from './types.ts';
 import { sanitizeWake } from './wake.ts';
-import { isUuid } from './wake-filter.ts';
 
 /**
  * Local IPC between the router and per-host injectors (newline-delimited
  * JSON over a Unix socket).
  *
- *   injector → router  {"op":"register","v":1,"agent":"wren","injector":"notify-lines"}
+ *   injector → router  {"op":"register","v":2,"agent":"wren","injector":"notify-lines","pending":false,"retract":false}
  *   router → injector  {"op":"registered","agent":"wren"} | {"op":"error","message":"…"}
- *   router → injector  {"op":"wake","wake_id":"…","agent":"wren","events":[{id,kind,entity_type,entity_id}],"resync_required":false}
- *   router → injector  {"op":"wake","wake_id":"…","agent":"wren","events":[],"resync_required":false,"reminder":"…"}
- *   injector → router  {"op":"accepted"|"busy","wake_id":"…"}
+ *   router → injector  {"op":"wake","wake_id":"…","agent":"wren","action_required":1,"seq":1,"new":1,"informational":0}
+ *   router → injector  {"op":"wake","wake_id":"…","agent":"wren","reminder":"…"}
+ *   injector → router  {"op":"accepted"|"busy","wake_id":"…","pending"?:boolean}
+ *   injector → router  {"op":"pending","pending":boolean}
+ *   router → injector  {"op":"retract","id":"…"}
+ *   injector → router  {"op":"retracted","id":"…","removed":boolean,"pending":boolean}
  *
- * Or, as the first and only message, a usage query for `config show`:
- *
- *   client → router    {"op":"usage","v":1,"agent":"wren"}
- *   router → client    {"op":"usage","agent":"wren","wakes":{used,limit},"direct":{used,limit}|null,"held":0}
- *
- * The answer is counts only, and the router closes the connection after it.
- *
- * No key or event content ever crosses the socket: wakes carry ids only. A
- * reminder wake carries the router's own configured text instead, which the
- * injector side validates again.
+ * No key or event content ever crosses the socket: wakes carry counts/fixed
+ * text only. A reminder wake carries the router's own configured text instead,
+ * which the injector side validates again.
  *
  * `injector` in `register` is a short kind name (`^[a-z][a-z0-9-]{0,31}$`,
  * used only in the router's log line); anything else becomes `"remote"`.
@@ -35,20 +30,20 @@ import { isUuid } from './wake-filter.ts';
  * back to `promptSignal`).
  *
  * Access control: the socket lives in a 0700 directory owned by this user and
- * is itself 0600, so the kernel refuses connections from other users (Node
- * cannot read SO_PEERCRED). Clients check the directory and socket owner
- * before connecting, so they never attach to another user's socket.
+ * is itself 0600, so the kernel refuses connections from other users. Clients
+ * check the directory and socket owner before connecting, so they never attach
+ * to another user's socket.
  */
 
-export const IPC_VERSION = 1;
+export const IPC_VERSION = 2;
 const MAX_LINE = 64 * 1024;
 const INJECTOR_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const PENDING_POLL_MS = 25;
 
 export function socketPath(): string {
   if (process.env.TILORI_SOCKET) return process.env.TILORI_SOCKET;
   // A second home gets its own router and run files under that home, so a
-  // watcher for one instance never shares a socket (or wakes) with another's
-  // (UNI-751). The default home keeps the runtime-dir path.
+  // watcher for one instance never shares a socket (or wakes) with another's.
   if (isOtherHome()) return join(tiloriHome(), 'run', 'router.sock');
   const runtime = process.env.XDG_RUNTIME_DIR;
   return runtime ? join(runtime, 'tilori', 'router.sock') : join(tiloriHome(), 'run', 'router.sock');
@@ -94,24 +89,49 @@ const send = (sock: Socket, msg: unknown) => {
 /** Router side: an injector that lives in another process. */
 class RemoteInjector implements Injector {
   readonly #waiting = new Map<string, (r: DeliverResult) => void>();
+  readonly #waitingRetract = new Map<string, (removed: boolean) => void>();
   #closed = false;
+  #pending = false;
+
+  pending?: () => boolean;
+  retract?: () => Promise<boolean>;
 
   constructor(
     readonly kind: string,
     private readonly sock: Socket,
+    hasPending: boolean,
+    hasRetract: boolean,
   ) {
+    if (hasPending) this.pending = () => this.#pending;
+    if (hasRetract) this.retract = () => this.#retract();
     sock.on('close', () => {
       this.#closed = true;
+      this.#pending = false;
       for (const resolve of this.#waiting.values()) resolve('gone');
       this.#waiting.clear();
+      for (const resolve of this.#waitingRetract.values()) resolve(false);
+      this.#waitingRetract.clear();
     });
   }
 
   reply(msg: any) {
+    if (typeof msg?.pending === 'boolean') this.#pending = msg.pending;
     const resolve = this.#waiting.get(msg?.wake_id);
     if (!resolve) return;
     this.#waiting.delete(msg.wake_id);
     resolve(msg.op === 'accepted' ? 'accepted' : 'busy');
+  }
+
+  setPending(msg: any) {
+    this.#pending = msg?.pending === true;
+  }
+
+  retracted(msg: any) {
+    if (typeof msg?.pending === 'boolean') this.#pending = msg.pending;
+    const resolve = this.#waitingRetract.get(msg?.id);
+    if (!resolve) return;
+    this.#waitingRetract.delete(msg.id);
+    resolve(msg?.removed === true);
   }
 
   deliver(wake: Wake): Promise<DeliverResult> {
@@ -119,6 +139,15 @@ class RemoteInjector implements Injector {
     return new Promise((resolve) => {
       this.#waiting.set(wake.wake_id, resolve);
       send(this.sock, { op: 'wake', ...wake });
+    });
+  }
+
+  #retract(): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(false);
+    const id = randomUUID();
+    return new Promise((resolve) => {
+      this.#waitingRetract.set(id, resolve);
+      send(this.sock, { op: 'retract', id });
     });
   }
 }
@@ -147,25 +176,12 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
     sock.on('close', () => unregister?.());
     sock.on('error', () => {});
     lines(sock, (msg) => {
-      if (!injector && msg?.op === 'usage') {
-        try {
-          if (msg.v !== IPC_VERSION) throw new Error('Expected a v1 usage message.');
-          const agent = validateHandle(String(msg.agent ?? ''));
-          const usage = router.usage(agent);
-          if (!usage) throw new Error(`This router does not serve agent ${agent}.`);
-          send(sock, { op: 'usage', agent, ...usage });
-        } catch (cause) {
-          send(sock, { op: 'error', message: cause instanceof Error ? cause.message : 'usage failed' });
-        }
-        sock.end();
-        return;
-      }
       if (!injector) {
         try {
-          if (msg?.op !== 'register' || msg.v !== IPC_VERSION) throw new Error('Expected a v1 register message.');
+          if (msg?.op !== 'register' || msg.v !== IPC_VERSION) throw new Error(`Expected a v${IPC_VERSION} register message.`);
           const agent = validateHandle(String(msg.agent ?? ''));
           const kind = typeof msg.injector === 'string' && INJECTOR_KIND_RE.test(msg.injector) ? msg.injector : 'remote';
-          injector = new RemoteInjector(kind, sock);
+          injector = new RemoteInjector(kind, sock, msg.pending === true, msg.retract === true);
           unregister = router.register(agent, injector);
           send(sock, { op: 'registered', agent });
           log(`[${agent}] ${kind} injector attached`);
@@ -176,6 +192,8 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
         return;
       }
       if (msg?.op === 'accepted' || msg?.op === 'busy') injector.reply(msg);
+      else if (msg?.op === 'pending') injector.setPending(msg);
+      else if (msg?.op === 'retracted') injector.retracted(msg);
     });
   });
   await new Promise<void>((resolve, reject) => {
@@ -183,11 +201,10 @@ export async function serveRouter(router: Router, path = socketPath(), log: (m: 
     server.listen(path, () => resolve());
   });
   chmodSync(path, 0o600);
-  // Closing the router also drops attached injectors, so they can reconnect
-  // to a new router or fall back to polling directly.
   const close = server.close.bind(server);
   server.close = ((cb?: (err?: Error) => void) => {
     for (const c of conns) c.destroy();
+    if (existsSync(path)) unlinkSync(path);
     return close(cb);
   }) as typeof server.close;
   return server;
@@ -251,20 +268,48 @@ export function attachToRouter(
   if (signal?.aborted) return Promise.resolve();
   assertOwnedSocket(path);
   const handle = validateHandle(agent);
+  const safePending = () => {
+    try {
+      return injector.pending?.() === true;
+    } catch {
+      return false;
+    }
+  };
   return new Promise((resolve, reject) => {
     const sock = createConnection(path);
     let registered = false;
     let aborted = false;
     let inFlight = 0;
+    let pendingTimer: ReturnType<typeof setInterval> | undefined;
+
+    const stopPendingPoll = () => {
+      if (pendingTimer !== undefined) {
+        clearInterval(pendingTimer);
+        pendingTimer = undefined;
+      }
+    };
+    const startPendingPoll = () => {
+      if (!injector.pending || pendingTimer !== undefined) return;
+      pendingTimer = setInterval(() => {
+        if (!safePending()) {
+          stopPendingPoll();
+          send(sock, { op: 'pending', pending: false });
+        }
+      }, PENDING_POLL_MS);
+    };
 
     const finishAbort = () => {
       if (aborted && inFlight === 0) sock.end();
     };
     const onAbort = () => {
       aborted = true;
+      stopPendingPoll();
       finishAbort();
     };
-    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    const cleanup = () => {
+      stopPendingPoll();
+      signal?.removeEventListener('abort', onAbort);
+    };
 
     signal?.addEventListener('abort', onAbort, { once: true });
     sock.on('error', (err) => {
@@ -277,7 +322,15 @@ export function attachToRouter(
     });
     sock.on('connect', () => {
       if (aborted) return sock.end();
-      send(sock, { op: 'register', v: IPC_VERSION, agent: handle, injector: injector.kind, client: randomUUID() });
+      send(sock, {
+        op: 'register',
+        v: IPC_VERSION,
+        agent: handle,
+        injector: injector.kind,
+        client: randomUUID(),
+        pending: Boolean(injector.pending),
+        retract: Boolean(injector.retract),
+      });
     });
     lines(sock, async (msg) => {
       if (msg?.op === 'registered') {
@@ -290,82 +343,44 @@ export function attachToRouter(
       } else if (msg?.op === 'wake' && registered) {
         const wake = sanitizeWake(msg, handle);
         if (!wake || aborted) {
-          // Answer busy rather than leave the router waiting on this wake for
-          // ever: it holds the batch unacked, logs the busy retry and tries
-          // again. Without a usable wake_id there is nothing to answer.
           if (typeof msg.wake_id === 'string' && msg.wake_id.length <= 64) send(sock, { op: 'busy', wake_id: msg.wake_id });
           return;
         }
         inFlight++;
         try {
           const result = await injector.deliver(wake);
-          send(sock, { op: result === 'accepted' ? 'accepted' : 'busy', wake_id: wake.wake_id });
+          const pending = result === 'accepted' && safePending();
+          send(sock, {
+            op: result === 'accepted' ? 'accepted' : 'busy',
+            wake_id: wake.wake_id,
+            ...(injector.pending ? { pending } : {}),
+          });
+          if (pending) startPendingPoll();
+          else stopPendingPoll();
           if (result === 'gone') sock.end();
         } finally {
           inFlight--;
           finishAbort();
         }
+      } else if (msg?.op === 'retract' && registered && typeof msg.id === 'string') {
+        inFlight++;
+        try {
+          let removed = false;
+          if (injector.retract) {
+            try {
+              removed = (await injector.retract()) === true;
+            } catch {
+              removed = false;
+            }
+          }
+          const pending = safePending();
+          if (!pending) stopPendingPoll();
+          send(sock, { op: 'retracted', id: msg.id, removed, pending });
+        } finally {
+          inFlight--;
+          finishAbort();
+        }
       }
-    });
-  });
-}
-
-const count = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
-
-/** Asks the running router for one agent's usage this hour. Null when no
- * router of this user is listening, it doesn't serve the agent, or it doesn't
- * answer within 2 s (an older router ignores the query). */
-export function routerUsage(agent: string, path = socketPath()): Promise<AgentUsage | null> {
-  if (!routerAvailable(path)) return Promise.resolve(null);
-  const handle = validateHandle(agent);
-  return new Promise((resolve) => {
-    const sock = createConnection(path);
-    const done = (u: AgentUsage | null) => {
-      clearTimeout(timer);
-      sock.destroy();
-      resolve(u);
-    };
-    const timer = setTimeout(() => done(null), 2_000);
-    sock.on('error', () => done(null));
-    sock.on('close', () => done(null));
-    sock.on('connect', () => send(sock, { op: 'usage', v: IPC_VERSION, agent: handle }));
-    lines(sock, (msg) => {
-      if (msg?.op !== 'usage' || msg.agent !== handle) return done(null);
-      const pair = (p: any) => {
-        const used = count(p?.used);
-        const limit = count(p?.limit);
-        return used === null || limit === null ? null : { used, limit };
-      };
-      const wakes = pair(msg.wakes);
-      const direct = msg.direct === null ? null : pair(msg.direct);
-      const held = count(msg.held);
-      if (!wakes || held === null || (msg.direct !== null && !direct)) return done(null);
-      const usage: AgentUsage = { wakes, direct, held };
-      // UNI-1029: counts and post ids only, re-checked here.
-      const f = msg.filter;
-      const n = ['woke', 'held', 'dropped', 'failed', 'digest_held'].map((k) => count(f?.[k]));
-      if (f && typeof f === 'object' && typeof f.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(f.day) && n.every((x) => x !== null))
-        usage.filter = {
-          day: f.day,
-          woke: n[0]!,
-          held: n[1]!,
-          dropped: n[2]!,
-          failed: n[3]!,
-          digest_held: n[4]!,
-          dropped_ids: Array.isArray(f.dropped_ids) ? f.dropped_ids.filter(isUuid).slice(0, 50) : [],
-        };
-      // UNI-1232: Market counts and the last held time, re-checked here.
-      const m = msg.market;
-      const mh = count(m?.held);
-      const mc = count(m?.checks);
-      if (m && typeof m === 'object' && typeof m.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.day) && mh !== null && mc !== null)
-        usage.market = {
-          day: m.day,
-          held: mh,
-          checks: mc,
-          last_held_at: typeof m.last_held_at === 'number' && Number.isFinite(m.last_held_at) ? m.last_held_at : null,
-        };
-      done(usage);
     });
   });
 }

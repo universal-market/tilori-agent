@@ -52,16 +52,47 @@ export interface PushStatus {
 
 export type PushResource = 'tilori' | 'market';
 
+export interface WakeSignal {
+  type: 'wake';
+  seq: number;
+  action_required: number;
+  new: number;
+  informational: number;
+  retracted?: 1;
+}
+
+export function wakeSignalKey(signal: WakeSignal): string {
+  return `${signal.seq}:${signal.action_required}:${signal.new}:${signal.informational}:${signal.retracted ?? 0}`;
+}
+
+const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+export function parseWakeSignal(raw: unknown): WakeSignal | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (r.type !== 'wake') return null;
+  if (!isNonNegInt(r.seq) || !isNonNegInt(r.action_required) || !isNonNegInt(r.new) || !isNonNegInt(r.informational)) {
+    return null;
+  }
+  if (r.retracted !== undefined && !isNonNegInt(r.retracted)) return null;
+  return {
+    type: 'wake',
+    seq: r.seq,
+    action_required: r.action_required,
+    new: r.new,
+    informational: r.informational,
+    ...(r.retracted ? { retracted: 1 as const } : {}),
+  };
+}
+
 export interface PushHooks {
-  /** A frame named this subscription on this lane's feed: poll that lane
-   * now. Market frames say `"resource": "market"`; Tilori frames say nothing. */
-  frame(subscriptionId: string, resource: PushResource): void;
-  /** The stream is open: sweep every subscription once. `back` is set when
-   * a "down" line was said and no "back" line yet (one is owed once the
-   * stream holds, see `stable`). */
+  /** Called for each valid `event: wake` frame received on the SSE stream. */
+  frame(signal: WakeSignal, id?: string): void;
+  /** The stream is open. `back` is set when a "down" line was said and no
+   * "back" line yet (one is owed once the stream holds, see `stable`). */
   connected(back: boolean): void;
   /** The stream has lived MIN_LIVED_MS: push holds again. An owed "back"
-   * line is said now, never for a stream that drops sooner (Juniper). */
+   * line is said now, never for a stream that drops sooner. */
   stable(): void;
   /** Push has been out long enough to say so (once per outage). */
   down(since: number): void;
@@ -81,6 +112,8 @@ export interface PushOptions {
   /** Lanes the ticket asks for. Only a list with 'market' in it sends a
    * body; otherwise the request has none and the ticket is Tilori's. */
   lanes?: PushResource[];
+  /** Seed `Last-Event-ID` across restarts so unchanged signals are not replayed. */
+  lastEventId?: string;
   fetch?: typeof fetch;
   now?: () => number;
   random?: () => number;
@@ -143,7 +176,7 @@ export function eventsUrl(raw: unknown, endpoint: URL): URL | null {
  * every outcome is a state, a log line or a hook call.
  */
 export class PushStream {
-  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey' | 'lanes'>> & { fetch: typeof fetch };
+  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey' | 'lanes' | 'lastEventId'>> & { fetch: typeof fetch };
   readonly #lanes: PushResource[];
   readonly #rereadKey?: () => string;
   #status: PushStatus;
@@ -154,6 +187,7 @@ export class PushStream {
   #openedAt = 0;
   #steadied = true;
   #failures = 0;
+  #lastEventId: string | undefined;
 
   constructor(
     options: PushOptions,
@@ -169,11 +203,16 @@ export class PushStream {
     };
     this.#rereadKey = options.rereadKey;
     this.#lanes = options.lanes ?? ['tilori'];
+    this.#lastEventId = options.lastEventId;
     this.#status = { state: 'connecting', since: this.#o.now() };
   }
 
   get status(): PushStatus {
     return this.#status;
+  }
+
+  get lastEventId(): string | undefined {
+    return this.#lastEventId;
   }
 
   #set(state: PushState, next?: number) {
@@ -244,8 +283,13 @@ export class PushStream {
     let res: Response;
     try {
       const { ticket, url } = await this.#mint(signal);
+      const headers: Record<string, string> = {
+        accept: 'text/event-stream',
+        [TICKET_HEADER]: ticket,
+      };
+      if (this.#lastEventId) headers['Last-Event-ID'] = this.#lastEventId;
       res = await this.#o.fetch(url, {
-        headers: { accept: 'text/event-stream', [TICKET_HEADER]: ticket },
+        headers,
         redirect: 'error',
         signal,
       });
@@ -321,9 +365,9 @@ export class PushStream {
           headers: {
             authorization: `Bearer ${this.#o.apiKey}`,
             accept: 'application/json',
-            ...(this.#lanes.includes('market') ? { 'content-type': 'application/json' } : {}),
+            'content-type': 'application/json',
           },
-          ...(this.#lanes.includes('market') ? { body: JSON.stringify({ lanes: this.#lanes }) } : {}),
+          body: JSON.stringify({ lanes: this.#lanes, frames: 'wake' }),
           // A redirect must not carry the key anywhere else.
           redirect: 'error',
           signal,
@@ -361,6 +405,10 @@ export class PushStream {
   /** Reads SSE until the stream ends; returns the last `retry:` hint. */
   async #read(res: Response, signal: AbortSignal): Promise<number | undefined> {
     if (!res.body) return undefined;
+    if (signal.aborted) {
+      await res.body.cancel().catch(() => {});
+      return undefined;
+    }
     const reader = res.body.getReader();
     const stop = () => void reader.cancel().catch(() => {});
     signal.addEventListener('abort', stop, { once: true });
@@ -368,6 +416,7 @@ export class PushStream {
     let buffer = '';
     let event = '';
     let data = '';
+    let frameId: string | undefined;
     let retryMs: number | undefined;
     try {
       for (;;) {
@@ -380,9 +429,10 @@ export class PushStream {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + (buffer.startsWith('\r\n', nl) ? 2 : 1));
           if (line === '') {
-            if (event === 'events' && data) this.#frame(data);
+            if (event === 'wake' && data) this.#frame(data, frameId);
             event = '';
             data = '';
+            frameId = undefined;
             continue;
           }
           if (line.startsWith(':')) {
@@ -394,7 +444,9 @@ export class PushStream {
           const field = colon < 0 ? line : line.slice(0, colon);
           const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
           if (field === 'event') event = value;
-          else if (field === 'data') {
+          else if (field === 'id') {
+            if (!value.includes('\0')) frameId = value;
+          } else if (field === 'data') {
             data = data ? `${data}\n${value}` : value;
             if (data.length > MAX_EVENT_BYTES) throw new Error('event too large');
           } else if (field === 'retry' && /^\d{1,7}$/.test(value)) retryMs = Number(value);
@@ -416,21 +468,20 @@ export class PushStream {
     this.hooks.stable();
   }
 
-  /** A frame's only uses are its subscription id and which feed it is for
-   * (`"resource": "market"`, else Tilori); everything else is ignored. */
-  #frame(data: string) {
-    let id: unknown;
-    let resource: PushResource;
+  /** Parses an `event: wake` frame; validates all numeric fields are finite
+   * non-negative integers and ignores anything else. */
+  #frame(data: string, frameId: string | undefined) {
+    let raw: unknown;
     try {
-      const frame = JSON.parse(data);
-      id = frame?.subscriptionId;
-      resource = frame?.resource === 'market' ? 'market' : 'tilori';
+      raw = JSON.parse(data);
     } catch {
       return;
     }
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+    const signal = parseWakeSignal(raw);
+    if (!signal) return;
+    if (frameId) this.#lastEventId = frameId;
     this.hooks.alive();
     this.#steady();
-    this.hooks.frame(id, resource);
+    this.hooks.frame(signal, frameId);
   }
 }

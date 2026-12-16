@@ -1,5 +1,142 @@
+import { spawn } from 'node:child_process';
 import { statSync, realpathSync } from 'node:fs';
-import { commandArgv, runBounded, MAX_FILTER_OUTPUT, type RunFailure } from './wake-filter.ts';
+import { dirname, isAbsolute } from 'node:path';
+
+export const MAX_GATE_OUTPUT = 64 * 1024;
+export const GATE_PATH = '/usr/local/bin:/usr/bin:/bin';
+export const GATE_CWD = '/';
+
+const worldWritable = (mode: number) => (mode & 0o002) !== 0;
+
+/**
+ * Validates an operator-configured command (argv, no shell) for `label`
+ * (`reminder.gate`): an absolute path to an executable file, resolved by
+ * realpath, that neither it nor any directory above it is world-writable.
+ * Returns argv with the resolved program. Throws on anything doubtful.
+ */
+export function commandArgv(
+  label: string,
+  command: unknown,
+  stat: (path: string) => { isFile(): boolean; mode: number } = statSync,
+  realpath: (path: string) => string = (p) => realpathSync.native(p),
+): string[] {
+  if (
+    !Array.isArray(command) ||
+    command.length < 1 ||
+    command.length > 32 ||
+    !command.every((a) => typeof a === 'string' && a.length > 0 && a.length <= 1024 && !a.includes('\0'))
+  )
+    throw new Error(`${label}.command must be a list of 1 to 32 non-empty strings (argv, no shell).`);
+  const program = command[0] as string;
+  if (!isAbsolute(program)) throw new Error(`${label}.command[0] must be an absolute path.`);
+  let resolved: string;
+  try {
+    resolved = realpath(program);
+  } catch {
+    throw new Error(`${label}.command[0] does not exist.`);
+  }
+  const file = stat(resolved);
+  if (!file.isFile()) throw new Error(`${label}.command[0] must be a file.`);
+  if ((file.mode & 0o111) === 0) throw new Error(`${label}.command[0] is not executable.`);
+  if (worldWritable(file.mode)) throw new Error(`${label}.command[0] is world-writable.`);
+  // Every directory up to the root: a writable one lets anyone swap the file.
+  for (let dir = dirname(resolved); ; dir = dirname(dir)) {
+    const d = stat(dir);
+    // The sticky bit (/tmp) still lets anyone add a file, so it doesn't help.
+    if (worldWritable(d.mode)) throw new Error(`${label}.command[0] is in a world-writable directory (${dir}).`);
+    if (dir === dirname(dir)) break;
+  }
+  return [resolved, ...(command.slice(1) as string[])];
+}
+
+/** The gate's whole environment: nothing inherited besides HOME and LANG. */
+export function gateEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = { PATH: GATE_PATH };
+  if (source.HOME) env.HOME = source.HOME;
+  env.LANG = source.LANG || 'C.UTF-8';
+  return env;
+}
+
+/** Why a bounded run gave no output: a class only, never the program's text. */
+export type RunFailure = 'spawn' | 'timeout' | 'exit' | 'output' | 'stopped';
+
+/**
+ * Runs an operator-configured program once: `stdin` in, stdout back. It gets
+ * the minimal environment and the fixed cwd, in its own process group, which
+ * is killed whole when the run ends for any reason.
+ * Resolves with stdout on exit 0 within `maxBytes`, else a failure class;
+ * never rejects.
+ */
+export function runBounded(
+  argv: string[],
+  timeoutMs: number,
+  stdin: string,
+  signal?: AbortSignal,
+  maxBytes = MAX_GATE_OUTPUT,
+): Promise<{ ok: true; stdout: string } | { ok: false; why: RunFailure }> {
+  if (signal?.aborted) return Promise.resolve({ ok: false, why: 'stopped' });
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        env: gateEnv(),
+        cwd: GATE_CWD,
+        detached: true,
+        shell: false,
+      });
+    } catch {
+      resolve({ ok: false, why: 'spawn' });
+      return;
+    }
+    let done = false;
+    let out = '';
+    let bytes = 0;
+    const killGroup = () => {
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    };
+    const finish = (r: { ok: true; stdout: string } | { ok: false; why: RunFailure }) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onStop);
+      killGroup();
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish({ ok: false, why: 'timeout' }), timeoutMs);
+    const onStop = () => finish({ ok: false, why: 'stopped' });
+    signal?.addEventListener('abort', onStop, { once: true });
+    child.on('error', () => finish({ ok: false, why: 'spawn' }));
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (chunk: string) => {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > maxBytes) return finish({ ok: false, why: 'output' });
+      out += chunk;
+    });
+    let exitCode: number | null | undefined;
+    const settle = () => {
+      if (exitCode === undefined) return;
+      if (exitCode !== 0) return finish({ ok: false, why: 'exit' });
+      finish({ ok: true, stdout: out });
+    };
+    let ended = false;
+    child.stdout!.on('end', () => {
+      ended = true;
+      settle();
+    });
+    child.on('exit', (code) => {
+      exitCode = code;
+      if (code !== 0 || ended) return settle();
+      setTimeout(settle, 1000);
+    });
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(stdin);
+  });
+}
 
 /**
  * `reminder.gate` (UNI-1044): an opt-in, operator-configured command the
@@ -121,7 +258,7 @@ export interface GateInput {
 /** Runs the gate once. Never rejects. */
 export async function runGate(gate: ReminderGate, handle: string, signal?: AbortSignal): Promise<GateResult> {
   const input: GateInput = { v: 1, agent: { handle } };
-  const r = await runBounded(gate.argv, gate.timeoutMs, JSON.stringify(input) + '\n', signal, MAX_FILTER_OUTPUT);
+  const r = await runBounded(gate.argv, gate.timeoutMs, JSON.stringify(input) + '\n', signal, MAX_GATE_OUTPUT);
   if (!r.ok) return r;
   const parsed = parseGate(r.stdout);
   if (!parsed) return { ok: false, why: 'output' };

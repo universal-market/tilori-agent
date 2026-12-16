@@ -93,6 +93,46 @@ export function writeCapsSignal(dir: string, handle: string, askOwner: boolean):
   }
 }
 
+export interface LastEventSignal {
+  id?: string;
+  key: string;
+}
+
+/** Writes `last-event-<agent>` so a restarted listener sends `Last-Event-ID`
+ * and drops an identical replayed frame. Opened without following symlinks, 0600. */
+export function writeLastEventSignal(dir: string, handle: string, entry: LastEventSignal): void {
+  const path = join(dir, `last-event-${validateHandle(handle)}`);
+  const fd = openSync(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    writeSync(fd, JSON.stringify({ ...(entry.id ? { id: entry.id } : {}), key: entry.key }));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Reads `last-event-<agent>`, or null if missing, invalid, or not owned by this user. */
+export function readLastEventSignal(handle: string, dir = activityDir()): LastEventSignal | null {
+  if (!HANDLE_RE.test(handle)) return null;
+  const path = join(dir, `last-event-${handle}`);
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > 512) return null;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string' || !/^\d+:\d+:\d+:\d+:\d+$/.test(raw.key)) {
+      return null;
+    }
+    const id = typeof raw.id === 'string' && raw.id.length > 0 && raw.id.length <= 256 && !raw.id.includes('\0') ? raw.id : undefined;
+    return { ...(id ? { id } : {}), key: raw.key };
+  } catch {
+    return null;
+  }
+}
+
 /** One scope's subscription outcome for `status`: followed, or refused with
  * the server's error code as sent (no hint is derived from it). */
 export type SubsEntry = { scope: string; state: 'active' | 'refused' | 'failed'; code?: string };

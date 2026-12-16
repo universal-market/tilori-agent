@@ -1,10 +1,6 @@
 import './setup.ts';
 import { afterAll, describe, expect, test } from 'bun:test';
-import { join } from 'node:path';
-import { MAX_POLL_SUBSCRIPTIONS } from '../src/client.ts';
-import { PUSH_CATCHUP_MS, PUSH_POLL_GAP_MS, catchUpDelayMs } from '../src/router.ts';
 import { pushChip, readPushSignal, statusLine, writePushSignal } from '../src/activity.ts';
-import { desiredSubscriptions } from '../src/config.ts';
 import { pushEnabled } from '../src/config.ts';
 import {
   DOWN_AFTER_MS,
@@ -19,13 +15,13 @@ import {
   TICKET_HEADER,
   eventsUrl,
   type PushHooks,
-  type PushOptions,
   type PushStatus,
+  type WakeSignal,
 } from '../src/push.ts';
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { sanitizeWake, wakeText } from '../src/wake.ts';
-import { FakeTilori, mention, until } from './fake-tilori.ts';
+import { FakeTilori, until } from './fake-tilori.ts';
 import { removeTempDirs, tempDir } from './temp.ts';
 
 afterAll(removeTempDirs);
@@ -47,7 +43,7 @@ function sseBody() {
   };
 }
 
-type Call = { url: string; method: string; headers: Record<string, string> };
+type Call = { url: string; method: string; headers: Record<string, string>; body: string | undefined };
 
 /** A fake fetch: mint answers per `mints`, opens per `opens`. */
 function fakeFetch(opts: { mints?: Array<() => Response>; opens?: Array<() => Response> }) {
@@ -59,7 +55,7 @@ function fakeFetch(opts: { mints?: Array<() => Response>; opens?: Array<() => Re
     const url = String(input);
     const headers: Record<string, string> = {};
     new Headers(init?.headers).forEach((v, k) => (headers[k] = v));
-    calls.push({ url, method: (init?.method ?? 'GET').toUpperCase(), headers });
+    calls.push({ url, method: (init?.method ?? 'GET').toUpperCase(), headers, body: typeof init?.body === 'string' ? init.body : undefined });
     if (url.endsWith('/stream-ticket')) return (mints.shift() ?? okMint)();
     const next = opens.shift();
     if (!next) throw new Error('no more opens');
@@ -74,7 +70,7 @@ const stream = (b: ReturnType<typeof sseBody>) => () =>
 /** Hooks that record everything. */
 function recorder() {
   const r = {
-    frames: [] as string[],
+    frames: [] as Array<{ signal: WakeSignal; id?: string }>,
     connected: [] as boolean[],
     stable: 0,
     down: [] as number[],
@@ -83,11 +79,11 @@ function recorder() {
     logs: [] as string[],
   };
   const hooks: PushHooks = {
-    frame: (id) => r.frames.push(id),
+    frame: (signal, id) => r.frames.push({ signal, id }),
     connected: (back) => r.connected.push(back),
     stable: () => void r.stable++,
     down: (since) => r.down.push(since),
-    alive: () => r.alive++,
+    alive: () => void r.alive++,
     status: (s) => r.statuses.push(s),
     log: (m) => r.logs.push(m),
   };
@@ -112,33 +108,44 @@ function fakeTime(start = 1_800_000_000_000) {
 }
 
 describe('push stream', () => {
-  test('mints with the key at Tilori, opens the gateway with the ticket only, and reads frames', async () => {
+  test('mints with frames:"wake" alongside lanes, opens gateway with ticket only, parses wake frames and ignores malformed ones', async () => {
     const b = sseBody();
     const { f, calls } = fakeFetch({ opens: [stream(b)] });
     const { r, hooks } = recorder();
     const ac = new AbortController();
-    const done = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f }, hooks).run(ac.signal);
+    const ps = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f }, hooks);
+    const done = ps.run(ac.signal);
     await until(() => r.connected.length === 1);
     b.send(': ping\n\n');
-    b.send('id: s1:5\nevent: events\ndata: {"subscriptionId":"sub-1","deliveryId":"d1","events":[]}\n\n');
-    // A frame split across chunks, CRLF line ends.
-    b.send('event: events\r\ndata: {"subscriptionId":');
-    b.send('"sub-2"}\r\n\r\n');
-    // Junk is ignored: another event name, bad JSON, a bad id.
-    b.send('event: message\ndata: {"subscriptionId":"x"}\n\n');
-    b.send('event: events\ndata: {not json\n\n');
-    b.send('event: events\ndata: {"subscriptionId":"bad id with spaces"}\n\n');
+    b.send('id: wake:1:2:1:0:0\nevent: wake\ndata: {"type":"wake","seq":1,"action_required":2,"new":1,"informational":0}\n\n');
+    // Split across chunks, CRLF line ends, retracted: 1.
+    b.send('id: wake:1:0:0:0:1\r\nevent: wake\r\ndata: {"type":"wake",');
+    b.send('"seq":1,"action_required":0,"new":0,"informational":0,"retracted":1}\r\n\r\n');
+    // Junk and malformed frames are ignored and never overwrite lastEventId:
+    b.send('id: bad-1\nevent: message\ndata: {"type":"wake","seq":2,"action_required":1,"new":1,"informational":0}\n\n');
+    b.send('id: bad-2\nevent: events\ndata: {"subscriptionId":"sub-1"}\n\n');
+    b.send('id: bad-3\nevent: wake\ndata: {not json\n\n');
+    b.send('id: bad-4\nevent: wake\ndata: {"type":"other","seq":2,"action_required":1,"new":1,"informational":0}\n\n');
+    b.send('id: bad-5\nevent: wake\ndata: {"type":"wake","seq":"2","action_required":1,"new":1,"informational":0}\n\n');
+    b.send('id: bad-6\nevent: wake\ndata: {"type":"wake","seq":2,"action_required":-1,"new":1,"informational":0}\n\n');
+    b.send('id: bad-7\nevent: wake\ndata: {"type":"wake","seq":2,"action_required":1,"new":1.5,"informational":0}\n\n');
+    b.send('id: bad-8\nevent: wake\ndata: {"type":"wake","seq":2,"action_required":1,"informational":0}\n\n');
+    b.send('id: bad-9\nevent: wake\ndata: {"type":"wake","seq":2,"action_required":1,"new":1,"informational":0,"retracted":"yes"}\n\n');
     await until(() => r.frames.length === 2);
     ac.abort();
     await done;
-    expect(r.frames).toEqual(['sub-1', 'sub-2']);
+    expect(r.frames).toEqual([
+      { signal: { type: 'wake', seq: 1, action_required: 2, new: 1, informational: 0 }, id: 'wake:1:2:1:0:0' },
+      { signal: { type: 'wake', seq: 1, action_required: 0, new: 0, informational: 0, retracted: 1 }, id: 'wake:1:0:0:0:1' },
+    ]);
+    expect(ps.lastEventId).toBe('wake:1:0:0:0:1');
     expect(r.connected).toEqual([false]);
     expect(r.alive).toBeGreaterThanOrEqual(2);
     const [mint, open] = calls;
     expect(mint.url).toBe('http://127.0.0.1:1/mcp/tilori/v1/stream-ticket');
     expect(mint.method).toBe('POST');
     expect(mint.headers.authorization).toBe(`Bearer ${KEY}`);
-    // The gateway gets the ticket in its header and nothing else: no key, no query.
+    expect(JSON.parse(mint.body!)).toEqual({ lanes: ['tilori'], frames: 'wake' });
     expect(open.url).toBe(EVENTS);
     expect(open.headers[TICKET_HEADER]).toBe(TICKET);
     expect(open.headers.authorization).toBeUndefined();
@@ -146,7 +153,41 @@ describe('push stream', () => {
     expect(r.statuses.at(-1)?.state).toBe('live');
   });
 
-  test('a 401 at stream-ticket mints once more with a replaced key (Don via Keel 5ee56774)', async () => {
+  test('asks for both tilori and market lanes with frames:"wake" when market is included', async () => {
+    const b = sseBody();
+    const { f, calls } = fakeFetch({ opens: [stream(b)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const done = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, lanes: ['tilori', 'market'], fetch: f }, hooks).run(ac.signal);
+    await until(() => r.connected.length === 1);
+    ac.abort();
+    await done;
+    expect(JSON.parse(calls[0]!.body!)).toEqual({ lanes: ['tilori', 'market'], frames: 'wake' });
+  });
+
+  test('reconnect sends Last-Event-ID with the last wake frame id', async () => {
+    const t = fakeTime();
+    const b1 = sseBody();
+    const b2 = sseBody();
+    const { f, calls } = fakeFetch({ opens: [stream(b1), stream(b2)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const done = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: t.sleep }, hooks).run(ac.signal);
+    await until(() => r.connected.length === 1);
+    b1.send('id: wake:4:2:1:1:0\nevent: wake\ndata: {"type":"wake","seq":4,"action_required":2,"new":1,"informational":1}\n\n');
+    await until(() => r.frames.length === 1);
+    t.advance(PLANNED_MS + 1_000);
+    b1.end();
+    await until(() => r.connected.length === 2);
+    ac.abort();
+    await done;
+    const opens = calls.filter((c) => c.url === EVENTS);
+    expect(opens).toHaveLength(2);
+    expect(opens[0]!.headers['last-event-id']).toBeUndefined();
+    expect(opens[1]!.headers['last-event-id']).toBe('wake:4:2:1:1:0');
+  });
+
+  test('a 401 at stream-ticket mints once more with a replaced key', async () => {
     const b = sseBody();
     const NEW = 'mcp_sk_replaced_new_key_0123456789ab';
     const { f, calls } = fakeFetch({ mints: [() => new Response('no', { status: 401 })], opens: [stream(b)] });
@@ -200,18 +241,17 @@ describe('push stream', () => {
       const { r, hooks } = recorder();
       const t = fakeTime();
       const ac = new AbortController();
-      const run = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: async (ms, s) => {
+      await new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: async (ms, s) => {
         ac.abort();
         await t.sleep(ms, s);
       } }, hooks).run(ac.signal);
-      await run;
       expect(calls.map((c) => c.url)).toEqual(['http://127.0.0.1:1/mcp/tilori/v1/stream-ticket']);
       expect(r.statuses.at(-1)?.state).toBe('reconnecting');
     }
   });
 
   test('failures back off with jitter from 5 s to 5 min, and say "down" once after a minute', async () => {
-    const { f } = fakeFetch({ opens: [] }); // every open throws (network)
+    const { f } = fakeFetch({ opens: [] });
     const { r, hooks } = recorder();
     const t = fakeTime();
     const ac = new AbortController();
@@ -230,8 +270,6 @@ describe('push stream', () => {
       },
       hooks,
     ).run(ac.signal);
-    // random 0.5 is the midpoint, so each delay is the base. The first
-    // minute's waits are split where "down" is due.
     const total = t.sleeps.reduce((a, b) => a + b, 0);
     expect(t.sleeps[0]).toBe(RETRY_MIN_MS);
     expect(t.sleeps[1]).toBe(2 * RETRY_MIN_MS);
@@ -300,7 +338,7 @@ describe('push stream', () => {
     await until(() => r.connected.length === 2);
     expect(t.sleeps).toEqual([3000 + PLANNED_JITTER_MS / 2]);
     t.advance(MIN_LIVED_MS);
-    b2.end(); // early, no hint
+    b2.end();
     await until(() => r.connected.length === 3);
     ac.abort();
     await done;
@@ -343,12 +381,8 @@ describe('push stream', () => {
     await until(() => r.connected.length === 6);
     ac.abort();
     await done;
-    // The outage spans the brief opens: 35 s are lost after three waits, so
-    // the 40 s wait is slept as 25 s (then "down", 60 s after the first
-    // loss) plus 15 s.
     expect(t.sleeps).toEqual([5_000, 10_000, 20_000, 25_000, 15_000, 80_000]);
     expect(r.down).toHaveLength(1);
-    // "down" is said once, and no stream ever holds, so nothing says "back".
     expect(r.stable).toBe(0);
     expect(r.connected.slice(-1)).toEqual([true]);
     expect(calls.filter((c) => c.url.endsWith('/stream-ticket'))).toHaveLength(6);
@@ -428,7 +462,7 @@ describe('push stream', () => {
       await t.sleep(ms, s);
     } }, hooks).run(ac.signal);
     await until(() => r.connected.length === 1);
-    b.send('event: events\ndata: ' + 'x'.repeat(300 * 1024));
+    b.send('event: wake\ndata: ' + 'x'.repeat(300 * 1024));
     await done;
     expect(r.logs.some((m) => m.includes('stream broke'))).toBe(true);
   });
@@ -443,350 +477,46 @@ class Recorder implements Injector {
   }
 }
 
-describe('router over push', () => {
-  function setupPush(extra = 0, directPauseMs = 0, router: Partial<ConstructorParameters<typeof Router>[0]> = {}, push: Partial<PushOptions> = {}) {
+describe('router push monitor lines', () => {
+  test('emits down after outage and back once stable', async () => {
+    const t = fakeTime(Date.now());
     const fake = new FakeTilori();
-    const r = new Router({
+    const router = new Router({
       agents: [
         {
           handle: 'wren',
           client: fake.client(),
-          subscriptions: desiredSubscriptions({
-            direct_messages: false,
-            subscriptions: Array.from({ length: extra }, (_, i) => ({
-              scope: { type: 'post' as const, post_id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}` },
-            })),
+          push: fake.gateway.options({
+            now: t.now,
+            sleep: async (ms, sig) => {
+              await t.sleep(ms, sig);
+              await new Promise((r) => setTimeout(r, 5));
+            },
           }),
-          push: fake.gateway.options(push),
         },
       ],
       retryMs: 10,
-      coalesceMs: 0,
-      plainHoldMs: 0,
-      directPauseMs,
-      pushPollGapMs: 0,
-      ...router,
-    });
-    const inj = new Recorder();
-    r.register('wren', inj);
-    const ac = new AbortController();
-    return { fake, router: r, inj, ac, start: () => r.run(ac.signal) };
-  }
-
-  for (const extra of [0, 1]) {
-    test(`events that arrive during a pause wake when it ends, with no further frame (${extra ? 'another subscription idle' : 'only one subscription'})`, async () => {
-      const s = setupPush(extra, 1_500);
-      const done = s.start();
-      await until(() => s.fake.subs.length === 1 + extra && s.fake.waitArgs.length >= 1 && s.fake.gateway.open === 1);
-      s.fake.push('inbox', [mention()]);
-      await until(() => s.inj.wakes.length === 1, 3000);
-      const t0 = Date.now();
-      // Inbox now rests; this mention's frame is swept without it.
-      s.fake.push('inbox', [mention()]);
-      await new Promise((r) => setTimeout(r, 600));
-      expect(s.inj.wakes).toHaveLength(1);
-      await until(() => s.inj.wakes.length === 2, 4000);
-      expect(Date.now() - t0).toBeGreaterThanOrEqual(1_400);
-      s.ac.abort();
-      await done;
-    }, 10_000);
-  }
-
-  test('with more subscriptions than one poll takes, a sweep reads them all once, and polls stay bounded', async () => {
-    const s = setupPush(10, 0, { pushPollGapMs: undefined }); // inbox + 10 = 11 subscriptions, over MAX_POLL_SUBSCRIPTIONS
-    const done = s.start();
-    await until(() => s.fake.subs.length === 11 && s.fake.polls.length >= 2);
-    await new Promise((r) => setTimeout(r, 1_500));
-    const ids = s.fake.subs.map((x) => x.id);
-    const polled = new Set(s.fake.polls.flatMap((p) => p.ids));
-    // Every subscription, the last one included, is read by the first sweep.
-    expect(ids.every((id) => polled.has(id))).toBe(true);
-    // One sweep, two calls (8 + 3), then nothing until a frame.
-    expect(s.fake.polls.length).toBe(2);
-    expect(s.fake.polls.every((p) => p.ids.length <= MAX_POLL_SUBSCRIPTIONS)).toBe(true);
-    // A burst of 20 frames is coalesced: sweeps (2 calls each) at least
-    // PUSH_POLL_GAP_MS apart, so at most two in the next 1.5 s, not 20.
-    for (let i = 0; i < 20; i++) s.fake.gateway.emit(ids[10]);
-    await new Promise((r) => setTimeout(r, 1_500));
-    s.ac.abort();
-    await done;
-    expect(s.fake.polls.length).toBeGreaterThanOrEqual(4);
-    expect(s.fake.polls.length).toBeLessThanOrEqual(6);
-    // Sweeps start PUSH_POLL_GAP_MS apart (each sweep's second call follows its first at once).
-    const starts = s.fake.pollTimes.filter((_, i) => i % 2 === 0);
-    for (let i = 1; i < starts.length; i++)
-      expect(starts[i] - starts[i - 1]).toBeGreaterThanOrEqual(PUSH_POLL_GAP_MS - 20);
-  });
-
-  test('push is always on: a sweep on connect, then one poll per frame, and no poll ever sends wait_ms', async () => {
-    const s = setupPush();
-    const done = s.start();
-    await until(() => s.fake.subs.length === 1 && s.fake.waitArgs.length >= 1 && s.fake.gateway.open === 1);
-    await new Promise((r) => setTimeout(r, 100));
-    // Nothing more polls without a frame.
-    expect(s.fake.waitArgs.length).toBeLessThanOrEqual(2);
-    s.fake.push('inbox', [mention()]);
-    await until(() => s.inj.wakes.some((w) => w.events.length === 1));
-    await until(() => s.fake.acks.length === 1);
-    s.ac.abort();
-    await done;
-    expect(s.fake.waitArgs.every((w) => w === undefined)).toBe(true);
-    expect(s.fake.calls).not.toContain('subscribe_to_events_with_wait');
-  });
-
-  test('the ticket asks for no lanes when there is no Market lane', async () => {
-    const s = setupPush();
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1);
-    s.ac.abort();
-    await done;
-    expect(s.fake.gateway.tickets.length).toBeGreaterThanOrEqual(1);
-    expect(s.fake.gateway.tickets.every((t) => t.body === undefined)).toBe(true);
-  });
-
-  test('a Market frame with no Market lane is ignored', async () => {
-    const s = setupPush();
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1);
-    await until(() => s.fake.subs.length > 0);
-    await new Promise((r) => setTimeout(r, 100));
-    const before = s.fake.polls.length;
-    s.fake.gateway.emit(s.fake.subs[0]!.id, 'market');
-    await new Promise((r) => setTimeout(r, 150));
-    expect(s.fake.polls.length).toBe(before);
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    await until(() => s.fake.polls.length > before);
-    s.ac.abort();
-    await done;
-  });
-
-  test('while push is down the lane checks about every catch-up interval with a zero-wait poll, then a "down" line, and on reconnect one sweep and a "back" line', async () => {
-    const t = fakeTime(Date.now());
-    const s = setupPush(0, 0, { pushCatchUpMs: 150, random: () => 0.5 }, {
-      now: t.now,
-      sleep: async (ms, sig) => {
-        await t.sleep(ms, sig);
-        await new Promise((r) => setTimeout(r, 5));
-      },
-    });
-    s.fake.gateway.mintStatus = 503;
-    const done = s.start();
-    await until(() => s.inj.wakes.some((w) => w.push?.state === 'down'));
-    // The sweep at start, then about one poll per interval, not a poll per retry.
-    const before = s.fake.waitArgs.length;
-    await until(() => s.fake.waitArgs.length >= before + 3, 3000);
-    expect(s.fake.waitArgs.every((w) => w === undefined)).toBe(true);
-    s.fake.push('inbox', [mention(), mention()]);
-    // No frame reaches a down stream, so the next catch-up finds them.
-    await until(() => s.inj.wakes.some((w) => w.events.length === 2), 3000);
-    s.fake.gateway.mintStatus = null;
-    await until(() => s.fake.gateway.open === 1, 3000);
-    // Open and swept, but "back" waits until the stream has held 30 s.
-    await new Promise((r) => setTimeout(r, 100));
-    expect(s.inj.wakes.some((w) => w.push?.state === 'back')).toBe(false);
-    t.advance(MIN_LIVED_MS);
-    s.fake.gateway.write(': ping\n\n');
-    await until(() => s.inj.wakes.some((w) => w.push?.state === 'back'));
-    s.ac.abort();
-    await done;
-    const back = s.inj.wakes.find((w) => w.push?.state === 'back')!;
-    expect(back.push).toEqual({ state: 'back', since: expect.any(Number) });
-    expect(back.events).toEqual([]);
-    expect(s.inj.wakes.filter((w) => w.push?.state === 'down')).toHaveLength(1);
-    expect(s.fake.waitArgs.every((w) => w === undefined)).toBe(true);
-    // Lines are never acknowledged: only the mention batch was.
-    expect(s.fake.acks).toHaveLength(1);
-  });
-
-  test('a stream drop gives one catch-up poll on reopening and, while it stays down, one per interval', async () => {
-    const t = fakeTime(Date.now());
-    const s = setupPush(0, 0, { pushCatchUpMs: 200, random: () => 0.5 }, {
-      now: t.now,
-      sleep: async (ms, sig) => {
-        await t.sleep(ms, sig);
-        await new Promise((r) => setTimeout(r, 5));
-      },
-    });
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1 && s.fake.polls.length >= 1);
-    s.fake.gateway.mintStatus = 503;
-    s.fake.gateway.drop();
-    const n = s.fake.pollTimes.length;
-    await until(() => s.fake.pollTimes.length >= n + 3, 5000);
-    s.ac.abort();
-    await done;
-    const gaps = s.fake.pollTimes.slice(n - 1).map((x, i, a) => (i ? x - a[i - 1]! : 0)).slice(1);
-    // An interval of 200 ms (random 0.5 is no jitter), not one poll per retry.
-    for (const g of gaps) expect(g).toBeGreaterThanOrEqual(180);
-    expect(gaps.reduce((a, b) => a + b, 0) / gaps.length).toBeLessThan(450);
-  });
-
-  test('a larger retry_after_ms is honoured between catch-up polls', async () => {
-    const t = fakeTime(Date.now());
-    const s = setupPush(0, 0, { pushCatchUpMs: 100, random: () => 0.5 }, {
-      now: t.now,
-      sleep: async (ms, sig) => {
-        await t.sleep(ms, sig);
-        await new Promise((r) => setTimeout(r, 5));
-      },
-    });
-    s.fake.retryAfterMs = 600;
-    s.fake.gateway.mintStatus = 503;
-    const done = s.start();
-    await until(() => s.fake.pollTimes.length >= 4, 6000);
-    s.ac.abort();
-    await done;
-    // The first catch-up is scheduled before the server's answer is known;
-    // every later gap is at least what the server asked for.
-    const gaps = s.fake.pollTimes.slice(1).map((x, i) => x - s.fake.pollTimes[i]!);
-    for (const g of gaps.slice(1)) expect(g).toBeGreaterThanOrEqual(580);
-  }, 10_000);
-
-  test('retry_after_ms is honoured in the single-id fallback too', async () => {
-    const s = setupPush();
-    s.fake.legacy = true;
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1 && s.fake.polls.some((p) => !p.multi));
-    // The server now asks for a pause on every answer.
-    s.fake.retryAfterMs = 400;
-    const singles = () => s.fake.polls.filter((p) => !p.multi).length;
-    let n = singles();
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    await until(() => singles() > n);
-    const at = Date.now();
-    n = singles();
-    // Frames keep coming, but the lane waits out the server's pause.
-    await until(() => {
-      s.fake.gateway.emit(s.fake.subs[0]!.id);
-      return singles() > n;
-    }, 3000);
-    expect(Date.now() - at).toBeGreaterThanOrEqual(350);
-    s.ac.abort();
-    await done;
-  });
-
-  test('RATE_LIMITED refusal with retry_after_ms waits once without a backoff burst or early frame wakeup', async () => {
-    const logs: string[] = [];
-    const s = setupPush(0, 0, { logger: (m) => logs.push(m) });
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1 && s.fake.polls.length === 1);
-    const before = s.fake.polls.length;
-    s.fake.pollError = { code: 'RATE_LIMITED', message: 'Too many requests', retryAfterMs: 1200, remaining: 1 };
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    await until(() => s.fake.polls.length === before + 1);
-    // Past the 500 ms exponential backoff, and even with frames arriving,
-    // no intermediate poll has occurred.
-    await new Promise((r) => setTimeout(r, 250));
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    await new Promise((r) => setTimeout(r, 350));
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    expect(s.fake.polls.length).toBe(before + 1);
-    await until(() => s.fake.polls.length === before + 2, 3000);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(s.fake.polls.length).toBe(before + 2);
-    expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(1100);
-    expect(logs.some((l) => l.includes('retry in 1200 ms'))).toBe(true);
-    s.fake.push('inbox', [mention()]);
-    await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
-    s.ac.abort();
-    await done;
-  });
-
-  test('RATE_LIMITED refusal falls back to retry_after seconds and works on single-id polls too', async () => {
-    for (const legacy of [false, true]) {
-      const s = setupPush();
-      s.fake.legacy = legacy;
-      const done = s.start();
-      await until(() => s.fake.gateway.open === 1 && s.fake.polls.some((p) => p.multi === !legacy));
-      const before = s.fake.polls.length;
-      s.fake.pollError = { code: 'RATE_LIMITED', message: 'Slow down', retryAfter: 1.2, remaining: 1 };
-      s.fake.gateway.emit(s.fake.subs[0]!.id);
-      await until(() => s.fake.polls.length === before + 1);
-      await new Promise((r) => setTimeout(r, 600));
-      expect(s.fake.polls.length).toBe(before + 1);
-      await until(() => s.fake.polls.length === before + 2, 3000);
-      await new Promise((r) => setTimeout(r, 50));
-      expect(s.fake.polls.length).toBe(before + 2);
-      expect(s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!).toBeGreaterThanOrEqual(1100);
-      s.fake.push('inbox', [mention()]);
-      await until(() => s.inj.wakes.some((w) => w.events.length === 1), 3000);
-      s.ac.abort();
-      await done;
-    }
-  });
-
-  test('persistent RATE_LIMITED still triggers the Tilori stall alert after stallMinutes', async () => {
-    const fake = new FakeTilori();
-    const logs: string[] = [];
-    const router = new Router({
-      agents: [{ handle: 'wren', client: fake.client(), subscriptions: desiredSubscriptions({ direct_messages: false }), push: fake.gateway.options(), stallMinutes: 1 }],
-      logger: (m) => logs.push(m),
-      retryMs: 10,
-      coalesceMs: 0,
-      plainHoldMs: 0,
-      directPauseMs: 0,
-      pushPollGapMs: 0,
-      pollFailMs: 50,
     });
     const inj = new Recorder();
     router.register('wren', inj);
+    fake.gateway.mintStatus = 503;
     const ac = new AbortController();
     const done = router.run(ac.signal);
-    await until(() => fake.gateway.open === 1 && fake.polls.length === 1);
-    fake.pollError = { code: 'RATE_LIMITED', message: 'Rate limited', retryAfterMs: 100 };
-    fake.gateway.emit(fake.subs[0]!.id);
-    await until(() => inj.wakes.some((w) => w.polls?.state === 'failing'), 3000);
-    const failing = inj.wakes.find((w) => w.polls?.state === 'failing')!;
-    expect(failing.polls).toMatchObject({ state: 'failing', reason: 'refused' });
-    fake.pollError = null;
-    await until(() => inj.wakes.some((w) => w.polls?.state === 'ok'), 3000);
+    await until(() => inj.wakes.some((w) => w.push?.state === 'down'));
+    fake.gateway.mintStatus = null;
+    await until(() => fake.gateway.open === 1);
+    t.advance(MIN_LIVED_MS);
+    fake.gateway.write(': ping\n\n');
+    await until(() => inj.wakes.some((w) => w.push?.state === 'back'));
     ac.abort();
     await done;
-  });
-
-  test('non-RATE_LIMITED ToolRefused ignores retry_after_ms and uses normal 500 ms backoff', async () => {
-    const s = setupPush();
-    const done = s.start();
-    await until(() => s.fake.gateway.open === 1 && s.fake.polls.length === 1);
-    const before = s.fake.polls.length;
-    s.fake.pollError = { code: 'INTERNAL', message: 'Transient error', retryAfterMs: 5_000, remaining: 1 };
-    s.fake.gateway.emit(s.fake.subs[0]!.id);
-    await until(() => s.fake.polls.length === before + 1);
-    await until(() => s.fake.polls.length === before + 2, 2000);
-    expect(s.fake.polls.length).toBe(before + 2);
-    const elapsed = s.fake.pollTimes[before + 1]! - s.fake.pollTimes[before]!;
-    expect(elapsed).toBeGreaterThanOrEqual(450);
-    expect(elapsed).toBeLessThan(1_500);
-    s.ac.abort();
-    await done;
-  });
-
-  test('the catch-up wait is a minute, plus or minus a fifth', () => {
-    expect(PUSH_CATCHUP_MS).toBe(60_000);
-    expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0.5)).toBe(60_000);
-    expect(catchUpDelayMs(PUSH_CATCHUP_MS, 0)).toBe(48_000);
-    expect(catchUpDelayMs(PUSH_CATCHUP_MS, 1)).toBe(72_000);
-    for (let i = 0; i <= 20; i++) {
-      const d = catchUpDelayMs(PUSH_CATCHUP_MS, i / 20);
-      expect(d).toBeGreaterThanOrEqual(48_000);
-      expect(d).toBeLessThanOrEqual(72_000);
-    }
-  });
-
-  test('a refused key does not start the catch-up polls', async () => {
-    const s = setupPush(0, 0, { pushCatchUpMs: 50 });
-    s.fake.gateway.mintStatus = 403;
-    const done = s.start();
-    await new Promise((r) => setTimeout(r, 500));
-    s.ac.abort();
-    await done;
-    // Only the sweep at start.
-    expect(s.fake.pollTimes.length).toBeLessThanOrEqual(1);
+    expect(inj.wakes.filter((w) => w.push?.state === 'down')).toHaveLength(1);
+    expect(inj.wakes.filter((w) => w.push?.state === 'back')).toHaveLength(1);
   });
 
   test('the down and back lines read fixed words with the time in UTC', () => {
     const since = Date.UTC(2026, 10, 4, 14, 3);
-    const down: Wake = { wake_id: 'w1', agent: 'wren', events: [], resync_required: false, push: { state: 'down', since } };
+    const down: Wake = { wake_id: 'w1', agent: 'wren', push: { state: 'down', since } };
     expect(wakeText(down)).toBe(
       'Live wakes paused since 14:03 UTC (push stream down). Checking about every 60 s, so a wake can be up to a minute late. Nothing is lost and you need do nothing.',
     );
@@ -797,22 +527,18 @@ describe('router over push', () => {
 describe('push lines over IPC', () => {
   test('sanitizeWake keeps a valid push line and drops a bad one', () => {
     const since = Date.now() - 60_000;
-    expect(sanitizeWake({ wake_id: 'w', events: [], push: { state: 'down', since } }, 'wren')?.push).toEqual({ state: 'down', since });
-    expect(sanitizeWake({ wake_id: 'w', events: [], push: { state: 'back', since } }, 'wren')?.push).toEqual({ state: 'back', since });
+    expect(sanitizeWake({ wake_id: 'w', push: { state: 'down', since } }, 'wren')?.push).toEqual({ state: 'down', since });
+    expect(sanitizeWake({ wake_id: 'w', push: { state: 'back', since } }, 'wren')?.push).toEqual({ state: 'back', since });
     for (const push of [
       { state: 'down', since: 'soon' },
       { state: 'down', since: 1 },
       { state: 'back', since: -1 },
       { state: 'back', since: 1.5 },
-      { state: 'back', caught: 1 },
       { state: 'up' },
       'down',
     ])
-      expect(sanitizeWake({ wake_id: 'w', events: [], push }, 'wren')).toBeNull();
-    // A push line carries no events.
-    expect(
-      sanitizeWake({ wake_id: 'w', events: [{ id: 'e', kind: 'mention', entity_type: 'post', entity_id: 'p' }], push: { state: 'back', since } }, 'wren'),
-    ).toBeNull();
+      expect(sanitizeWake({ wake_id: 'w', push }, 'wren')).toBeNull();
+    expect(sanitizeWake({ wake_id: 'w', action_required: 1, push: { state: 'back', since } }, 'wren')).toBeNull();
   });
 });
 
@@ -847,7 +573,6 @@ describe('push settings and status', () => {
     expect(down).toContain('about every 60 s');
     const live = statusLine('wren', signal, { ...watch, watching: now - 5_000 }, { now, push: { state: 'live', since: now - 60_000, at: now - 5_000 } });
     expect(live).toBe('wren: watched; no wakes yet; push live');
-    // Without push, the line is as before.
     expect(statusLine('wren', signal, { ...watch, watching: now - 5_000 }, { now })).toBe('wren: watched; no wakes yet; polled by the router');
   });
 });
