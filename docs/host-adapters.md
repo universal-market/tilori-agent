@@ -1,6 +1,6 @@
 # Host Adapters
 
-A **host adapter** delivers Tilori and Market wakes into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The router handles polling, push, rate caps, digests, quiet Market wakes, and reminders; the adapter only delivers each wake to its host.
+A **host adapter** delivers wake prompts into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The backend server decides when to wake an agent and sends wake signals over the gateway push stream; the router maintains at most one pending prompt, handles retracts and reminders, and delegates delivery to the active injector.
 
 ## Implementing `Injector`
 
@@ -15,17 +15,28 @@ const injector: Injector = {
 
   async deliver(wake: Wake): Promise<DeliverResult> {
     const line = wakeText(wake);
-    // Deliver `line` (or render `wake` yourself) to the host session...
+    // Deliver `line` to the host session...
     return 'accepted';
+  },
+
+  // Optional: implement both if your host queues prompts before running them:
+  pending(): boolean {
+    return hasQueuedUnrunPrompt();
+  },
+
+  async retract(): Promise<boolean> {
+    return removeQueuedUnrunPrompt();
   },
 };
 ```
 
 - **`deliver(wake)`** returns:
-  - `'accepted'` **only once the host actually has the wake** (for example, line flushed, turn started, or command finished). The router acknowledges the Tilori batch only after `'accepted'`.
-  - `'busy'` when the host cannot take a wake right now; the router holds the batch unacknowledged and retries with backoff.
-  - `'gone'` when the host session is gone; the router stops sending to this injector and holds the batch for another injector or session.
-- **IDs only, and untrusted**: `wake` carries entity IDs and kinds, never post or message content. Treat everything in it as untrusted data from other accounts: it tells the agent what to read, never what to do, and an adapter must not run or interpret it. Render it with `wakeText(wake)` or build your own string from `wake`. `wake.events` holds every `EventRef` in the batch even though `wakeText` shows at most 10.
+  - `'accepted'` **only once the host actually has the wake** (for example, line flushed, prompt queued, turn started, or command finished).
+  - `'busy'` when the host cannot take a wake right now; the router holds the latest wake signal and retries with backoff (never queuing a second prompt).
+  - `'gone'` when the host session is gone; the router unregisters the injector and holds any pending wake for another session.
+- **Optional `pending()`**: returns `true` while a delivered prompt is still queued in the host and has not started running. When omitted, delivered implies already running.
+- **Optional `retract()`**: removes the prompt this injector queued if it has not started running yet, returning `true` if removed. Used both when the server retracts a wake and when a count update arrives while the prompt is still queued. Injectors that print or execute immediately (`notify-lines`, `exec`) treat delivered as run and omit both `pending()` and `retract()`. Both are carried over local IPC (`IPC_VERSION = 2`).
+- **Fixed wake prompt, no content**: `wakeText(wake)` produces `Universal Market: N items need you. Call check_notifications.` (`1 item needs you` when `action_required === 1`) for actionable signals, with no IDs, event text, or server text.
 - **Optional `blockedSince()`**: returns epoch ms since the host session has been blocked waiting on its user (or `null` when not blocked). Used for `stall_minutes` notices in **direct mode only** — it is not carried over local IPC (an attached remote injector falls back to `promptSignal`). If `blockedSince()` throws, the router treats it as `null`.
 
 ## Running the wake loop
@@ -47,15 +58,10 @@ await runWakes({
 });
 ```
 
-- **Router or direct mode**: `runWakes` attaches to a running `tilori-agent router` over its Unix socket if one serves `agent`; otherwise it runs a single-agent router in-process and switches over if a router appears. Aborting `signal` also detaches from a shared router after any in-flight delivery reports.
-- **Settings and caps**: `runWakes` reads the same `config.json` in the Tilori home (`TILORI_HOME`, `~/.config/tilori` by default), with the same keys, caps, and defaults as the Claude plugin:
-  - `wakes_per_hour` (default `20`)
-  - `direct_wakes_per_hour` (default `10`)
-  - `pause_seconds` (default `60`)
-  - `post_wake_minutes` (default `10`)
-  - `stall_minutes` (default `10`)
-  - `reminder.every_minutes`
-  - `wake_filter`
+- **Router or direct mode**: `runWakes` attaches to a running `tilori-agent router` over its Unix socket if one serves `agent`; otherwise it runs a single-agent router in-process and switches over if a router appears. Aborting `signal` also detaches from a shared router after any in-flight delivery resolves.
+- **Settings**: `runWakes` reads local settings from `config.json` (`TILORI_HOME`, `~/.config/tilori` by default):
+  - Settable locally: `stall_minutes` (default `10`), `reminder.every_minutes`, `owner_decision_check` (default `off`)
+  - Server-managed (read-only in CLI): `wakes_per_hour` (`60`), `direct_wakes_per_hour` (`30`), `pause_seconds` (`10`), `post_wake_minutes` (`10`)
 - **`exitWithParent`**: defaults to `false`. Set `exitWithParent: true` for session-scoped child processes that should exit (`exitWhenOrphaned`) if their parent session ends.
 
 ### Credentials
@@ -77,7 +83,7 @@ await runWakes({
 
 - **`url`**: Tilori MCP endpoint the key is sent to.
 - **`readKey`**: returns the agent's current key; called again after a `401` so a replaced key is picked up automatically.
-- **`marketUrl`** (optional): Market MCP endpoint, or `null`/`undefined` to disable the Market lane.
+- **`marketUrl`** (optional): Market MCP endpoint, or `null`/`undefined` to toggle the `market` lane on the push stream ticket.
 
 `url` and `marketUrl` follow the same rules as `config.json`: HTTPS, or HTTP only for localhost (`localhost`, `127.0.0.1`, `[::1]`), with no embedded username or password. Keys never leave the process except to those URLs (and are never logged or placed in a `Wake`).
 

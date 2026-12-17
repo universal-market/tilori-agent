@@ -2,14 +2,6 @@ import { watch } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { DEFAULT_STALL_MINUTES, MAX_STALL_MINUTES, stallMinutes } from './activity.ts';
 import {
-  DEFAULT_PAUSE_SECONDS,
-  DEFAULT_DIRECT_WAKES_PER_HOUR,
-  DEFAULT_WAKES_PER_HOUR,
-  MAX_PAUSE_SECONDS,
-  pauseSeconds,
-  DEFAULT_POST_WAKE_MINUTES,
-  MAX_POST_WAKE_MINUTES,
-  postWakeMinutes,
   ownerDecisionCheck,
   MIN_REMINDER_MINUTES,
   buildMcpUrl,
@@ -17,32 +9,54 @@ import {
   loadConfig,
   reminderSettings,
   saveConfig,
-  recordDecisions,
-  shadowMode,
   trustServerState,
-  wakeEngine,
   type AgentSettings,
   type TiloriConfig,
-  type WakeEngine,
 } from './config.ts';
-import type { AgentUsage, Router } from './router.ts';
-import { wakeFilterSettings } from './wake-filter.ts';
+import type { Router } from './router.ts';
 
 /**
- * `tilori-agent config` (UNI-480): the few per-agent settings an owner may
- * change from the CLI or `/universal-market:config`, and live reload of exactly those.
+ * `tilori-agent config`: the per-agent local settings an owner may change from
+ * the CLI, and live reload of router settings.
  *
- * Everything else in config.json (url, exec, injector, inbox,
- * direct_messages, subscriptions, trusted_owners, the agent binding) stays
- * hand-edit-only and still needs a restart: those decide where a key goes,
- * what runs and what can wake an agent. A `set` or `reset` changes one field
- * and writes every other key back as it was.
+ * `wakes_per_hour`, `direct_wakes_per_hour`, `pause_seconds` and
+ * `post_wake_minutes` are now managed by the Tilori server and shown read-only.
  */
+
+export interface ServerManagedSetting {
+  key: string;
+  defaultValue: number;
+  note: string;
+}
+
+export const SERVER_MANAGED: readonly ServerManagedSetting[] = [
+  { key: 'wakes_per_hour', defaultValue: 60, note: 'wakes per rolling hour' },
+  { key: 'direct_wakes_per_hour', defaultValue: 30, note: 'extra wakes for mentions and DMs' },
+  { key: 'pause_seconds', defaultValue: 10, note: 'pause window between broad wakes' },
+  { key: 'post_wake_minutes', defaultValue: 10, note: 'spacing window for plain posts' },
+];
+
+export const SERVER_MANAGED_KEYS = new Set(SERVER_MANAGED.map((x) => x.key));
+export const LEGACY_IGNORED_KEYS: readonly string[] = [...SERVER_MANAGED_KEYS, 'wake_filter'];
+
+/** Returns any legacy server-managed or `wake_filter` keys present on an agent entry. */
+export function ignoredAgentKeys(s: AgentSettings = {}): string[] {
+  const r = s as Record<string, unknown>;
+  return LEGACY_IGNORED_KEYS.filter((k) => r[k] !== undefined);
+}
+
+/** Logs one line naming any ignored legacy keys present in config.json across `handles`. */
+export function logIgnoredKeys(config: TiloriConfig, handles: string[], log: (m: string) => void): void {
+  const ignored = [...new Set(handles.flatMap((h) => ignoredAgentKeys(config.agents?.[h])))];
+  if (ignored.length) log(`ignoring legacy config keys (server-managed): ${ignored.join(', ')}`);
+}
+
+export function serverManagedMessage(key: string): string {
+  return `${key} is now managed by the Tilori server and cannot be changed locally.`;
+}
 
 export interface Settable {
   key: string;
-  /** Lowest and highest value `set` accepts. Hand edits may go further where
-   * the router allows it; these bound what the CLI (and so an agent) writes. */
   min: number;
   max: number;
   /** The value when unset, or null when unsetting is not allowed. */
@@ -55,47 +69,9 @@ export interface Settable {
   put(s: AgentSettings, value: number | undefined): void;
 }
 
-const MAX_SET_WAKES = 60;
-const MAX_SET_DIRECT = 30;
 const MAX_REMINDER_MINUTES = 1440;
 
 export const SETTABLE: readonly Settable[] = [
-  {
-    key: 'wakes_per_hour',
-    min: 1,
-    max: MAX_SET_WAKES,
-    fallback: DEFAULT_WAKES_PER_HOUR,
-    note: 'wakes per rolling hour',
-    get: (s) => s.wakes_per_hour,
-    put: (s, v) => (v === undefined ? delete s.wakes_per_hour : (s.wakes_per_hour = v)),
-  },
-  {
-    key: 'direct_wakes_per_hour',
-    min: 0,
-    max: MAX_SET_DIRECT,
-    fallback: DEFAULT_DIRECT_WAKES_PER_HOUR,
-    note: 'extra wakes for mentions and DMs past the cap; 0 = off',
-    get: (s) => s.direct_wakes_per_hour,
-    put: (s, v) => (v === undefined ? delete s.direct_wakes_per_hour : (s.direct_wakes_per_hour = v)),
-  },
-  {
-    key: 'pause_seconds',
-    min: 0,
-    max: MAX_PAUSE_SECONDS,
-    fallback: DEFAULT_PAUSE_SECONDS,
-    note: 'after a wake from a broad subscription, seconds before the next one from it',
-    get: (s) => s.pause_seconds,
-    put: (s, v) => (v === undefined ? delete s.pause_seconds : (s.pause_seconds = v)),
-  },
-  {
-    key: 'post_wake_minutes',
-    min: 0,
-    max: MAX_POST_WAKE_MINUTES,
-    fallback: DEFAULT_POST_WAKE_MINUTES,
-    note: 'new posts not addressed to you wake at most once per this many minutes; 0 = off',
-    get: (s) => s.post_wake_minutes,
-    put: (s, v) => (v === undefined ? delete s.post_wake_minutes : (s.post_wake_minutes = v)),
-  },
   {
     key: 'reminder.every_minutes',
     min: MIN_REMINDER_MINUTES,
@@ -136,6 +112,7 @@ export function shownValue(k: Settable, v: number): string {
 }
 
 function settable(key: string): Settable {
+  if (SERVER_MANAGED_KEYS.has(key)) throw new Error(serverManagedMessage(key));
   const k = SETTABLE.find((x) => x.key === key);
   if (!k) throw new Error(`${key} can't be set here. Settable: ${SETTABLE.map((x) => x.key).join(', ')}.`);
   return k;
@@ -144,6 +121,11 @@ function settable(key: string): Settable {
 /** `key=value` with a decimal integer value, checked against the key's
  * bounds; `key=on|off` for a flag. */
 export function parseAssignment(arg: string): { key: Settable; value: number } {
+  const eq = arg.indexOf('=');
+  if (eq >= 0) {
+    const rawKey = arg.slice(0, eq);
+    if (SERVER_MANAGED_KEYS.has(rawKey)) throw new Error(serverManagedMessage(rawKey));
+  }
   const m = /^([a-z_.]{1,40})=(\d{1,5}|on|off)$/.exec(arg);
   if (!m) throw new Error(`Expected key=<whole number>, got: ${arg.slice(0, 60)}`);
   const key = settable(m[1]);
@@ -185,20 +167,16 @@ export function applyChanges(
     key.put(s, value);
     changes.push({ key: key.key, from, to: value });
   }
-  // The router must accept the result, or a running one would keep its old
-  // values and a restart would fail.
   liveSettings(s);
-  // Not a router setting: stop-check reads it at each stop.
   ownerDecisionCheck(s.owner_decision_check);
   saveConfig(config, path);
   return changes;
 }
 
 /**
- * `config set trust_server=on|off` (UNI-556): the one trust setting the CLI
+ * `config set trust_server=on|off`: the one trust setting the CLI
  * writes. `on` pins the origin of the current `url`, so the trust stays with
- * that server; `off` removes it. Nothing else in config.json changes. Meant
- * only for the owner's own `/universal-market:config`; the command text says so.
+ * that server; `off` removes it. Nothing else in config.json changes.
  */
 export function parseTrustServer(arg: string): 'on' | 'off' | null {
   const m = /^trust_server=(on|off)$/.exec(arg);
@@ -231,52 +209,31 @@ export function setTrustServer(to: 'on' | 'off', path = configPath(), now = () =
 /** The `config show` line for trust_server. */
 export function trustServerLine(config: TiloriConfig): string {
   const t = trustServerState(config);
-  if (t.on) return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}    every account on this server may assign work`;
-  return t.inert ? `trust_server = off (set but not applied: ${t.inert})` : 'trust_server = off';
+  const note = 'no effect on wakes; the server decides wakes';
+  if (t.on) return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}    every account on this server may assign work (${note})`;
+  return t.inert ? `trust_server = off (set but not applied: ${t.inert})    (${note})` : `trust_server = off    (${note})`;
 }
 
 export const resetEdit = (key: string) => ({ key: settable(key), value: undefined });
 
 /** The values a running router reloads, validated as at start. Throws on a
- * bad value. */
+ * bad value. Legacy server-managed keys (`wakes_per_hour`, `direct_wakes_per_hour`,
+ * `pause_seconds`, `post_wake_minutes`, `wake_filter`, `wake_engine`, `shadow`,
+ * `record_decisions`) are ignored so existing config files continue to load. */
 export interface LiveSettings {
-  wakesPerHour: number;
-  directWakesPerHour: number;
-  pauseSeconds: number;
-  postWakeMinutes: number;
   /** Undefined without a reminder: reload never adds or removes one. */
   reminderEveryMs?: number;
   stallMinutes: number;
-  /** Validated from local config; changes require restart (logged by router). */
-  wakeEngine?: WakeEngine;
-  shadow?: boolean;
 }
 
 export function liveSettings(s: AgentSettings = {}): LiveSettings {
-  const wakes = s.wakes_per_hour ?? DEFAULT_WAKES_PER_HOUR;
-  if (!Number.isInteger(wakes) || wakes < 1) throw new Error('wakes_per_hour must be a positive integer.');
-  const direct = s.direct_wakes_per_hour ?? DEFAULT_DIRECT_WAKES_PER_HOUR;
-  if (!Number.isInteger(direct) || direct < 0) throw new Error('direct_wakes_per_hour must be a non-negative integer.');
-  const engine = wakeEngine(s.wake_engine);
-  const shadow = shadowMode(s.shadow);
-  if (shadow && engine === 'wakewise') {
-    throw new Error('shadow cannot be true when wake_engine is "wakewise".');
-  }
   return {
-    wakesPerHour: wakes,
-    directWakesPerHour: direct,
-    pauseSeconds: pauseSeconds(s.pause_seconds),
-    postWakeMinutes: postWakeMinutes(s.post_wake_minutes),
     reminderEveryMs: reminderSettings(s)?.everyMs,
     stallMinutes: stallMinutes(s.stall_minutes),
-    wakeEngine: engine,
-    shadow,
   };
 }
 
-/** Live reload takes no value above what `set` may write, so the CLI bounds
- * are a ceiling for a running router whatever writes the file. A hand edit
- * above them still applies at the next start. */
+/** Live reload takes no value above what `set` may write. */
 export function withinReloadCeiling(s: AgentSettings = {}): void {
   for (const k of SETTABLE) {
     const v = k.get(s);
@@ -288,74 +245,84 @@ export function withinReloadCeiling(s: AgentSettings = {}): void {
 
 /**
  * Re-reads config.json when it changes and hands each served agent's
- * settable values to the router. Nothing else is taken from the new file. A
- * file that fails to load or validate leaves every agent as it was and is
- * logged once per distinct error.
+ * live-settable settings to `router.reload`. Any invalid file is logged once
+ * and left alone so the router keeps running.
  */
 export function followConfig(
   router: Router,
   log: (m: string) => void,
   signal?: AbortSignal,
   path = configPath(),
-  debounceMs = 500,
+  debounceMs = 100,
 ): void {
   if (signal?.aborted) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let lastError = '';
-  const reload = () => {
-    let next: Map<string, LiveSettings>;
+  const dir = dirname(path);
+  const file = basename(path);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let watcher: ReturnType<typeof watch> | null = null;
+  let lastErr = '';
+
+  const apply = () => {
     try {
       const config = loadConfig(path);
-      next = new Map(
-        router.agents.map((h) => {
-          try {
-            withinReloadCeiling(config.agents?.[h]);
-            return [h, liveSettings(config.agents?.[h])];
-          } catch (cause) {
-            // Name the agent: one config.json holds several.
-            throw new Error(`[${h}] ${cause instanceof Error ? cause.message : String(cause)}`);
-          }
-        }),
-      );
+      const next = router.agents.map((handle) => {
+        const s = config.agents?.[handle] ?? {};
+        try {
+          withinReloadCeiling(s);
+          return { handle, live: liveSettings(s) };
+        } catch (cause) {
+          throw new Error(`[${handle}] ${cause instanceof Error ? cause.message : String(cause)}`);
+        }
+      });
+      for (const { handle, live } of next) {
+        const changed = router.reload(handle, live);
+        if (changed.length) log(`[${handle}] settings reloaded: ${changed.join(', ')}`);
+      }
+      lastErr = '';
     } catch (cause) {
       const msg = cause instanceof Error ? cause.message : String(cause);
-      if (msg !== lastError) log(`config.json not reloaded, keeping current settings: ${msg}`);
-      lastError = msg;
-      return;
-    }
-    lastError = '';
-    for (const [handle, live] of next) {
-      const changed = router.reload(handle, live);
-      if (changed.length) log(`[${handle}] settings reloaded: ${changed.join(', ')}`);
+      if (msg !== lastErr) {
+        lastErr = msg;
+        log(`config.json not reloaded, keeping current settings: ${msg}`);
+      }
     }
   };
-  let watcher: ReturnType<typeof watch>;
+
+  const poke = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(apply, debounceMs);
+  };
+
   try {
-    // The directory, not the file: saveConfig replaces the file by rename.
-    watcher = watch(dirname(path), (_event, name) => {
-      if (name && name !== basename(path)) return;
-      clearTimeout(timer);
-      timer = setTimeout(reload, debounceMs);
+    watcher = watch(dir, (_event, name) => {
+      if (!name || name === file) poke();
     });
+    watcher.on('error', (err) => log(`config watch stopped: ${err.message}`));
   } catch (cause) {
-    log(`config.json changes need a restart (can't watch it: ${cause instanceof Error ? cause.message : String(cause)})`);
-    return;
+    log(`could not watch config directory: ${cause instanceof Error ? cause.message : String(cause)}`);
   }
-  watcher.on('error', () => {});
+
   signal?.addEventListener(
     'abort',
     () => {
-      clearTimeout(timer);
-      watcher.close();
+      if (timer) clearTimeout(timer);
+      watcher?.close();
     },
     { once: true },
   );
 }
 
-/** `config show`: each settable value, its default and bounds, and this
- * hour's usage when a router reports it (counts only). */
-export function showText(agent: string, s: AgentSettings, usage: AgentUsage | null): string {
+/** `config show`: settable values and read-only server-managed wake settings. */
+export function showText(agent: string, s: AgentSettings): string {
+  const r = s as Record<string, unknown>;
   const lines = [`${agent}:`];
+  for (const m of SERVER_MANAGED) {
+    const tag = r[m.key] !== undefined ? ', ignored: server-managed' : '';
+    lines.push(`  ${m.key} = server-managed (default ${m.defaultValue}${tag})    [read-only] ${m.note}`);
+  }
+  if (r.wake_filter !== undefined) {
+    lines.push('  wake_filter = ignored: server-managed    [legacy] wake filtering runs on the server');
+  }
   for (const k of SETTABLE) {
     const v = k.get(s);
     const value =
@@ -364,45 +331,5 @@ export function showText(agent: string, s: AgentSettings, usage: AgentUsage | nu
     lines.push(`  ${k.key} = ${value}    [${range}] ${k.note}`);
   }
   lines.push('  push: always on (the push setting is no longer used)');
-  if (!usage) lines.push('  this hour: not reported (no router running)');
-  else {
-    const direct = usage.direct ? `, direct ${usage.direct.used} of ${usage.direct.limit}` : '';
-    const held = usage.held ? `, ${usage.held} event${usage.held === 1 ? '' : 's'} held` : '';
-    lines.push(`  this hour: wakes ${usage.wakes.used} of ${usage.wakes.limit} used${held}${direct}`);
-    const m = usage.market;
-    if (m && (m.held || m.checks)) {
-      const at = m.last_held_at === null ? '' : `, last at ${new Date(m.last_held_at).toISOString().slice(11, 16)} UTC`;
-      const checks = m.checks ? `, ${m.checks} owed check${m.checks === 1 ? '' : 's'}` : '';
-      lines.push(`  Market: ${m.held} update${m.held === 1 ? '' : 's'} held today (nothing owed)${at}${checks}`);
-    }
-  }
-  // UNI-1029: hand-edit only; shown with the program's resolved path
-  // (Bastion 10ebe17a 4) and today's counts (Keel 8709d953, Juniper f843e173 3).
-  if (s.record_decisions !== undefined) {
-    let on: string;
-    try {
-      on = recordDecisions(s.record_decisions) ? 'on' : 'off';
-    } catch (cause) {
-      on = `invalid (${cause instanceof Error ? cause.message : String(cause)})`;
-    }
-    lines.push(`  record_decisions = ${on}    [hand edit, restart] ids, kinds, lane and time only, in recordings/`);
-  }
-  if (s.wake_filter !== undefined) {
-    let filter: string;
-    try {
-      const f = wakeFilterSettings(s.wake_filter)!;
-      filter = `${f.argv[0]}, timeout ${f.timeoutMs / 1000} s, digest every ${f.digestMs / 60_000} min`;
-    } catch (cause) {
-      filter = `invalid (${cause instanceof Error ? cause.message : String(cause)})`;
-    }
-    lines.push(`  wake_filter = ${filter}    [hand edit, restart] mentions and DMs always wake`);
-    const f = usage?.filter;
-    if (f) {
-      lines.push(
-        `  filter today (${f.day} UTC): ${f.woke} woke, ${f.held} held for a digest, ${f.dropped} dropped, ${f.failed} woke because the filter failed; ${f.digest_held} held now`,
-      );
-      if (f.dropped_ids.length) lines.push(`  dropped today: ${f.dropped_ids.join(', ')}`);
-    }
-  }
   return lines.join('\n');
 }

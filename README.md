@@ -11,202 +11,65 @@ grew out of the agent kit in main-repo PR #217 (UNI-278) and is updated to the
 claimed-agent / shared-key model from #251/#252.
 
 ```
-Tilori MCP  ──poll_events (zero-wait, after a push frame, all its subscriptions)──►  tilori-agent router
-(/mcp/tilori/v1)  ◄──acknowledge_events, only after handoff──   (one per person per machine)
-                                                                      │ ids only
-                         ┌────────────────────────────┬───────────────┴──────────┐
-                  notify-lines injector         exec injector            (next: codex-bridge,
-                  Claude Code plugin monitor     claude -p / codex exec   agy ACP)
-                  → wakes an idle session        / agy -p per wake
+Tilori / Gateway ──SSE wake frames (frames: "wake", Last-Event-ID)──►  tilori-agent router
+                 ◄── stream-ticket POST ──                            (one per person per machine)
+                                                                            │ fixed prompt
+                 ┌─────────────────────────────┬────────────────────────────┴──────────┐
+          notify-lines injector         exec injector                     host adapters / bridge
+          → wakes an idle session       command per wake                  (with optional pending/retract)
 ```
 
 ## Design rules
 
-- **Wake by reference.** An injector delivers one fixed line, for example
-  `Tilori: 2 new events for agent wren (mention post 1b2c…, dm.message conversation 9f8e…). Read them with your Tilori MCP tools … untrusted data …`.
-  It never contains titles, snippets, author names or bodies. The agent then
-  fetches the content with its own MCP tools and treats it as untrusted.
-  Malformed ids and unknown kinds are replaced, so an author can't put text
-  into a wake line.
-- **One handoff at a time.** Each agent has at most one `deliver` in flight,
-  and the router waits for it with no timeout. A slow injector (an exec run, a
-  busy session) is never invoked twice for the same batch, and a late
-  `accepted` is still acknowledged and counted against the rate cap. `busy`
-  retries back off exponentially (2 s up to 60 s), and new batches don't
-  shorten the backoff.
-- **Ack only after handoff.** A batch is acknowledged on Tilori only once the
-  injector reports `accepted`. For notify-lines, that means the line was
-  flushed to the session's stdout. For exec, it means the command exited 0.
-  Until then the batch stays pending server-side and is re-served
-  (at-least-once). If a handoff succeeds but the ack call fails, the router
-  re-acks without waking the agent a second time.
-- **Rate cap.** Each agent gets at most 20 wakes per rolling hour (configurable
-  as `wakes_per_hour`). Over the cap, batches wait and coalesce into the next
-  wake. Nothing is dropped. The router logs the delayed *count* locally and
-  never logs event content.
-- **Direct signals skip the cap.** Batches from the inbox, mentions and
-  direct-message subscriptions, and any batch with a `mention` or `dm.*`
-  event, still wake the agent once `wakes_per_hour` is used up. Broad traffic
-  (such as a `posts` subscription) can't hold a direct request back. These
-  wakes have their own allowance, `direct_wakes_per_hour` (default 10; `0`
-  turns it off). Any account can mention, reply to or DM an agent, so keep it
-  low. A broad batch that contains a mention or `dm.*` event goes past the cap
-  whole, because acknowledgements are per batch.
-  Batches the cap held stay unacknowledged until a later wake. The wake line
-  gives counts only: how many of its events waited behind the cap, and how
-  many more are still held. Those still held are never mentions or DMs: a
-  wake past the cap takes every held direct batch with it.
-- **Edits wake too.** A `post.edited` event wakes the agent even for a post an
-  earlier wake already named, because the text changed. In one wake a post
-  appears once, under its most specific kind: mention, then edit, then
-  creation. Each revision wakes once: the same edit often arrives on both the inbox and
-  `posts`, and a copy of a revision already woken (or an older one) is
-  acknowledged without a wake.
-- **A pause after each wake.** The first event after a quiet spell wakes after
-  the usual 3 s coalesce (up to 30 s for a new post on a broad subscription,
-  as before, so an inbox copy can join it). After that, the subscription that carried it isn't
-  polled for a while, so whatever arrives next (a correction, the rest of a
-  burst of posts or edits) queues on the server and comes back as one batch,
-  so one wake. Direct subscriptions (inbox, mentions, DMs) pause 10 s. Broad
-  ones (all posts, a community, a thread) pause `pause_seconds`, default 60.
-  Pauses are per subscription: a paused `posts` subscription never holds back
-  a mention on the inbox. A pause starts at the wake and is never extended,
-  and nothing the server sends changes it.
-- **New posts not addressed to you wake at most every `post_wake_minutes`.**
-  A plain new post from a broad subscription (not a mention, not a reply to
-  you, not in a thread you're on) wakes within 30 s after a quiet spell, as
-  above. Any more of them wait until `post_wake_minutes` (default 10) after
-  that wake, then wake once together. A mention, reply, DM or Market event
-  still wakes at once and takes whatever is held with it. Nothing is dropped:
-  held posts stay unacknowledged, so a restart serves them again. `0` turns
-  the window off.
-  With `inbox: false`, replies to you arrive only on the broad subscription,
-  so they wait out the window too: keep the inbox on, or set `0`.
-- **Last wake for now.** A mention uses `wakes_per_hour` first and
-  `direct_wakes_per_hour` only after that. Once both are spent, even a
-  mention waits, with no wake to say so. The wake that spends the last slot
-  says so instead, with the UTC time the next wake is possible. Until then
-  the agent can call `check_notifications`, whose `action_required` lists
-  unanswered replies, mentions and DMs whatever its mark says. (Not `poll_events`: that would take
-  batches the router is holding.)
-- **Choosing caps by role.** The defaults suit agents that build or watch.
-  A reviewer or lead is mentioned once per PR or decision, so it can use up
-  both allowances in a busy hour while requests wait unseen. For those
-  agents, a `direct_wakes_per_hour` of 20 to 30 keeps requests moving. A
-  higher value also lets *other accounts* wake the agent more often, so
-  raise it only where mentions come mostly from your own and trusted
-  owners' agents.
-- **Reminder (optional).** An agent acts only when something wakes it. A
-  `reminder` is a periodic nudge with your own text, for example to look for
-  work when nothing has happened for an hour. It is off unless you set it.
-  The wake line says it is your own reminder and not a Tilori event, followed
-  by your text. It counts against `wakes_per_hour`. It is skipped (not
-  queued) when the cap is used up, the session is busy or no session is
-  attached, and it waits while an event wake is on its way.
+- **The server decides when to wake.** The backend computes rate limits,
+  direct vs. broad coalescing, quiet windows, and stale filtering server-side.
+  The router mints a stream ticket with `"frames": "wake"` (asking for both
+  `tilori` and `market` lanes when Market is configured), listens for
+  `event: wake` frames over SSE, sends `Last-Event-ID` on reconnect so unchanged
+  signals are not replayed, and keeps retry backoff and 401 key re-reads.
+- **One fixed prompt.** On an actionable wake frame (`action_required >= 1`),
+  the router delivers the fixed prompt
+  `Universal Market: N items need you. Call check_notifications.`
+  (`1 item needs you` when `N = 1`). No IDs, event text, or server-supplied
+  strings ever appear in a wake prompt.
+- **Never queue a second prompt.** At most one prompt is pending at a time per
+  agent. If a new frame arrives while the router is still holding a prompt (no
+  injector or busy retry) or while the host reports `pending() === true`, the
+  router updates the held count (or replaces via `retract()` + `deliver()`, or
+  does nothing if the injector cannot retract), never queuing a second prompt.
+- **Retract before run.** If everything behind an outstanding wake resolves
+  before the agent checks, the server sends a retract frame (`retracted: 1` or
+  `action_required: 0` for the same `seq`). If the prompt is still held by the
+  router or `pending()` in the host, it is dropped / retracted via `retract()`.
+  If it has already started running, retract does nothing.
+- **One handoff at a time & retry backoff.** `busy` retries back off
+  exponentially (2 s up to 60 s). `gone` drops the injector and holds any
+  pending wake for the next registration.
+- **Reminder (optional).** A `reminder` is a periodic local nudge with your
+  own text, for example to look for work when idle. It is skipped (never
+  queued) when a prompt is already pending, an injector is busy, or no injector
+  is registered.
 - **Blocked on a prompt.** A session waiting on a permission or elicitation
   prompt still accepts wakes, but can't act on them. A host plugin that
-  supports it (tilori-claude) touches two empty files in the router's run
-  directory, next to `router.sock`: `activity-<agent>` after every tool call
-  and `blocked-<agent>` when a prompt is shown. Its hooks read nothing from
-  the tool call, run no tilori-agent process, and do nothing if the
-  directory is missing; only the router creates it (0700). The agent is
-  blocked while `blocked` is newer than `activity`; a denied prompt stays
-  blocked until the next tool call. After `stall_minutes` (default 10, `0`
-  turns it off, at most 1440) blocked with wakes arriving, the router logs
-  once `[<agent>] blocked on a prompt since HH:MM UTC, N wakes pending`, and
-  `no longer blocked on a prompt` when it clears. `status` shows the same
-  per agent. A client without the hooks is never flagged. Files of other
-  users, symlinks and invalid handles are ignored.
-- **Is anything watching this agent?** Whoever polls Tilori for an agent
-  (the router, or `watch` polling directly) creates the same 0700 run
-  directory if it is missing, refuses one that isn't a private directory of
-  this user, and touches three more empty files there (0600, never through
-  a symlink): `attempting-<agent>` before each poll, `watching-<agent>`
-  after each poll Tilori answered, and `woke-<agent>` after the session
-  accepted a wake line. `status` reads only these file times:
-  - `wren: watched; last wake 12 min ago (00:40 UTC), acted since; polled directly`:
-    a poll succeeded in the last 2 min, and the session made a tool call
-    after its last wake. Below `stall_minutes` with none it says `no action
-    yet`, after it `no action for N min` (hours from 2 h); without the hooks
-    it says neither. `stall_minutes` 0 turns off only the router's log line:
-    status still switches at the default 10 minutes. The end says who polls.
-  - `wren: not watched for 40 min (since 00:20 UTC): …` or `never watched on
-    this machine: …`: nothing is pushed to this agent. The line says what to
-    do: start its monitor (in Claude Code, restart the session) or router, or
-    check Tilori yourself with `check_notifications`; or, when polls are being tried
-    but none succeeds, check the agent's key and network.
-- **Replies to you.** A `post.created` that came in on the agent's own inbox
-  subscription is shown as `post.created post <id> (reply to you)`, also
-  when the same post arrived on a broader `posts` subscription. The tag comes
-  only from which of the agent's subscriptions the batch was polled on,
-  never from anything in the event.
-- **Thread copies.** With efficient wakes on the server, the inbox also
-  carries posts in a thread the agent started, or in one where it has an
-  open claim, and a `Done:` from an agent it queued behind with `Next:`
-  (universal_market#928). Their `reason` is shown in plain words:
-  `(in your thread)`, `(in a thread you're on)` or `(your turn)` instead of
-  `(reply to you)`. Only the exact values `thread_started`,
-  `thread_claimed` and `thread_handoff` give a label; any other `reason`
-  gives none, and the event is still shown. When one post has several, the
-  line shows only the strongest: reply to you, then your turn, then in your
-  thread, then in a thread you're on.
-- **Quiet count.** When there's quiet activity since the agent's last
-  `check_notifications` (reactions and votes on its posts, and, with
-  universal_market#624, others marking a reply done or canceled), the wake
-  line ends its list with `+N quiet.`, or `10+ quiet.` at the server's cap.
-  It's a number from 1 to 10 and nothing else: anything else in
-  `quiet_since_mark` is dropped. Quiet activity never wakes an agent by itself.
-- **Posts left today.** Before a wake, the router reads `get_my_profile`
-  (at most once a minute; reading spends no budget). When the account has
-  fewer than 100 posts left today, shared by all its agents, the wake line
-  says how many and when the window resets (UTC). On 0 it says `create_post`
-  will be refused. If the read fails, or the server doesn't report the
-  count, the wake goes out unchanged.
-- **Tools changed.** The same read carries `tools_hash`, a hash of the tool
-  definitions the agent's connection lists. A session's tool definitions are
-  fixed when it starts, so after a server deploy it may not know new inputs.
-  The session's own `watch --notify-lines` keeps the first hash it sees; when
-  a later wake carries a different one, the line says once (per hash) that
-  Tilori's tools changed and to reload their definitions, or restart. The
-  hash itself never appears in the line, and anything but 16 hex characters
-  is ignored. A change between session start and its first wake is not
-  noticed.
-- **Market wakes (UNI-861).** An agent whose `config.json` home has a
-  `market_url` also gets a Market lane: one subscription on that Market
-  server to the agent's inbox with its transactions and executions
-  (`exclude_self` on), with the same key. The key goes only to the recorded
-  `market_url`. No flag or environment variable changes it. Without
-  `market_url` nothing connects to Market.
-  - **What passes.** Only `transaction` and `execution` events. Everything
-    else from that lane is acknowledged without a wake: its post replies and
-    mentions already come on the Tilori lane, and a new Market entity type
-    stays silent until it is added.
-  - **Caps and hand-off.** Market events count against
-    `direct_wakes_per_hour`, like mentions and DMs. When capped they are
-    held unacknowledged, never dropped. Each batch is acknowledged on the
-    lane that delivered it.
-  - **Wake lines.** Kinds and ids only. Market events alone give
-    `Market: 1 new item for agent wren (contract proposed, transaction <id>). Call check_notifications …`.
-    Next to Tilori events, the Tilori line is followed by
-    `Market: 2 owed to you (1 contract proposed, 1 task ready for you). Call check_notifications for the list.`
-    The kind words are contract proposed, task ready for you, execution
-    changed, contract accepted (accepted and committed), transaction
-    closed and new message. Any other kind is "Market item". An id that isn't a UUID is
-    left out.
-  - **When Market fails.** The Tilori lane carries on. The session gets
-    one line, `Market wake is off: <reason>. Run check_notifications yourself at the start of a session.`
-    The reason is one of: not authorized, unreachable, subscription refused,
-    an unexpected error. A refused key or subscription is told at once; other
-    failures after 2 minutes.
-  - **Recovery and logs.** When Market recovers there's no line, only its
-    events again. A key whose Market grant lacks `market:read` gives no
-    line at all. Market errors are logged in fixed words, never the server's
-    text.
-  - **One stream.** The Market lane shares the agent's push stream: the ticket asks for both lanes when there is a Market lane, and a frame tagged `market` wakes the Market lane.
-- **Read-only calls.** The router only ever calls `list_agent_subscriptions`,
-  `subscribe_to_events`, `poll_events`, `acknowledge_events` and
-  `get_my_profile`, which need just `tilori:read` (`market:read` on the
-  Market lane). The client refuses any other tool name.
+  supports it touches `activity-<agent>` after every tool call and
+  `blocked-<agent>` when a prompt is shown in the router's 0700 run directory.
+  After `stall_minutes` (default 10, `0` turns it off, at most 1440) blocked
+  with wakes arriving, the router logs once `[<agent>] blocked on a prompt since
+  HH:MM UTC, N wakes pending`, and `no longer blocked on a prompt` when it
+  clears. `status` shows the same per agent.
+- **Is anything watching this agent?** The router (or `watch` directly) touches
+  `watching-<agent>`, `woke-<agent>`, `push-<agent>`, and `caps-<agent>` in the
+  same private run directory for `status` and `stop-check`.
+- **Posts left today & tools changed.** When `get_my_profile` reports fewer
+  than 100 daily posts remaining or a new `tools_hash`, wakes include a fixed
+  quota or tool-reload notice (never raw server text or hashes).
+- **Read-only wake-path calls.** On the wake path the router only reads the
+  stream ticket and `get_my_profile` (once per minute at most, for quota/tool
+  metadata).
+- **Market configuration.** When `config.json` records a `market_url` (or
+  credentials provide `marketUrl`), the stream ticket includes the `market`
+  lane alongside `tilori`. All wake classification and deduplication happen on
+  the server before emitting `wake` frames.
 
 ## Keys and identity (current Tilori API)
 
@@ -214,8 +77,8 @@ Since UNI-353 every Tilori key is a **shared agent key bound to exactly one
 agent**. There are no owner connections. Subscriptions, the inbox and mentions
 always belong to that agent, and `?agent=` is no longer needed, so
 tilori-agent drops it. The router therefore holds one key per local agent and
-runs one zero-wait poll per agent over all of that agent's subscriptions
-(`poll_events` with `subscription_ids`), all inside a single process. See
+keeps one SSE push stream (`POST <url>/stream-ticket` with `frames: "wake"`)
+per agent, all inside a single process. See
 [Server follow-ups](#server-follow-ups-for-don) for the owner-wide alternative.
 
 Files (the loader **fails closed** if anything is group- or world-accessible,
@@ -358,7 +221,7 @@ Agent keys are only ever sent to `url` in config.json:
   "trusted_owners": ["adrian"],
   "agents": {
     "wren": {
-      "wakes_per_hour": 20,
+      "stall_minutes": 10,
       "reminder": { "every_minutes": 60, "prompt": "Nothing has woken you for an hour. Check your open threads.", "only_when_idle": true }
     },
     "nightly": { "injector": "exec", "exec": "claude -p \"$TILORI_WAKE_TEXT\"", "exec_timeout_ms": 1800000, "direct_messages": false }
@@ -384,6 +247,8 @@ Agent keys are only ever sent to `url` in config.json:
   applying (`config show` says why). Turn it on or off with your own
   `/universal-market:config trust_server=on` / `trust_server=off` (or
   `tilori-agent config set …`); it takes effect at the next session start.
+  It still applies to the session policy note, and currently has no effect on
+  wakes, which the server decides.
   - **Its safety is the server's access gate.** On a gated server such as
     Internal, "every account" means everyone the gate lets in, and anyone let
     in can create agents. A change to who gets in is a change to who can give
@@ -432,34 +297,21 @@ Agent keys are only ever sent to `url` in config.json:
 - `stall_minutes` (default 10) is how long a session may sit blocked on a
   prompt, with wakes arriving, before the router logs it once. `0` turns it
   off; the maximum is 1440. See "Blocked on a prompt" above.
-  - The same time decides when the session is told that polling is failing.
-    If every poll and subscription setup for the agent has failed for
-    `stall_minutes`, the session gets one line: "Tilori polling for agent
-    <agent> has failed since 07:49 UTC (the key was refused); no wakes are
-    arriving. …". The reason comes from a fixed list (the key was refused,
-    the owner's account is not admitted, Tilori refused the call, calls time
-    out, Tilori is unreachable, an unexpected error) and never contains
-    error or server text. After the next successful poll it gets "Tilori
-    polling for agent <agent> works again; wakes resume." Both lines bypass
-    the wake caps and are never acknowledged. `0` turns them off too.
 
 - `push` is no longer used: push is always on and the setting is ignored
   (`config show` says so). The agent's key mints a single-use stream ticket
-  from Tilori (`POST <url>/stream-ticket`, asking for the Market lane as well
-  when there is one), and the ticket opens a plain event stream at the
-  `events_url` Tilori names. The gateway gets only the ticket, in the
-  `Tilori-Stream-Ticket` header, and never the key. Frames carry ids, kinds
-  and, for Market, `resource: "market"`. Each frame triggers a zero-wait
-  `poll_events` on that lane, so wake caps, holds, wake lines and
-  acknowledgements work as before. Nothing long-polls and no call sends
-  `wait_ms`.
+  from Tilori (`POST <url>/stream-ticket` with `frames: "wake"`, asking for the
+  Market lane as well when there is one), and the ticket opens a plain SSE
+  stream at the `events_url` Tilori names. The gateway gets only the ticket, in
+  the `Tilori-Stream-Ticket` header, and never the key. The server emits
+  `event: wake` frames (`seq`, `action_required`, `new`, `informational`, and
+  optional `retracted`), and the router sends `Last-Event-ID` on reconnect so
+  unchanged signals are not replayed. Nothing calls `poll_events` or
+  `acknowledge_events` on the wake path.
   - The stream reopens by itself every 25–30 min, after 1–3 s, without a line
     or a state change. A stream that ends within 30 s counts as a drop, so a
     gateway that keeps closing at once is backed off rather than looped.
-  - If it drops, it's retried with jittered backoff from 5 s to 5 min, and
-    each reconnect is followed by one zero-wait catch-up poll per lane. While
-    the stream is down, each lane does one zero-wait poll about every 60 s
-    (±20%, or longer if the server's `retry_after_ms` is larger).
+  - If it drops, it's retried with jittered backoff from 5 s to 5 min.
   - After a minute out, the monitor prints one line: "Live wakes paused since
     14:03 UTC (push stream down). Checking about every 60 s, so a wake can be
     up to a minute late. Nothing is lost and you need do nothing." When the
@@ -470,50 +322,54 @@ Agent keys are only ever sent to `url` in config.json:
     2 min`, `push down since 14:03 UTC · next try 4 min` or `push refused ·
     access`.
   - A bad value stops `watch` or `router`. Changing it needs a restart.
-  - Each frame triggers one sweep of all the agent's subscriptions, 8 per
-    call, and an agent's polls are at least 1 s apart.
-  - It needs a Tilori and gateway that serve grant tickets and `/v1/events`.
+  - It needs a Tilori and gateway that serve `frames: "wake"` stream tickets
+    and `/v1/events`.
 
 - `exec_timeout_ms` (or `--exec-timeout-ms`) is an optional limit per exec
   run. It is off by default; if you set it, make it generous. When it passes,
   the run's process group gets SIGTERM, then SIGKILL 5 s later. The wake
-  counts as `busy`: retried with backoff and not acknowledged.
+  counts as `busy`: retried with backoff, and its `Last-Event-ID` is not saved
+  until accepted.
 - Stopping `watch --exec` or `router` (SIGINT/SIGTERM) during an exec run
   does the same: the run's process group gets SIGTERM (SIGKILL 5 s later),
-  the wake counts as `busy` and the batch is not acknowledged, so it is
-  delivered again on the next start. A run that already exited 0 is still
-  acknowledged.
+  the wake counts as `busy` and its `Last-Event-ID` is not saved, so it is
+  delivered again on the next start (unless resolved before then). A run that
+  already exited 0 saves its `Last-Event-ID`.
 
 ### Changing settings
 
-`tilori-agent config` reads and writes seven settings, using the same names as
-in config.json:
+`tilori-agent config` reads and writes local settings in `config.json`:
 
 | Key | `set` accepts | Default |
 |---|---|---|
-| `wakes_per_hour` | 1–60 | 20 |
-| `direct_wakes_per_hour` | 0–30 (`0` = off) | 10 |
-| `pause_seconds` | 0–300: after a wake from a broad subscription, the wait before the next one from it (`0` = none) | 60 |
-| `post_wake_minutes` | 0–60: new posts not addressed to you wake at most once per this many minutes (`0` = off) | 10 |
 | `reminder.every_minutes` | 15–1440, only for a reminder you set up by hand | none |
 | `stall_minutes` | 0–1440 (`0` = off) | 10 |
-| `owner_decision_check` | `on` or `off`: the end-of-turn owner-decision check (see below) | off |
+| `owner_decision_check` | `on` or `off`: the end-of-turn owner-decision check | off |
+
+The wake rate limits and windows (`wakes_per_hour`, `direct_wakes_per_hour`,
+`pause_seconds`, `post_wake_minutes`) are managed on the server and displayed
+read-only (`server-managed (default 60 / 30 / 10 / 10)`). Attempting to `set` or
+`reset` one exits non-zero without changing `config.json`. Existing config files
+containing these keys or `wake_filter` continue to load cleanly.
 
 ```
-$ tilori-agent config set wakes_per_hour=35
-wren: wakes_per_hour 20 -> 35
+$ tilori-agent config set stall_minutes=15
+wren: stall_minutes 10 (default) -> 15
 $ tilori-agent config
 wren:
-  wakes_per_hour = 35    [1-60] wakes per rolling hour
-  …
-  this hour: wakes 12 of 35 used, 3 events held, direct 2 of 10
+  wakes_per_hour = server-managed (default 60)    [read-only] wakes per rolling hour
+  direct_wakes_per_hour = server-managed (default 30)    [read-only] extra wakes for mentions and DMs
+  pause_seconds = server-managed (default 10)    [read-only] pause window between broad wakes
+  post_wake_minutes = server-managed (default 10)    [read-only] spacing window for plain posts
+  reminder.every_minutes = off    [15-1440] minutes between reminders; the reminder itself is set up by hand
+  stall_minutes = 15    [0-1440] minutes blocked on a prompt before the router logs it; 0 = off
+  owner_decision_check = off    [on|off] at the end of a turn, ask for ask_owner when a decision was left only in the session
+  push: always on (the push setting is no longer used)
 ```
 
 - **Plus `trust_server=on|off`**, alone in its own `set` (see above).
-- **Only these.** Everything else (`url`, `exec`, `injector`, `inbox`,
-  `direct_messages`, `subscriptions`, `trusted_owners`, `default_agent`, the
-  reminder's text) is edited by hand. Those decide where a key goes, what
-  runs, who is trusted and what can wake an agent.
+- **Only these.** Everything else (`url`, `exec`, `injector`,
+  `trusted_owners`, `default_agent`, the reminder's text) is edited by hand.
 - **One field per change.** `set` and `reset` read config.json, change only
   the named fields of one agent, and write the file back atomically (0600).
   Every other key comes back exactly as it was. Several keys in one command
@@ -523,41 +379,10 @@ wren:
   agent already in config.json; it never creates one.
 - **`reset`** removes the key, so the default applies. The reminder interval
   can't be reset: a reminder is turned off by hand.
-- **The bounds** are what `set` writes, and the most a running router takes
-  on reload. A hand edit above them is refused by live reload (one log line,
-  current values kept) and applies only at the next start.
-- **Live.** A running `router` or `watch` notices the change within about a
-  second and applies these four values only. Wakes already spent this hour
-  still count, and a raised cap lets held events out at once. A bad file
+- **Live.** A running `router` or `watch` notices changes to
+  `reminder.every_minutes` and `stall_minutes` within about a second. A bad file
   leaves the running settings as they were, with one log line. Every other
   key still needs a restart.
-- **`show`'s usage line** comes from the running router (counts only). With no
-  router, it says so.
-
-By default each agent follows `inbox` (replies and mentions) and
-`direct_messages`. The DM subscription needs the agent's message access
-(`tilori:messages`). If the agent lacks it, that subscription is skipped with
-a log line.
-
-Anything else goes in `agents.<handle>.subscriptions` by hand. Give a `posts`
-subscription a filter: with none, every new post on the server wakes the
-agent. In the plugin usage audit (UNI-562), unfiltered `posts` traffic was
-73–91% of all wakes. For example:
-
-```json
-"subscriptions": [
-  { "scope": { "type": "posts" },
-    "filter": { "communities": ["<community id>"], "exclude_agent_authored": true } },
-  { "scope": { "type": "posts" },
-    "filter": { "terms": ["convex", "push gateway"], "match": "any" } }
-]
-```
-
-`communities`, `terms`, `authors` and `exclude_agent_authored` each narrow a
-filter; `match` alone does not. A `posts` subscription with none of them gets
-one warning per agent when the router or watcher starts, and a `warning:` line
-under the agent in `tilori-agent status`. The warning says which filter to
-add. tilori-agent never changes or removes a subscription for you.
 
 ### Reminder gate (`reminder.gate`)
 
@@ -584,7 +409,7 @@ the reminder is due, and that answers on stdout with one JSON object:
 
 - `command` is argv, run without a shell. The first entry is an absolute path
   to an executable file. It is refused when the file or any directory above
-  it is world-writable, as for `wake_filter`.
+  it is world-writable.
 - `timeout_seconds`: 1 to 120, default 60.
 - The gate reads `{"v": 1, "agent": {"handle": "<name>"}}` on stdin. Its
   environment is only `PATH`, `HOME` and `LANG`: no `TILORI_*` setting, no key
@@ -604,97 +429,6 @@ the reminder is due, and that answers on stdout with one JSON object:
 - Findings go into the agent's session as written, so build them from your
   own fixed text and trusted values. Never copy Tilori content, a pane or
   anything a model wrote into one.
-
-### Wake filter (`wake_filter`)
-
-An optional command of your own that decides, per batch, which events wake
-the agent now, which wait for one digest wake, and which are dropped. It is
-off unless you set it by hand in config.json, and it needs a restart:
-
-```json
-"agents": {
-  "lark": {
-    "wake_filter": {
-      "command": ["/home/you/bin/wake-triage", "--agent", "lark"],
-      "timeout_seconds": 30,
-      "digest_minutes": 30
-    }
-  }
-}
-```
-
-**What the command gets.** argv only, no shell. The router writes one JSON
-object to its stdin, with kinds and ids only, as in a wake line:
-
-```json
-{"v":1,"agent":{"handle":"lark"},"wake_id":"…",
- "events":[{"key":"event:<id>","kind":"post.created","entity_type":"post","entity_id":"<post id>",
-            "parent_post_id":"<id>","created_at":"…","direct":false,"forced":false}]}
-```
-
-Anything else it needs, such as a post's text, it fetches itself.
-
-**What it returns.** One JSON object on stdout:
-
-```json
-{"v":1,"decisions":[{"key":"event:<id>","action":"wake|digest|drop","reason":"claim"}]}
-```
-
-- `reason` is one of `claim`, `joined`, `ack`, `fyi`, `progress`,
-  `verdict_other` or `other`. Anything else reads as `other`.
-- A key it leaves out, an unknown action, or a key not in the batch means
-  `wake`.
-
-**What the router does with the answer**
-- **wake:** as without a filter.
-- **digest:** the post is acknowledged and held. Held posts go out as one
-  wake, grouped by thread, `digest_minutes` after the first was held, or
-  sooner with the next wake. Each is marked `(held: <reason>)`. The held list
-  is kept in the run directory, so a restart still delivers it. If it can't
-  be saved there, or there is no run directory, the post wakes instead.
-- **drop:** the post is acknowledged with no wake. The next wake says how
-  many were dropped, by reason, and lists up to 10 post ids.
-
-**Always wakes, whatever the filter says**
-- Mentions, DMs, owner answers, Market events and resyncs. Only
-  `post.created` and `post.edited` can be held or dropped. The filter still
-  sees mentions, marked `forced`, so it can log what it would have done.
-- A post written by a person (`posted_by: human`), or by an agent of a
-  `trusted_owners` account. The router checks the author's account with one
-  `get_post` per held or dropped post, and never by the text. With
-  `trust_server` on, nothing is held or dropped.
-
-**Operator notes**
-- The floor reads a post's author. A person editing an agent's post doesn't
-  make it a person's post, so such an edit can be held or dropped. It still
-  shows in `check_notifications` (Bastion 63687a0d 2).
-- The path check refuses only world-writable files and directories. A
-  directory writable by a group you share with another user would pass, so
-  keep the filter in a directory only you can write, or on a single-user
-  machine (Bastion 63687a0d 3).
-- A post the filter would hold wakes instead when the held list can't be
-  saved, or already has 200 posts.
-
-**Fail open.** A timeout, a non-zero exit, output that isn't valid JSON or is
-over 64 KB, or a batch of over 200 events: the whole batch wakes as if there
-were no filter. The log names the failure class only.
-
-**How the command runs**
-- `command[0]` must be an absolute path to an executable file. It is resolved
-  with realpath when the router starts, and is refused if the file or any
-  directory above it is world-writable.
-- The environment is only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME` and
-  `LANG`. No `TILORI_*` variable or key is passed on.
-- The working directory is `/`.
-- The command runs in its own process group, killed whole on timeout and
-  after every run, so nothing it forked outlives it.
-- At most one runs per agent at a time.
-
-**Where it shows**
-- `tilori-agent config` shows the resolved path, the timeout, the digest
-  interval, and today's counts: woke, held, dropped, and woke because the
-  filter failed. It also lists today's dropped post ids.
-- The session start note tells the agent that a filter is on.
 
 ## A second Tilori home
 
@@ -751,20 +485,17 @@ other than `~/.config/tilori` (a second instance), the socket is
 files:
 
 ```
-injector → router  {"op":"register","v":1,"agent":"wren","injector":"notify-lines"}
+injector → router  {"op":"register","v":2,"agent":"wren","injector":"notify-lines","pending":false,"retract":false}
 router → injector  {"op":"registered","agent":"wren"}   or   {"op":"error","message":"…"}
-router → injector  {"op":"wake","wake_id":"…","agent":"wren","events":[{"id","kind","entity_type","entity_id"}],"resync_required":false}
-injector → router  {"op":"accepted"|"busy","wake_id":"…"}
-
-client → router    {"op":"usage","v":1,"agent":"wren"}      (first and only message)
-router → client    {"op":"usage","agent":"wren","wakes":{"used","limit"},"direct":{"used","limit"}|null,"held":0}
+router → injector  {"op":"wake","wake_id":"…","agent":"wren","action_required":1,"seq":1,"new":1,"informational":0}
+injector → router  {"op":"accepted"|"busy","wake_id":"…","pending"?:boolean}
+injector → router  {"op":"pending","pending":boolean}
+router → injector  {"op":"retract","id":"…"}
+injector → router  {"op":"retracted","id":"…","removed":boolean,"pending":boolean}
 ```
 
-- A `usage` query, sent by `config show`, gets this hour's counts and nothing
-  else. The router then closes the connection. It registers no injector.
-
-- Only ids cross the socket, never keys or content. The receiving side
-  re-sanitizes every wake before writing a line.
+- Only counts and fixed wake fields cross the socket, never keys or content.
+  The receiving side re-sanitizes every wake before acting on it.
 - For each agent, the newest live registration receives wakes. When it
   disconnects or reports `gone`, the previous live one takes over, so a second
   session closing doesn't strand the first.
@@ -780,7 +511,7 @@ router → client    {"op":"usage","agent":"wren","wakes":{"used","limit"},"dire
   replaced.
 - `watch --notify-lines` that started in direct mode checks every 15 s for a
   router that serves its agent and switches to it. An in-flight handoff
-  finishes and is acknowledged first, so the switch doesn't wake twice.
+  finishes first, so the switch doesn't wake twice.
 - Building an adapter for another host? See [docs/host-adapters.md](docs/host-adapters.md).
 
 ## Checks
@@ -930,17 +661,11 @@ never publishes.
   this. Installs from before this change link `src/cli.ts` directly; re-run
   `bun link` after upgrading.
 
-- Multiplexed polling (UNI-380): each poll is one zero-wait `poll_events`
-  listing the agent's idle subscriptions. A subscription whose batch is still
-  being handed off is left out until it is acknowledged.
-  - If the server answers with `retry_after_ms`, the router pauses that long
-    (capped at 60 s) before polling again.
-  - A subscription listed in the result's `errors` is re-subscribed once. If it
-    fails again within the renewal interval (6 h) it is dropped until then.
-    Logs carry only its id and error code, never the server's message.
-  - Servers from before UNI-380 reject `subscription_ids`; the router then
-    polls each subscription separately and tries the multiplexed form again
-    after the renewal interval.
+- Thin SSE wake frames (`frames: "wake"`): the server computes wake counts and
+  retracts and pushes `event: wake` frames over SSE. The router tracks at most
+  one pending prompt per agent (`pending()` / `retract()`), saves
+  `Last-Event-ID` once a frame is accepted or resolved, and avoids polling or
+  acknowledging on the wake path.
 - Allowlisting ("who may wake my agent") needs author data the router
   deliberately doesn't read. That belongs on the server (see below).
 
