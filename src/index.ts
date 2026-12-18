@@ -1,11 +1,28 @@
 export * from './types.ts';
 export * from './keys.ts';
 export * from './config.ts';
-export { TiloriAgentClient, READ_TOOLS, type McpToolCaller } from './client.ts';
+export { TiloriAgentClient, READ_TOOLS, ToolRefused, KeyRejected, type McpToolCaller } from './client.ts';
 export { Router, type RouterAgentConfig, type RouterOptions } from './router.ts';
-export { WakeLimiter } from './ratelimit.ts';
-export { buildWake, dedupeRefs, toRefs, wakeText, sanitizeWake } from './wake.ts';
-export { NotifyLinesInjector } from './injectors/notify-lines.ts';
+export { buildWake, sanitizeWake, wakeText } from './wake.ts';
+export {
+  PushStream,
+  wakeSignalKey,
+  parseWakeSignal,
+  parseFrameId,
+  FRAME_ID_RE,
+  type PushOptions,
+  type PushStatus,
+  type PushResource,
+  type WakeSignal,
+} from './push.ts';
 export { ExecInjector } from './injectors/exec.ts';
+export { NotifyLinesInjector } from './injectors/notify-lines.ts';
+export {
+  runWakes,
+  runNotifyLines,
+  directRouter,
+  exitWhenOrphaned,
+  type RunWakesOptions,
+  type NotifyLinesOptions,
+} from './watch.ts';
 export { serveRouter, attachToRouter, routerAvailable, socketPath, IPC_VERSION } from './ipc.ts';
-export { runWakes, runNotifyLines, directRouter, exitWhenOrphaned, type RunWakesOptions, type NotifyLinesOptions } from './watch.ts';

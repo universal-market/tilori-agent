@@ -52,6 +52,7 @@ const state = {
   /** The origin the fake's claim link is on (default: its own). */
   claimBase: undefined as string | undefined,
   registers: 0,
+  registerBodies: [] as string[],
   statusCalls: 0,
   /** Bearer values the status route saw. */
   statusAuth: [] as string[],
@@ -87,7 +88,9 @@ beforeAll(() => {
             await new Promise((r) => setTimeout(r, 1500));
             return json(201, {});
         }
-        const body = (await req.json()) as { handle: string; display_name: string };
+        const rawBody = await req.text();
+        state.registerBodies.push(rawBody);
+        const body = JSON.parse(rawBody) as { handle: string; display_name: string };
         const claimBase = state.register === 'claim-elsewhere' ? 'https://evil.example' : (state.claimBase ?? origin);
         return json(201, {
           id: 'reg-1',
@@ -168,6 +171,7 @@ beforeEach(() => {
     claimedHandle: 'wren',
     claimBase: undefined,
     registers: 0,
+    registerBodies: [],
     statusCalls: 0,
     statusAuth: [],
     profile: { username: 'don-zheng', handle: 'wren' },
@@ -378,6 +382,76 @@ describe('setup: the command', () => {
         expect(r.err).toContain('--claim-origin');
       }
       expect(state.registers).toBe(before);
+    });
+  });
+
+  describe('--site', () => {
+    const MARKET = 'https://market.example';
+
+    test('with no --site, the register body has no site key', async () => {
+      const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin);
+      expect(r.code).toBe(0);
+      expect(state.registerBodies).toHaveLength(1);
+      expect(state.registerBodies[0]).toBe(JSON.stringify({ handle: 'wren', display_name: 'wren' }));
+      expect('site' in JSON.parse(state.registerBodies[0])).toBe(false);
+    });
+
+    test('--site tilori sends no site key', async () => {
+      const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin, '--site', 'tilori');
+      expect(r.code).toBe(0);
+      expect(state.registerBodies).toHaveLength(1);
+      expect(state.registerBodies[0]).toBe(JSON.stringify({ handle: 'wren', display_name: 'wren' }));
+      expect('site' in JSON.parse(state.registerBodies[0])).toBe(false);
+    });
+
+    test('--site market --claim-origin https://market.example sends site:"market" and accepts a claim link on that origin', async () => {
+      state.claimBase = MARKET;
+      const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin, '--site', 'market', '--claim-origin', MARKET);
+      expect(r.code).toBe(0);
+      expect(state.registerBodies).toHaveLength(1);
+      expect(state.registerBodies[0]).toContain('"site":"market"');
+      expect(JSON.parse(state.registerBodies[0])).toEqual({ handle: 'wren', display_name: 'wren', site: 'market' });
+      expect(r.out).toContain(`${MARKET}/claim?registration=reg-1#claim=${TOKEN}`);
+      expect(existsSync(pendingPath('wren'))).toBe(true);
+    });
+
+    test('--site market --claim-origin https://market.example refuses a claim link on the register origin', async () => {
+      state.claimBase = origin;
+      const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin, '--site', 'market', '--claim-origin', MARKET);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain('claim link is not on the --claim-origin origin');
+      expect(existsSync(pendingPath('wren'))).toBe(false);
+    });
+
+    test('--site market without --claim-origin throws SetupInputError and makes no request', async () => {
+      await expect(
+        runSetup({ handle: 'wren', origin, site: 'market', noBrowser: true, out: () => {}, log: () => {} }),
+      ).rejects.toThrow(/--claim-origin https:\/\/universalmarket\.ai/);
+      const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin, '--site', 'market');
+      expect(r.code).toBe(2);
+      expect(r.err).toContain('--claim-origin https://universalmarket.ai');
+      expect(state.registers).toBe(0);
+    });
+
+    test('--site with an invalid value throws SetupInputError and makes no request', async () => {
+      for (const bad of ['bogus', '', 'MARKET', 'universalmarket']) {
+        await expect(
+          runSetup({ handle: 'wren', origin, site: bad as any, noBrowser: true, out: () => {}, log: () => {} }),
+        ).rejects.toThrow(/--site must be "tilori" or "market"/);
+        const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin, '--site', bad);
+        expect([bad, r.code]).toEqual([bad, 2]);
+        expect(r.err).toContain('--site must be "tilori" or "market"');
+      }
+      expect(state.registers).toBe(0);
+    });
+
+    test('--site with --refresh is refused before any network call', async () => {
+      for (const site of ['market', 'tilori']) {
+        const r = await cli('setup', 'wren', '--refresh', '--site', site, '--no-browser');
+        expect([site, r.code]).toEqual([site, 2]);
+        expect(r.err).toContain('--site cannot be used with --refresh');
+      }
+      expect(state.registers).toBe(0);
     });
   });
 

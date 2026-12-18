@@ -7,28 +7,51 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { ACCESS_HINT, KeyRejected, MAX_RETRY_AFTER_MS, TiloriAgentClient, ToolRefused, URL_SHAPE } from '../src/client.ts';
-import { failReason } from '../src/router.ts';
 import { desiredSubscriptions, loadConfig, saveConfig } from '../src/config.ts';
 import { writeKey } from '../src/keys.ts';
-import { FakeTilori, mention, until } from './fake-tilori.ts';
+import { FakeTilori, until } from './fake-tilori.ts';
 import { allowHome } from './allow-home.ts';
 
 const KEY = 'mcp_sk_transport_test_key_0123456789';
 const fake = new FakeTilori();
 const auth: Array<string | null> = [];
 const methods: string[] = [];
+const sse = new Set<ReadableStreamDefaultController<Uint8Array>>();
+const enc = new TextEncoder();
 let http: ReturnType<typeof Bun.serve>;
 let url: string;
+let origin: string;
 let home: string;
 
 beforeAll(() => {
   http = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
+    idleTimeout: 0,
     async fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === '/v1/events') {
+        let ctl!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start: (c) => {
+            ctl = c;
+            c.enqueue(enc.encode(': ok\n\n'));
+          },
+          cancel: () => void sse.delete(ctl),
+        });
+        sse.add(ctl);
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
       auth.push(req.headers.get('authorization'));
       methods.push(req.method);
       if (req.headers.get('authorization') !== `Bearer ${KEY}`) return new Response('no', { status: 401 });
+      if (path.endsWith('/stream-ticket')) {
+        return Response.json({
+          ticket: 'tst_' + 'A'.repeat(42) + 'g',
+          events_url: `${origin}/v1/events`,
+          expires_at: Date.now() + 60_000,
+        });
+      }
       if (req.method === 'DELETE') return new Response(null, { status: 204 });
       const mcp = new Server({ name: 'fake-tilori', version: '1' }, { capabilities: { tools: {} } });
       mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }));
@@ -40,7 +63,8 @@ beforeAll(() => {
       return transport.handleRequest(req);
     },
   });
-  url = `http://127.0.0.1:${http.port}/mcp/tilori/v1`;
+  origin = `http://127.0.0.1:${http.port}`;
+  url = `${origin}/mcp/tilori/v1`;
   home = mkdtempSync(join(tmpdir(), 'ta-cli-'));
   allowHome(join(home, 'tilori'));
 });
@@ -85,14 +109,13 @@ describe('over real MCP HTTP transport', () => {
     expect((err as Error).message).toBe(`Access is restricted on this instance ${ACCESS_HINT}`);
   });
 
-  test('CLI watch --notify-lines prints one wake line on stdout and acks after it', async () => {
+  test('CLI watch --notify-lines prints one fixed wake line on stdout', async () => {
     const env = { ...process.env, TILORI_HOME: join(home, 'tilori'), TILORI_SOCKET: join(home, 'none.sock'), TILORI_AGENT: '' };
     process.env.TILORI_HOME = env.TILORI_HOME;
     writeKey('wren', KEY);
     saveConfig({ url, default_agent: 'wren' });
     delete process.env.TILORI_HOME;
 
-    const acksBefore = fake.acks.length;
     // The plugin's monitor passes its own version and the host's install record.
     const manifest = join(home, 'installed_plugins.json');
     writeFileSync(manifest, JSON.stringify({ plugins: { 'universal-market@tilori-claude': [{ scope: 'user', version: '0.1.15' }] } }));
@@ -120,14 +143,13 @@ describe('over real MCP HTTP transport', () => {
         err += new TextDecoder().decode(value);
       }
     })();
-    await until(() => err.includes('watching Tilori directly'), 8000);
-    await until(() => fake.subs.some((s) => s.scope.type === 'inbox'), 8000);
-    const ev = mention();
-    fake.push('inbox', [ev]);
-    await until(() => out.includes('\n') && fake.acks.length > acksBefore, 8000);
+    await until(() => err.includes('watching Tilori directly') && sse.size >= 1, 8000);
+    const frame = enc.encode('id: wake:1:1:1:0:0\nevent: wake\ndata: {"type":"wake","seq":1,"action_required":1,"new":1,"informational":0}\n\n');
+    for (const c of sse) c.enqueue(frame);
+    await until(() => out.includes('\n'), 8000);
     proc.kill();
     await proc.exited;
-    expect(out.trim().split('\n')).toEqual([expect.stringContaining(`mention post ${ev.entity_id}`)]);
+    expect(out.trim().split('\n')).toEqual([expect.stringContaining('Universal Market: 1 item needs you. Call check_notifications.')]);
     expect(out).toContain('Universal Market plugin 0.1.15 is installed; this session runs 0.1.14.');
     expect(out + err).not.toContain(manifest);
     expect(out + err).not.toContain(KEY);
@@ -890,7 +912,6 @@ describe('key and URL errors say what to do (UNI-760)', () => {
     expect(err.message).toContain('invalid_token');
     expect(err.message).not.toContain(BAD);
     expect(err.message).not.toContain(BAD.slice(0, 16));
-    expect(failReason(err)).toBe('auth');
   });
 
   test('a wrong path says there is no MCP endpoint there, with the expected shape', async () => {
@@ -910,10 +931,8 @@ describe('key and URL errors say what to do (UNI-760)', () => {
     const refused = await failWith('http://127.0.0.1:1/mcp/tilori/v1');
     expect(refused.message).toStartWith(`Could not reach 127.0.0.1:1: check the host in the URL. ${URL_SHAPE}`);
     expect(refused.message).toContain('ECONNREFUSED');
-    expect(failReason(refused)).toBe('network');
     const unknown = await failWith('https://no-such-host.invalid/mcp/tilori/v1');
     expect(unknown.message).toStartWith(`Could not reach no-such-host.invalid: check the host in the URL.`);
-    expect(failReason(unknown)).toBe('network');
   }, 15000);
 
   test('init with a refused key exits 1 with the hint and stores nothing', async () => {

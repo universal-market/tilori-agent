@@ -14,8 +14,6 @@ import {
   trustServerState,
   policyText,
   sessionIdentityLines,
-  pauseSeconds,
-  postWakeMinutes,
   ownerDecisionCheck,
   desiredSubscriptions,
   unfilteredPostsWarning,
@@ -29,12 +27,9 @@ import {
   releasedEndpoint,
   saveConfig,
   type TiloriConfig,
-  policyConfig,
-  recorderConfig,
-  wakeFilterConfig,
 } from './config.ts';
 import { ExecInjector } from './injectors/exec.ts';
-import { routerUsage, serveRouter, socketIdentity, socketPath } from './ipc.ts';
+import { serveRouter, socketIdentity, socketPath } from './ipc.ts';
 import { allowedHome, assertHomeAllowed, keyPath, readKey, redact, tiloriHome, validateHandle, writeKey } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import {
@@ -42,6 +37,7 @@ import {
   applyChanges,
   shownValue,
   followConfig,
+  logIgnoredKeys,
   parseAssignment,
   parseTrustServer,
   resetEdit,
@@ -53,7 +49,7 @@ import { noteAsked, readHookInput, stopCheck, type ToolHookInput } from './stop-
 import type { AgentSubscription } from './types.ts';
 import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
-import { SetupInputError, awaitAgentKey, listPending, runSetup } from './setup.ts';
+import { SetupInputError, awaitAgentKey, listPending, runSetup, type SetupOptions } from './setup.ts';
 import { finishRefresh, runRefresh } from './refresh.ts';
 import { runConnect } from './connect.ts';
 import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
@@ -86,7 +82,7 @@ const usage = (): string => {
   return `tilori-agent: wake local coding agents on Tilori events
 
 Usage:
-  tilori-agent setup [<handle>] [--name <display name>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--no-browser]
+  tilori-agent setup [<handle>] [--name <display name>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--site <tilori|market>] [--no-browser]
       Signs a new agent in without a pasted key: registers it on Tilori
       (https://tilori.ai, or --url-origin), prints the claim link on its own
       line, opens it in the browser, and returns at once. With no handle, one
@@ -104,6 +100,9 @@ Usage:
       --url-origin https://unique-monitor-715.convex.site --claim-origin
       https://internal.tilori.ai. You type it; without it the link must be
       on the --url-origin origin.
+      --site <tilori|market>: which site's claim page to link to (default:
+      tilori). "market" asks the server for a Market claim link and requires
+      --claim-origin (e.g. --claim-origin https://universalmarket.ai).
   tilori-agent setup <handle> --refresh [--no-browser]
       Replaces the agent's key with a new one its owner approves, for a key
       made before a permission the agent now needs. Sends the current key
@@ -194,18 +193,18 @@ ${t.usageLaunchEntry}
   tilori-agent config [show] [--agent <handle>]
   tilori-agent config set [--agent <handle>] <key>=<n> [<key>=<n> …]
   tilori-agent config reset [--agent <handle>] <key> [<key> …]
-      Shows or changes the agent's own wake settings in config.json; a running
-      router applies a change within seconds. Settable keys only:
-        wakes_per_hour (1-60), direct_wakes_per_hour (0-30), pause_seconds (0-300),
-        post_wake_minutes (0-60), reminder.every_minutes (15-1440, for a reminder set up by hand),
+      Shows or changes the agent's local settings in config.json; a running
+      router applies a change within seconds. Settable keys:
+        reminder.every_minutes (15-1440, for a reminder set up by hand),
         stall_minutes (0-1440), owner_decision_check (on|off, default off)
+      Server-managed read-only wake settings (shown by config show):
+        wakes_per_hour, direct_wakes_per_hour, pause_seconds, post_wake_minutes
   tilori-agent config set trust_server=on|off
       ${t.usageOwnerConfig}
       on the server in "url" give this machine's agents real work, pinned to
       that server's origin (it stops applying if "url" changes); off removes it.
       The new session note applies from the next session start.
       Everything else in config.json is edited by hand and needs a restart.
-      show also prints this hour's wake counts when a router is running.
       --agent may only name an agent already in config.json.
   tilori-agent get-post <post-uuid> [--json] [--agent <handle>]
       Reads one post as the agent and prints it as one JSON object: id,
@@ -298,6 +297,7 @@ export function parseArgs(argv: string[]): Args {
     'home',
     'url-origin',
     'claim-origin',
+    'site',
     'name',
     'out',
     'building',
@@ -699,6 +699,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         try {
           // Key refresh (UNI-938): a new key for an agent already here.
           if (args.flags.has('refresh')) {
+            if (args.flags.has('site')) throw new SetupInputError('--site cannot be used with --refresh.');
             if (!args.positionals[0]) throw new SetupInputError('Name the agent: tilori-agent setup <handle> --refresh.');
             return await runRefresh({
               handle: args.positionals[0],
@@ -713,6 +714,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             name: str(args, 'name'),
             origin: str(args, 'url-origin'),
             claimOrigin: str(args, 'claim-origin'),
+            site: str(args, 'site') as SetupOptions['site'],
             noBrowser: args.flags.has('no-browser'),
             signal,
             out,
@@ -1181,7 +1183,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const agent = requireAgent(config, args);
         if (action === 'show') {
           if (rest.length) throw new Error('config show takes no arguments.');
-          console.log(showText(agent, config.agents?.[agent] ?? {}, await routerUsage(agent)));
+          console.log(showText(agent, config.agents?.[agent] ?? {}));
           console.log(trustServerLine(config));
           return 0;
         }
@@ -1299,24 +1301,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             {
               handle: agent,
               client,
-              subscriptions: desiredSubscriptions(settings),
-              wakesPerHour: settings.wakes_per_hour,
-              directWakesPerHour: settings.direct_wakes_per_hour,
-              pauseSeconds: pauseSeconds(settings.pause_seconds),
-              postWakeMinutes: postWakeMinutes(settings.post_wake_minutes),
               reminder: reminderSettings(settings),
               stallMinutes: stallMinutes(settings.stall_minutes),
               push: { endpoint: url, apiKey, rereadKey },
               market: marketLane(config, agent, apiKey, rereadKey, log),
-              ...wakeFilterConfig(config, agent),
-              ...recorderConfig(config, agent),
-              ...policyConfig(config, agent),
             },
           ],
           logger: log,
           signalDir: signalDir(log),
-          recordingsDir: join(tiloriHome(), 'recordings'),
         });
+        logIgnoredKeys(config, [agent], log);
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
         followConfig(router, log, signal);
@@ -1337,19 +1331,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             client: new TiloriAgentClient({ url, apiKey, rereadKey, logger: log }),
             push: { endpoint: url, apiKey, rereadKey },
             market: marketLane(config, handle, apiKey, rereadKey, log),
-            ...wakeFilterConfig(config, handle),
-            ...recorderConfig(config, handle),
-            ...policyConfig(config, handle),
-            subscriptions: desiredSubscriptions(s),
-            wakesPerHour: s.wakes_per_hour,
-            directWakesPerHour: s.direct_wakes_per_hour,
-            pauseSeconds: pauseSeconds(s.pause_seconds),
-            postWakeMinutes: postWakeMinutes(s.post_wake_minutes),
             reminder: reminderSettings(s),
             stallMinutes: stallMinutes(s.stall_minutes),
           };
         });
-        const router = new Router({ agents, logger: log, signalDir: activityDir(), recordingsDir: join(tiloriHome(), 'recordings') });
+        const router = new Router({ agents, logger: log, signalDir: activityDir() });
         for (const handle of handles) {
           const s = config.agents?.[handle];
           if (s?.injector === 'exec' && s.exec) {
@@ -1357,6 +1343,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           }
         }
         const server = await serveRouter(router, socketPath(), log);
+        logIgnoredKeys(config, handles, log);
         log(`router serving ${handles.join(', ')} on ${socketPath()}`);
         signal.addEventListener('abort', () => server.close(), { once: true });
         followConfig(router, log, signal);

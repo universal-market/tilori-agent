@@ -148,6 +148,12 @@ export function setupClaimOrigin(raw: string): URL {
   return new URL(url.origin);
 }
 
+/** `--site`: `'tilori'` (default) or `'market'`. */
+export function setupSite(raw: string): 'tilori' | 'market' {
+  if (raw === 'tilori' || raw === 'market') return raw;
+  throw new SetupInputError('--site must be "tilori" or "market".');
+}
+
 /** Whether a URL the server sent may be used: https, or http to a loopback
  * host when the registration itself went to one (Bastion's must-have 5; the
  * loopback exception exists for the tests). Credentials in a URL are refused. */
@@ -337,6 +343,8 @@ export interface RegisterOptions extends HttpOptions {
   origin: URL;
   /** Where the claim link must be, when not on `origin` (`--claim-origin`). */
   claimOrigin?: URL;
+  /** Which site's claim page to ask for; omitted unless `'market'`. */
+  site?: 'tilori' | 'market';
   handle: string;
   displayName: string;
   now?: () => number;
@@ -346,6 +354,11 @@ export interface RegisterOptions extends HttpOptions {
  * link to show. Throws fixed-text errors; never the response body. */
 export async function register(o: RegisterOptions): Promise<{ pending: PendingRegistration; claimUrl: string }> {
   const url = new URL(REGISTER_PATH, o.origin);
+  const payload: { handle: string; display_name: string; site?: 'market' } = {
+    handle: o.handle,
+    display_name: o.displayName,
+  };
+  if (o.site === 'market') payload.site = 'market';
   let res: Awaited<ReturnType<typeof request>>;
   try {
     res = await request(
@@ -353,7 +366,7 @@ export async function register(o: RegisterOptions): Promise<{ pending: PendingRe
       {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ handle: o.handle, display_name: o.displayName }),
+        body: JSON.stringify(payload),
       },
       o,
     );
@@ -507,6 +520,8 @@ export interface SetupOptions extends HttpOptions {
   origin?: string;
   /** `--claim-origin`: an https origin the claim link must be on. */
   claimOrigin?: string;
+  /** `--site`: `'tilori'` (default) or `'market'`. */
+  site?: 'tilori' | 'market';
   noBrowser?: boolean;
   /** The account name a handle is derived from (default: the OS user). */
   user?: string;
@@ -536,6 +551,12 @@ export function openBrowser(url: string, log: (m: string) => void, platform: Nod
 export async function runSetup(o: SetupOptions): Promise<number> {
   const origin = setupOrigin(o.origin);
   const claimOrigin = o.claimOrigin === undefined ? undefined : setupClaimOrigin(o.claimOrigin);
+  const site = o.site === undefined ? undefined : setupSite(o.site);
+  if (site === 'market' && !claimOrigin) {
+    throw new SetupInputError(
+      '--site market requires --claim-origin (pass --claim-origin https://universalmarket.ai, or the Market origin of the server in use).',
+    );
+  }
   const config = loadConfig();
   let handle: string;
   let derived = false;
@@ -559,7 +580,7 @@ export async function runSetup(o: SetupOptions): Promise<number> {
   const displayName = o.name === undefined ? handle : setupDisplayName(o.name);
   // Shown before registering: the claim page can't rename a surprise (Juniper).
   if (derived) o.out(LINES.creating(handle));
-  const { pending, claimUrl } = await register({ ...o, origin, claimOrigin, handle, displayName });
+  const { pending, claimUrl } = await register({ ...o, origin, claimOrigin, site, handle, displayName });
   writePending(pending);
   o.out(LINES.link(handle));
   // Its own line, never wrapped, so it stays clickable (Juniper).

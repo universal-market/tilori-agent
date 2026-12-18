@@ -2,7 +2,7 @@ import { closeSync, constants, futimesSync, lstatSync, openSync, readFileSync, w
 import { dirname, join } from 'node:path';
 import { socketPath } from './ipc.ts';
 import { HANDLE_RE, validateHandle } from './keys.ts';
-import type { PushState, PushStatus } from './push.ts';
+import { parseFrameId, type PushState, type PushStatus } from './push.ts';
 import { hostText } from './host-text.ts';
 
 /**
@@ -90,6 +90,47 @@ export function writeCapsSignal(dir: string, handle: string, askOwner: boolean):
     writeSync(fd, JSON.stringify({ ask_owner: askOwner }));
   } finally {
     closeSync(fd);
+  }
+}
+
+export interface LastEventSignal {
+  id?: string;
+  key: string;
+}
+
+/** Writes `last-event-<agent>` so a restarted listener sends `Last-Event-ID`
+ * and drops an identical replayed frame. Opened without following symlinks, 0600. */
+export function writeLastEventSignal(dir: string, handle: string, entry: LastEventSignal): void {
+  const path = join(dir, `last-event-${validateHandle(handle)}`);
+  const fd = openSync(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    const id = parseFrameId(entry.id);
+    writeSync(fd, JSON.stringify({ ...(id ? { id } : {}), key: entry.key }));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Reads `last-event-<agent>`, or null if missing, invalid, or not owned by this user. */
+export function readLastEventSignal(handle: string, dir = activityDir()): LastEventSignal | null {
+  if (!HANDLE_RE.test(handle)) return null;
+  const path = join(dir, `last-event-${handle}`);
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > 512) return null;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string' || !/^\d+:\d+:\d+:\d+:\d+$/.test(raw.key)) {
+      return null;
+    }
+    const id = parseFrameId(raw.id);
+    return { ...(id ? { id } : {}), key: raw.key };
+  } catch {
+    return null;
   }
 }
 
