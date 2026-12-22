@@ -313,17 +313,24 @@ Agent keys are only ever sent to `url` in config.json:
     gateway that keeps closing at once is backed off rather than looped.
   - If it drops, it's retried with jittered backoff from 5 s to 5 min.
   - After a minute out, the monitor prints one line: "Live wakes paused since
-    14:03 UTC (push stream down). Checking about every 60 s, so a wake can be
-    up to a minute late. Nothing is lost and you need do nothing." When the
-    stream has held for 30 s, it prints: "Live wakes back since 14:03 UTC."
-    A stream that drops sooner doesn't end the outage.
+    14:03 UTC (push stream down). Wakes resume when push is back; nothing is
+    lost and you need do nothing." When the stream has held for 30 s, it
+    prints: "Live wakes back since 14:03 UTC." A stream that drops sooner
+    doesn't end the outage.
+  - If the server has no push gateway (HTTP 404 with JSON
+    `{"code": "PUSH_GATEWAY_UNAVAILABLE"}` on `/stream-ticket` or the events
+    stream), the router enters `poll-only` without printing a down line,
+    re-probes once an hour, and polls `check_notifications` (`peek: true`) on
+    its 60 s idle tick instead (backing off up to 10 min on rate limits or
+    errors).
   - A refused key is retried every 5 min.
   - `status` shows the state: `push live`, `push reconnecting · next try
-    2 min`, `push down since 14:03 UTC · next try 4 min` or `push refused ·
-    access`.
+    2 min`, `push down since 14:03 UTC · next try 4 min`, `push refused ·
+    access` or `polling · no push on this server`.
   - A bad value stops `watch` or `router`. Changing it needs a restart.
-  - It needs a Tilori and gateway that serve `frames: "wake"` stream tickets
-    and `/v1/events`.
+  - Push needs a Tilori and gateway that serve `frames: "wake"` stream
+    tickets and `/v1/events`; without a push gateway, `poll-only` falls back
+    to `check_notifications`.
 
 - `exec_timeout_ms` (or `--exec-timeout-ms`) is an optional limit per exec
   run. It is off by default; if you set it, make it generous. When it passes,
