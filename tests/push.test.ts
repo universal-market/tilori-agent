@@ -8,6 +8,7 @@ import {
   PLANNED_JITTER_MS,
   PLANNED_MIN_MS,
   PLANNED_MS,
+  POLL_ONLY_REPROBE_MS,
   PushStream,
   REFUSED_RETRY_MS,
   RETRY_MAX_MS,
@@ -503,6 +504,193 @@ describe('push stream', () => {
     writeLastEventSignal(dir, 'wren', { id: 'wake:4:1:1:0:0', key: '4:1:1:0:0' });
     expect(readLastEventSignal('wren', dir)).toEqual({ id: 'wake:4:1:1:0:0', key: '4:1:1:0:0' });
   });
+
+  test('stream-ticket 404 PUSH_GATEWAY_UNAVAILABLE enters poll-only with hourly re-probe and no down hook', async () => {
+    const t = fakeTime();
+    const { f } = fakeFetch({
+      mints: [() => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE', message: 'No gateway' }, { status: 404 })],
+    });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    await new PushStream(
+      {
+        endpoint: ENDPOINT,
+        apiKey: KEY,
+        fetch: f,
+        now: t.now,
+        sleep: async (ms, s) => {
+          ac.abort();
+          await t.sleep(ms, s);
+        },
+      },
+      hooks,
+    ).run(ac.signal);
+    expect(t.sleeps).toEqual([POLL_ONLY_REPROBE_MS]);
+    expect(r.down).toHaveLength(0);
+    expect(r.connected).toHaveLength(0);
+    const last = r.statuses.at(-1)!;
+    expect(last.state).toBe('poll-only');
+    expect(last.next).toBe(last.since + POLL_ONLY_REPROBE_MS);
+  });
+
+  test('events-stream 404 PUSH_GATEWAY_UNAVAILABLE enters poll-only with hourly re-probe and no down hook', async () => {
+    const t = fakeTime();
+    const { f } = fakeFetch({
+      opens: [() => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE' }, { status: 404 })],
+    });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    await new PushStream(
+      {
+        endpoint: ENDPOINT,
+        apiKey: KEY,
+        fetch: f,
+        now: t.now,
+        sleep: async (ms, s) => {
+          ac.abort();
+          await t.sleep(ms, s);
+        },
+      },
+      hooks,
+    ).run(ac.signal);
+    expect(t.sleeps).toEqual([POLL_ONLY_REPROBE_MS]);
+    expect(r.down).toHaveLength(0);
+    expect(r.statuses.at(-1)?.state).toBe('poll-only');
+  });
+
+  test('plain 404 without exact PUSH_GATEWAY_UNAVAILABLE code keeps normal reconnecting->down path', async () => {
+    const nonMatches = [
+      () => new Response('not found', { status: 404 }),
+      () => new Response('{not json', { status: 404, headers: { 'content-type': 'application/json' } }),
+      () => Response.json({ code: 'NOT_FOUND' }, { status: 404 }),
+      () => Response.json({ code: 'push_gateway_unavailable' }, { status: 404 }),
+      () => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE_EXTRA' }, { status: 404 }),
+      () => Response.json(['PUSH_GATEWAY_UNAVAILABLE'], { status: 404 }),
+    ];
+    for (const makeRes of nonMatches) {
+      const t = fakeTime();
+      const { f } = fakeFetch({ mints: [makeRes, makeRes, makeRes, makeRes, makeRes, makeRes] });
+      const { r, hooks } = recorder();
+      const ac = new AbortController();
+      let attempts = 0;
+      await new PushStream(
+        {
+          endpoint: ENDPOINT,
+          apiKey: KEY,
+          fetch: f,
+          now: t.now,
+          random: () => 0.5,
+          sleep: async (ms, s) => {
+            if (++attempts >= 5) ac.abort();
+            await t.sleep(ms, s);
+          },
+        },
+        hooks,
+      ).run(ac.signal);
+      expect(r.statuses.map((s) => s.state)).not.toContain('poll-only');
+      expect(r.statuses.some((s) => s.state === 'reconnecting')).toBe(true);
+      expect(r.down).toHaveLength(1);
+    }
+  });
+
+  test('poll-only re-probe: stays poll-only silently on same 404, goes live on 200, enters failure path on 500', async () => {
+    // Part A: same 404 stays poll-only silently (one log total, preserves since, updates next), then 200 goes live with no down/back.
+    const t = fakeTime();
+    const b = sseBody();
+    const { f } = fakeFetch({
+      mints: [
+        () => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE' }, { status: 404 }),
+        () => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE' }, { status: 404 }),
+        () => Response.json({ ticket: TICKET, events_url: EVENTS, expires_at: t.now() + 60_000 }),
+      ],
+      opens: [stream(b)],
+    });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const ps = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: t.sleep }, hooks);
+    const done = ps.run(ac.signal);
+    await until(() => r.connected.length === 1);
+    ac.abort();
+    await done;
+    expect(t.sleeps).toEqual([POLL_ONLY_REPROBE_MS, POLL_ONLY_REPROBE_MS]);
+    expect(r.down).toHaveLength(0);
+    expect(r.connected).toEqual([false]);
+    expect(r.logs).toHaveLength(1);
+    const pollStatuses = r.statuses.filter((s) => s.state === 'poll-only');
+    expect(pollStatuses).toHaveLength(2);
+    expect(pollStatuses[1]!.since).toBe(pollStatuses[0]!.since);
+    expect(pollStatuses[1]!.next).toBe(pollStatuses[0]!.next! + POLL_ONLY_REPROBE_MS);
+    expect(r.statuses.at(-1)?.state).toBe('live');
+
+    // Part B: poll-only -> re-probe 500 enters normal failure path (reconnecting -> down).
+    const t2 = fakeTime();
+    const { f: f2 } = fakeFetch({
+      mints: [
+        () => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE' }, { status: 404 }),
+        () => new Response('err', { status: 500 }),
+        () => new Response('err', { status: 500 }),
+        () => new Response('err', { status: 500 }),
+        () => new Response('err', { status: 500 }),
+        () => new Response('err', { status: 500 }),
+      ],
+    });
+    const rec2 = recorder();
+    const ac2 = new AbortController();
+    let sleeps = 0;
+    await new PushStream(
+      {
+        endpoint: ENDPOINT,
+        apiKey: KEY,
+        fetch: f2,
+        now: t2.now,
+        random: () => 0.5,
+        sleep: async (ms, s) => {
+          sleeps++;
+          if (sleeps >= 6) ac2.abort();
+          await t2.sleep(ms, s);
+        },
+      },
+      rec2.hooks,
+    ).run(ac2.signal);
+    expect(t2.sleeps[0]).toBe(POLL_ONLY_REPROBE_MS);
+    expect(t2.sleeps[1]).toBe(RETRY_MIN_MS);
+    expect(rec2.r.statuses.some((s) => s.state === 'reconnecting')).toBe(true);
+    expect(rec2.r.down).toHaveLength(1);
+  });
+
+  test('transitioning from down to poll-only clears outage and emits no back line', async () => {
+    const t = fakeTime();
+    const { f } = fakeFetch({
+      mints: [
+        () => new Response('err', { status: 503 }),
+        () => new Response('err', { status: 503 }),
+        () => new Response('err', { status: 503 }),
+        () => new Response('err', { status: 503 }),
+        () => new Response('err', { status: 503 }),
+        () => Response.json({ code: 'PUSH_GATEWAY_UNAVAILABLE' }, { status: 404 }),
+      ],
+    });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    await new PushStream(
+      {
+        endpoint: ENDPOINT,
+        apiKey: KEY,
+        fetch: f,
+        now: t.now,
+        random: () => 0.5,
+        sleep: async (ms, s) => {
+          if (ms === POLL_ONLY_REPROBE_MS) ac.abort();
+          await t.sleep(ms, s);
+        },
+      },
+      hooks,
+    ).run(ac.signal);
+    expect(r.down).toHaveLength(1);
+    expect(r.statuses.at(-1)?.state).toBe('poll-only');
+    expect(r.connected).toHaveLength(0);
+    expect(r.stable).toBe(0);
+  });
 });
 
 class Recorder implements Injector {
@@ -555,9 +743,32 @@ describe('router push monitor lines', () => {
     const since = Date.UTC(2026, 10, 4, 14, 3);
     const down: Wake = { wake_id: 'w1', agent: 'wren', push: { state: 'down', since } };
     expect(wakeText(down)).toBe(
-      'Live wakes paused since 14:03 UTC (push stream down). Checking about every 60 s, so a wake can be up to a minute late. Nothing is lost and you need do nothing.',
+      'Live wakes paused since 14:03 UTC (push stream down). Wakes resume when push is back; nothing is lost and you need do nothing.',
     );
     expect(wakeText({ ...down, push: { state: 'back', since } })).toBe('Live wakes back since 14:03 UTC.');
+  });
+
+  test('poll-only survives router restart with no down wake line or down hook', async () => {
+    const dir = tempDir('tilori-poll-restart-');
+    const fake = new FakeTilori();
+    fake.gateway.mintStatus = 404;
+    fake.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+
+    for (let run = 0; run < 2; run++) {
+      const router = new Router({
+        agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options() }],
+        retryMs: 10,
+        signalDir: dir,
+      });
+      const inj = new Recorder();
+      router.register('wren', inj);
+      const ac = new AbortController();
+      const done = router.run(ac.signal);
+      await until(() => readPushSignal('wren', dir)?.state === 'poll-only' && fake.calls.includes('check_notifications'));
+      ac.abort();
+      await done;
+      expect(inj.wakes.filter((w) => w.push !== undefined)).toHaveLength(0);
+    }
   });
 });
 
@@ -599,17 +810,27 @@ describe('push settings and status', () => {
     expect(pushChip({ state: 'live', since: now, at: now }, now)).toBe('push live');
     expect(pushChip({ state: 'refused', since: now, at: now }, now)).toBe('push refused · access');
     expect(pushChip({ state: 'reconnecting', since: now, next: now + 125_000, at: now }, now)).toBe('push reconnecting · next try 2 min');
+    expect(pushChip({ state: 'poll-only', since: now, next: now + POLL_ONLY_REPROBE_MS, at: now }, now)).toBe(
+      'polling · no push on this server',
+    );
   });
 
-  test('status says push is down instead of "not watched"', () => {
+  test('status says push is down instead of "not watched", and shows poll-only when watching', () => {
     const now = Date.now();
     const signal = { blockedSince: null, reports: false, tracked: false } as any;
     const watch = { attempting: null, watching: now - 10 * 60_000, woke: null, activity: null, reports: false, router: true };
     const down = statusLine('wren', signal, watch, { now, push: { state: 'down', since: now - 9 * 60_000, at: now - 1_000 } });
     expect(down).toContain('wren: push down since');
-    expect(down).toContain('about every 60 s');
+    expect(down).toContain('wakes resume when push is back');
     const live = statusLine('wren', signal, { ...watch, watching: now - 5_000 }, { now, push: { state: 'live', since: now - 60_000, at: now - 5_000 } });
     expect(live).toBe('wren: watched; no wakes yet; push live');
+    const pollOnly = statusLine(
+      'wren',
+      signal,
+      { ...watch, watching: now - 5_000 },
+      { now, push: { state: 'poll-only', since: now - 60_000, next: now + 3_540_000, at: now - 5_000 } },
+    );
+    expect(pollOnly).toBe('wren: watched; no wakes yet; polling · no push on this server');
     expect(statusLine('wren', signal, { ...watch, watching: now - 5_000 }, { now })).toBe('wren: watched; no wakes yet; polled by the router');
   });
 });

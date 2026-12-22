@@ -186,7 +186,7 @@ export function readSubsSignal(handle: string, dir = activityDir()): { entries: 
   }
 }
 
-const PUSH_STATES = new Set<PushState>(['connecting', 'live', 'reconnecting', 'down', 'refused']);
+const PUSH_STATES = new Set<PushState>(['connecting', 'live', 'reconnecting', 'down', 'refused', 'poll-only']);
 
 /** `push-<agent>` as written by a router, or null: missing, not this user's
  * regular file, too big, or not a valid state. */
@@ -215,7 +215,8 @@ export function readPushSignal(handle: string, dir = activityDir()): (PushStatus
 export const PUSH_FRESH_MS = 7 * 60_000;
 
 /** Juniper's push chip: "push live", "push reconnecting · next try 2 min",
- * "push down since 14:03 UTC · next try 4 min", "push refused · access".
+ * "push down since 14:03 UTC · next try 4 min", "push refused · access",
+ * "polling · no push on this server".
  * Null when push is off or no running router keeps the file fresh. */
 export function pushChip(s: (PushStatus & { at: number }) | null, now = Date.now()): string | null {
   if (!s || now - s.at >= PUSH_FRESH_MS) return null;
@@ -231,6 +232,8 @@ export function pushChip(s: (PushStatus & { at: number }) | null, now = Date.now
       return `push down since ${clock(s.since)}${next}`;
     case 'refused':
       return 'push refused · access';
+    case 'poll-only':
+      return 'polling · no push on this server';
   }
 }
 
@@ -344,10 +347,10 @@ export function statusLine(
   const chip = pushChip(opts.push ?? null, now);
   // Push mode polls only on push, so a push that is out explains an
   // unwatched agent better than "nothing is running".
-  if (chip && opts.push!.state !== 'live')
+  if (chip && opts.push!.state !== 'live' && opts.push!.state !== 'poll-only')
     return opts.push!.state === 'refused'
       ? `${handle}: ${chip}: Tilori refused the agent's key for push; ${CHECK}`
-      : `${handle}: ${chip}; wakes may be up to a minute late until it's back. The router checks about every 60 s meanwhile and nothing is lost.`;
+      : `${handle}: ${chip}; wakes resume when push is back and nothing is lost.`;
   // A watcher whose key is refused retries once a minute (UNI-761): while
   // that's fresh and newer than its last good poll, say so, not "never watched".
   const refusedAt = watch.rejected ?? null;
