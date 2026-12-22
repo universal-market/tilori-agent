@@ -53,7 +53,7 @@ function toolsText(wake: Wake): string {
 export function pushText(_agent: string, push: NonNullable<Wake['push']>): string {
   const at = new Date(push.since).toISOString().slice(11, 16);
   if (push.state === 'down')
-    return `Live wakes paused since ${at} UTC (push stream down). Checking about every 60 s, so a wake can be up to a minute late. Nothing is lost and you need do nothing.`;
+    return `Live wakes paused since ${at} UTC (push stream down). Wakes resume when push is back; nothing is lost and you need do nothing.`;
   return `Live wakes back since ${at} UTC.`;
 }
 

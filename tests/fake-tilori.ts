@@ -18,6 +18,12 @@ export class FakeGateway {
   opens = 0;
   /** Mints answer this status while set (e.g. 503 for an outage). */
   mintStatus: number | null = null;
+  /** Optional JSON body returned when `mintStatus` is set. */
+  mintBody: unknown = undefined;
+  /** Events stream opens answer this status while set (e.g. 404). */
+  openStatus: number | null = null;
+  /** Optional JSON body returned when `openStatus` is set. */
+  openBody: unknown = undefined;
   private ctls = new Set<ReadableStreamDefaultController<Uint8Array>>();
   private enc = new TextEncoder();
 
@@ -30,7 +36,11 @@ export class FakeGateway {
       const url = String(input);
       if (url.endsWith('/stream-ticket')) {
         this.tickets.push({ body: typeof init?.body === 'string' ? init.body : undefined });
-        if (this.mintStatus !== null) return new Response('no', { status: this.mintStatus });
+        if (this.mintStatus !== null) {
+          return this.mintBody !== undefined
+            ? Response.json(this.mintBody, { status: this.mintStatus })
+            : new Response('no', { status: this.mintStatus });
+        }
         return Response.json({ ticket: 'tst_' + 'A'.repeat(42) + 'g', events_url: 'http://127.0.0.1:2/v1/events', expires_at: Date.now() + 60_000 });
       }
       this.opens++;
@@ -42,6 +52,11 @@ export class FakeGateway {
       }
       this.streamHeaders.push(headers);
       this.lastEventIds.push(headers['last-event-id']);
+      if (this.openStatus !== null) {
+        return this.openBody !== undefined
+          ? Response.json(this.openBody, { status: this.openStatus })
+          : new Response('no', { status: this.openStatus });
+      }
       let ctl!: ReadableStreamDefaultController<Uint8Array>;
       const body = new ReadableStream<Uint8Array>({
         start: (c) => void (ctl = c),
@@ -128,6 +143,10 @@ export class FakeTilori implements McpToolCaller {
   retryAfterMs: number | undefined = undefined;
   /** Optional MCP tool refusal for poll_events (multi-id or single-id). */
   pollError: { code?: string; message: string; retryAfterMs?: number; retryAfter?: number; remaining?: number } | null = null;
+  /** Result and optional error for check_notifications. */
+  notifications: { action_required: unknown[] } = { action_required: [] };
+  notificationArgs: Array<Record<string, unknown>> = [];
+  notificationsError: { code?: string; message: string; retryAfterMs?: number; retryAfter?: number } | null = null;
   /** get_my_profile's result; unset behaves like a server without the tool. */
   profile: unknown = undefined;
   /** get_my_profile waits until the caller aborts it. */
@@ -187,6 +206,23 @@ export class FakeTilori implements McpToolCaller {
     switch (name) {
       case 'list_agent_subscriptions':
         return ok({ subscriptions: this.subs });
+      case 'check_notifications':
+        this.notificationArgs.push(a);
+        if (this.notificationsError) {
+          const e = this.notificationsError;
+          const body = {
+            ...(e.code ? { code: e.code } : {}),
+            message: e.message,
+            ...(e.retryAfterMs !== undefined ? { retry_after_ms: e.retryAfterMs } : {}),
+            ...(e.retryAfter !== undefined ? { retry_after: e.retryAfter } : {}),
+          };
+          return {
+            isError: true,
+            structuredContent: { error: body },
+            content: [{ type: 'text', text: JSON.stringify(body) }],
+          };
+        }
+        return ok(this.notifications);
       case 'get_my_profile':
         if (this.profileHangs)
           await new Promise((_, reject) => {

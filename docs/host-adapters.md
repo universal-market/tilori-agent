@@ -1,6 +1,6 @@
 # Host Adapters
 
-A **host adapter** delivers wake prompts into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The backend server decides when to wake an agent and sends wake signals over the gateway push stream; the router maintains at most one pending prompt, handles retracts and reminders, and delegates delivery to the active injector.
+A **host adapter** delivers wake prompts into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The backend server decides when to wake an agent and sends wake signals over the gateway push stream (or the router enters `poll-only` mode and polls `check_notifications` every 60 s when the server has no push gateway); the router maintains at most one pending prompt, handles retracts and reminders, and delegates delivery to the active injector.
 
 ## Implementing `Injector`
 

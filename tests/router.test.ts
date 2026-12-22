@@ -2,8 +2,9 @@ import './setup.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, test } from 'bun:test';
+import { readLastEventSignal, writeLastEventSignal } from '../src/activity.ts';
 import { ExecInjector } from '../src/injectors/exec.ts';
-import { Router } from '../src/router.ts';
+import { POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS, Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { wakeText } from '../src/wake.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
@@ -537,6 +538,353 @@ describe('thin wake router', () => {
     fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
     await until(() => existsSync(outFile));
     expect(readFileSync(outFile, 'utf8')).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    ac.abort();
+    await done;
+  });
+});
+
+describe('poll-only mode', () => {
+  const kickTick = (router: Router, stall: number) => router.reload('wren', { stallMinutes: stall });
+
+  test('checkNotifications is never called while live, connecting, reconnecting, down, or refused', async () => {
+    for (const scenario of ['live', 'down', 'refused'] as const) {
+      let now = 1_800_000_000_000;
+      const fake = new FakeTilori();
+      if (scenario === 'down') fake.gateway.mintStatus = 503;
+      if (scenario === 'refused') fake.gateway.mintStatus = 401;
+      let statusSeen = '';
+      const pushOpts = fake.gateway.options({
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          await new Promise((r) => setTimeout(r, 5));
+        },
+      });
+      const baseFetch = pushOpts.fetch!;
+      const router = new Router({
+        agents: [
+          {
+            handle: 'wren',
+            client: fake.client(),
+            push: {
+              ...pushOpts,
+              fetch: (async (...args: Parameters<typeof fetch>) => {
+                const res = await baseFetch(...args);
+                statusSeen = scenario === 'live' ? 'live' : scenario;
+                return res;
+              }) as typeof fetch,
+            },
+          },
+        ],
+        now: () => now,
+        retryMs: 10,
+      });
+      router.register('wren', new Recorder());
+      const ac = new AbortController();
+      const done = router.run(ac.signal);
+      if (scenario === 'live') await until(() => fake.gateway.open === 1);
+      else await until(() => statusSeen === scenario);
+      // Advance well past 60s across multiple ticks while in live/reconnecting/down/refused.
+      for (let i = 0; i < 3; i++) {
+        now += 120_000;
+        kickTick(router, i % 2 === 0 ? 5 : 10);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      ac.abort();
+      await done;
+      expect(fake.calls).not.toContain('check_notifications');
+    }
+  });
+
+  test('polls checkNotifications once per >=60s tick in poll-only, deduplicates unchanged ids, and resets/retracts on empty', async () => {
+    let now = 1_800_000_000_000;
+    const dir = tempDir('tilori-poll-only-');
+    // Seed an SSE last-event file to verify synthetic poll seqs do not overwrite it.
+    writeLastEventSignal(dir, 'wren', { id: 'wake:5:1:1:0:0', key: '5:1:1:0:0' });
+    const fake = new FakeTilori();
+    fake.gateway.mintStatus = 404;
+    fake.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    fake.notifications = { action_required: [{ kind: 'mention', id: 'p1' }] };
+
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options({ now: () => now }) }],
+      now: () => now,
+      retryMs: 10,
+      signalDir: dir,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    // Initial poll happens on entering poll-only.
+    await until(() => inj.wakes.length === 1);
+    expect(fake.notificationArgs[0]).toEqual({ limit: 50, peek: true });
+    expect(wakeText(inj.wakes[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(readLastEventSignal('wren', dir)).toEqual({ id: 'wake:5:1:1:0:0', key: '5:1:1:0:0' });
+
+    // Early wake (<60s floor) must not poll again.
+    now += 30_000;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(1);
+
+    // Next >=60s tick with unchanged id set (even with same item) must not queue a second prompt.
+    now += 30_000;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(inj.wakes).toHaveLength(1);
+
+    // Next tick with same set in a different order still deduplicates.
+    fake.notifications = {
+      action_required: [
+        { kind: 'mention', id: 'p2' },
+        { kind: 'reply', id: 'p1' },
+      ],
+    };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 5);
+    await until(() => inj.wakes.length === 2);
+    expect(wakeText(inj.wakes[1]!)).toBe('Universal Market: 2 items need you. Call check_notifications.');
+
+    fake.notifications = {
+      action_required: [
+        { kind: 'reply', id: 'p1' },
+        { kind: 'mention', id: 'p2' },
+      ],
+    };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 4);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(inj.wakes).toHaveLength(2);
+
+    // Empty list resets the key so the same items reappearing later wake again.
+    fake.notifications = { action_required: [] };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 5);
+    await until(() => fake.notificationArgs.length === 5);
+
+    fake.notifications = {
+      action_required: [
+        { kind: 'reply', id: 'p1' },
+        { kind: 'mention', id: 'p2' },
+      ],
+    };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => inj.wakes.length === 3);
+
+    ac.abort();
+    await done;
+  });
+
+  test('changed set and empty list honor pending() and retract() rules', async () => {
+    // Part A: injector with pending() + retract() replaces pending prompt on changed set and retracts on empty.
+    let now = 1_800_000_000_000;
+    const fake = new FakeTilori();
+    fake.gateway.mintStatus = 404;
+    fake.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    fake.notifications = { action_required: [{ kind: 'mention', id: 'a1' }] };
+
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options({ now: () => now }) }],
+      now: () => now,
+      retryMs: 10,
+    });
+    const queue: Wake[] = [];
+    let retracts = 0;
+    router.register('wren', {
+      kind: 'queued',
+      deliver: async (w) => {
+        queue.push(w);
+        return 'accepted';
+      },
+      pending: () => queue.length > 0,
+      retract: async () => {
+        retracts++;
+        if (!queue.length) return false;
+        queue.pop();
+        return true;
+      },
+    });
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+    await until(() => queue.length === 1);
+
+    // Changed set with higher count retracts pending 1-item prompt and queues 2-item prompt.
+    fake.notifications = {
+      action_required: [
+        { kind: 'mention', id: 'a1' },
+        { kind: 'mention', id: 'a2' },
+      ],
+    };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 5);
+    await until(() => retracts === 1 && queue.length === 1 && queue[0]!.action_required === 2);
+    expect(wakeText(queue[0]!)).toBe('Universal Market: 2 items need you. Call check_notifications.');
+
+    // Empty list retracts pending poll prompt.
+    fake.notifications = { action_required: [] };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => retracts === 2 && queue.length === 0);
+
+    ac.abort();
+    await done;
+
+    // Part B: injector with pending() and no retract() does not queue a second prompt.
+    let now2 = 1_800_000_000_000;
+    const fake2 = new FakeTilori();
+    fake2.gateway.mintStatus = 404;
+    fake2.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    fake2.notifications = { action_required: [{ kind: 'mention', id: 'a1' }] };
+    const router2 = new Router({
+      agents: [{ handle: 'wren', client: fake2.client(), push: fake2.gateway.options({ now: () => now2 }) }],
+      now: () => now2,
+      retryMs: 10,
+    });
+    const kept: Wake[] = [];
+    router2.register('wren', {
+      kind: 'pending-only',
+      deliver: async (w) => {
+        kept.push(w);
+        return 'accepted';
+      },
+      pending: () => kept.length > 0,
+    });
+    const ac2 = new AbortController();
+    const done2 = router2.run(ac2.signal);
+    await until(() => kept.length === 1);
+
+    fake2.notifications = {
+      action_required: [
+        { kind: 'mention', id: 'a1' },
+        { kind: 'mention', id: 'a2' },
+      ],
+    };
+    now2 += POLL_FLOOR_MS;
+    kickTick(router2, 5);
+    await until(() => fake2.notificationArgs.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.action_required).toBe(1);
+
+    ac2.abort();
+    await done2;
+  });
+
+  test('RATE_LIMITED and errors back off with cap and reset on success without leaking error text', async () => {
+    let now = 1_800_000_000_000;
+    const fake = new FakeTilori();
+    fake.gateway.mintStatus = 404;
+    fake.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    fake.notificationsError = { code: 'RATE_LIMITED', message: 'secret server detail', retryAfterMs: 30_000 };
+    const logs: string[] = [];
+
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options({ now: () => now }) }],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    // 1st RATE_LIMITED -> backs off to 2 min (120s).
+    await until(() => fake.notificationArgs.length === 1);
+    now += 60_000;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(1);
+
+    // At 120s -> 2nd RATE_LIMITED -> backs off to 4 min (240s).
+    now += 60_000;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 2);
+    now += 180_000;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(2);
+
+    // At 240s -> 3rd RATE_LIMITED -> 8 min; 4th -> capped at 10 min.
+    now += 60_000;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 3);
+    now += 480_000;
+    kickTick(router, 5);
+    await until(() => fake.notificationArgs.length === 4);
+    now += POLL_BACKOFF_MAX_MS - 60_000;
+    kickTick(router, 10);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(4);
+
+    // After cap (10 min), succeeds and resets to 60s floor.
+    fake.notificationsError = null;
+    fake.notifications = { action_required: [{ kind: 'mention', id: 'm1' }] };
+    now += 60_000;
+    kickTick(router, 5);
+    await until(() => inj.wakes.length === 1);
+
+    // Next poll runs after 60s floor again.
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 6);
+
+    ac.abort();
+    await done;
+    expect(logs.join('\n')).not.toContain('secret server detail');
+    expect(logs.some((l) => l.includes('check_notifications refused (RATE_LIMITED)'))).toBe(true);
+  });
+
+  test('reminder runs before checkNotifications when due and empty polls do not shift reminder timing', async () => {
+    let now = 1_800_000_000_000;
+    const fake = new FakeTilori();
+    fake.gateway.mintStatus = 404;
+    fake.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    fake.notifications = { action_required: [] };
+
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: fake.client(),
+          push: fake.gateway.options({ now: () => now }),
+          reminder: { everyMs: 120_000, prompt: 'Hourly check.', onlyWhenIdle: true },
+        },
+      ],
+      now: () => now,
+      retryMs: 10,
+    });
+    const order: string[] = [];
+    const origCall = fake.callTool.bind(fake);
+    fake.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') order.push('poll');
+      return origCall(params, schema, options);
+    };
+    router.register('wren', {
+      kind: 'test',
+      deliver: async (w) => {
+        if (w.reminder) order.push('reminder');
+        return 'accepted';
+      },
+    });
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    // Initial poll on entering poll-only.
+    await until(() => order.length === 1);
+    expect(order).toEqual(['poll']);
+
+    // Advance straight to 120_000 (both reminder and poll are due): reminder must run before poll.
+    now += 120_000;
+    kickTick(router, 5);
+    await until(() => order.length === 3);
+    expect(order).toEqual(['poll', 'reminder', 'poll']);
+
     ac.abort();
     await done;
   });

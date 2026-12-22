@@ -2,16 +2,19 @@
  * Tilori push via the gateway (design: "Tilori push via gateway"). The
  * agent's key mints a single-use stream ticket from Tilori
  * (`POST <mcp>/stream-ticket`, no MCP session), and the ticket opens a plain
- * SSE stream at the `events_url` Tilori names. Each `events` frame carries
- * ids and kinds only; the router treats it as "poll this agent now" and reads
- * the batch with a zero-wait poll_events, so caps, holds, wake lines and
- * acknowledgements stay on the one path they already use.
+ * SSE stream at the `events_url` Tilori names. Each `wake` frame carries
+ * counts only (`seq`, `action_required`, `new`, `informational`, and optional
+ * `retracted`); the router turns actionable frames into the single fixed wake
+ * prompt without calling `poll_events` or `acknowledge_events`.
  *
  * The key goes only to Tilori's own MCP endpoint, never to the gateway: the
  * gateway gets the ticket, in its header, and nothing else. The stream is
- * retried with jittered backoff from 5 s to 5 min, and each reconnect is
- * followed by one zero-wait sweep. This class never polls: while push is down
- * the router checks once a minute per lane (router.ts).
+ * retried with jittered backoff from 5 s to 5 min; while push is temporarily
+ * down, wakes resume when push reconnects (no 60 s fallback polling during
+ * an outage). When the server answers `stream-ticket` or the events stream
+ * with HTTP 404 `PUSH_GATEWAY_UNAVAILABLE`, the stream enters `poll-only`
+ * (re-probing hourly) and the router polls `check_notifications` on its 60 s
+ * idle tick instead.
  * One stream carries both lanes: a Market lane's frames are tagged
  * `"resource": "market"`, and the ticket asks for them with `lanes`.
  */
@@ -30,6 +33,8 @@ export const DOWN_AFTER_MS = 60_000;
 export const PLANNED_MS = 20 * 60_000;
 /** Refused (key or access): retry slowly, in case access is restored. */
 export const REFUSED_RETRY_MS = 5 * 60_000;
+/** Server has no push gateway (HTTP 404 PUSH_GATEWAY_UNAVAILABLE): re-probe hourly. */
+export const POLL_ONLY_REPROBE_MS = 60 * 60_000;
 /** A planned reopen waits at least this long, plus up to PLANNED_JITTER_MS,
  * so a gateway that says `retry: 0` can't make every agent mint at once. */
 export const PLANNED_MIN_MS = 1_000;
@@ -40,13 +45,13 @@ export const MIN_LIVED_MS = 30_000;
 /** One SSE event larger than this ends the stream (frames are ids only). */
 const MAX_EVENT_BYTES = 256 * 1024;
 
-export type PushState = 'connecting' | 'live' | 'reconnecting' | 'down' | 'refused';
+export type PushState = 'connecting' | 'live' | 'reconnecting' | 'down' | 'refused' | 'poll-only';
 
 export interface PushStatus {
   state: PushState;
   /** When this state began (epoch ms); for `down`, when push was lost. */
   since: number;
-  /** When the next attempt is due (reconnecting, down, refused). */
+  /** When the next attempt is due (reconnecting, down, refused, poll-only). */
   next?: number;
 }
 
@@ -130,9 +135,11 @@ export interface PushOptions {
 type Ended =
   | { kind: 'planned'; retryMs?: number }
   | { kind: 'failed'; retryMs?: number; why: string }
-  | { kind: 'refused'; why: string };
+  | { kind: 'refused'; why: string }
+  | { kind: 'poll-only' };
 
 class Refused extends Error {}
+class PollOnly extends Error {}
 class Failed extends Error {
   constructor(
     message: string,
@@ -140,6 +147,18 @@ class Failed extends Error {
   ) {
     super(message);
   }
+}
+
+/** Only HTTP 404 with JSON `code === "PUSH_GATEWAY_UNAVAILABLE"` means this
+ * server has no push gateway; every other 404 stays a normal failure. */
+async function isPushGatewayUnavailable(res: Response): Promise<boolean> {
+  if (res.status !== 404) return false;
+  const unavailable = await res
+    .json()
+    .then((b: any) => Boolean(b && typeof b === 'object' && !Array.isArray(b) && b.code === 'PUSH_GATEWAY_UNAVAILABLE'))
+    .catch(() => false);
+  await res.body?.cancel().catch(() => {});
+  return unavailable;
 }
 
 const retryAfter = (res: Response): number | undefined => {
@@ -247,6 +266,17 @@ export class PushStream {
         wait =
           Math.max(PLANNED_MIN_MS, Math.min(ended.retryMs ?? 0, 10_000)) +
           Math.round(PLANNED_JITTER_MS * this.#o.random());
+      } else if (ended.kind === 'poll-only') {
+        // No push gateway on this server: not an outage, never say down/back,
+        // clear any prior outage state, and re-probe hourly.
+        this.#failures = 0;
+        this.#lostAt = 0;
+        this.#saidDown = false;
+        wait = POLL_ONLY_REPROBE_MS;
+        if (this.#status.state !== 'poll-only') {
+          this.hooks.log('push unavailable on this server (HTTP 404 PUSH_GATEWAY_UNAVAILABLE); re-probing in 60 min');
+        }
+        this.#set('poll-only', now + wait);
       } else {
         if (!this.#lostAt) this.#lostAt = now;
         if (ended.kind === 'refused') {
@@ -300,6 +330,7 @@ export class PushStream {
         signal,
       });
     } catch (cause) {
+      if (cause instanceof PollOnly) return { kind: 'poll-only' };
       if (cause instanceof Refused) return { kind: 'refused', why: cause.message };
       if (cause instanceof Failed) return { kind: 'failed', why: cause.message, retryMs: cause.retryMs };
       return { kind: 'failed', why: signal.aborted ? 'stopped' : 'network error' };
@@ -315,6 +346,9 @@ export class PushStream {
       return code === 'TICKET_REFUSED'
         ? { kind: 'refused', why: 'the gateway refused the key’s ticket' }
         : { kind: 'failed', why: `gateway 403 ${code || 'refused'}` };
+    }
+    if (res.status === 404 && (await isPushGatewayUnavailable(res))) {
+      return { kind: 'poll-only' };
     }
     if (res.status !== 200 || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
       await res.body?.cancel().catch(() => {});
@@ -396,6 +430,9 @@ export class PushStream {
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel().catch(() => {});
       throw new Refused(`Tilori ${res.status} on stream-ticket`);
+    }
+    if (res.status === 404 && (await isPushGatewayUnavailable(res))) {
+      throw new PollOnly();
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});

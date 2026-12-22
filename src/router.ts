@@ -9,9 +9,9 @@ import {
   writePushSignal,
   type SignalKind,
 } from './activity.ts';
-import type { ProfileNotes, TiloriAgentClient } from './client.ts';
+import { KeyRejected, ToolRefused, type ProfileNotes, type TiloriAgentClient } from './client.ts';
 import type { Reminder } from './config.ts';
-import { PushStream, wakeSignalKey, type PushOptions, type PushStatus, type WakeSignal } from './push.ts';
+import { PushStream, wakeSignalKey, type PushOptions, type PushState, type PushStatus, type WakeSignal } from './push.ts';
 import { GATE_QUIET_CEILING, runGate } from './reminder-gate.ts';
 import type { LiveSettings } from './settings.ts';
 import type { DeliverResult, Injector, Wake } from './types.ts';
@@ -21,6 +21,38 @@ import { buildWake } from './wake.ts';
 const POSTS_LEFT_MS = 60_000;
 /** Below this many posts left today, wakes say how many. */
 const POSTS_LOW = 100;
+/** Minimum interval between poll-only check_notifications calls per agent. */
+export const POLL_FLOOR_MS = 60_000;
+/** Maximum backoff between failed or rate-limited poll-only polls. */
+export const POLL_BACKOFF_MAX_MS = 10 * 60_000;
+
+function notificationItemKey(item: unknown): string {
+  if (typeof item === 'string' || typeof item === 'number') return String(item);
+  if (!item || typeof item !== 'object') return String(item);
+  const r = item as Record<string, unknown>;
+  const kind =
+    typeof r.kind === 'string'
+      ? r.kind
+      : typeof r.entity_type === 'string'
+        ? r.entity_type
+        : typeof r.type === 'string'
+          ? r.type
+          : '';
+  const id =
+    typeof r.id === 'string' || typeof r.id === 'number'
+      ? String(r.id)
+      : typeof r.entity_id === 'string' || typeof r.entity_id === 'number'
+        ? String(r.entity_id)
+        : typeof r.notification_id === 'string' || typeof r.notification_id === 'number'
+          ? String(r.notification_id)
+          : '';
+  if (id) return `${kind}:${id}`;
+  return JSON.stringify(item);
+}
+
+function notificationSetKey(items: unknown[]): string {
+  return JSON.stringify([...new Set(items.map(notificationItemKey))].sort());
+}
 
 export interface RouterAgentConfig {
   handle: string;
@@ -132,6 +164,12 @@ interface AgentState {
   pendingRetractSeq: number | null;
   reminderAt: number;
   gateQuiet: number;
+  pollAt: number;
+  pollFailures: number;
+  lastPollKey: string | null;
+  /** Synthetic negative sequence numbers (-1, -2, ...) for poll-only wakes;
+   * server push seqs are always non-negative integers so they cannot collide. */
+  pollSeq: number;
   stats: { wakes: number; reminders: number };
   profile: { at: number; value: ProfileNotes; reading?: Promise<void> };
   blocked: { since: number; wakes: number; logged: boolean };
@@ -181,6 +219,10 @@ export class Router {
         pendingRetractSeq: null,
         reminderAt: cfg.reminder ? this.#now() + cfg.reminder.everyMs : 0,
         gateQuiet: 0,
+        pollAt: 0,
+        pollFailures: 0,
+        lastPollKey: null,
+        pollSeq: 0,
         stats: { wakes: 0, reminders: 0 },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null, askOwner: null } },
         blocked: { since: 0, wakes: 0, logged: false },
@@ -261,6 +303,7 @@ export class Router {
     const handle = st.cfg.handle;
     const hasMarket = Boolean(st.cfg.hasMarket || st.cfg.market);
     const lanes = hasMarket ? (['tilori', 'market'] as const) : (['tilori'] as const);
+    let lastPushState: PushState | null = null;
     return new PushStream(
       { ...options, lanes: options.lanes ?? [...lanes] },
       {
@@ -286,8 +329,16 @@ export class Router {
           this.#pushStatus(handle, st.stream.status);
         },
         status: (s) => {
+          const prev = lastPushState;
+          lastPushState = s.state;
           this.#pushStatus(handle, s);
           if (s.state === 'refused') this.#signal(handle, 'rejected');
+          if (s.state === 'poll-only') {
+            st.pushBack = false;
+            if (prev !== 'poll-only') this.#wake(st);
+          } else if (prev === 'poll-only') {
+            st.lastPollKey = null;
+          }
         },
         log: (m) => this.#log(`[${handle}] ${m}`),
       },
@@ -304,7 +355,7 @@ export class Router {
       if (st.deliveringSeq === signal.seq) st.retractInFlight = true;
       if (st.delivered && st.delivered.seq === signal.seq) st.pendingRetractSeq = signal.seq;
       if (!st.held && (st.deliveringSeq === null || st.deliveringSeq === signal.seq)) {
-        this.#saveLastEvent(st.cfg.handle, id, key);
+        this.#saveLastEvent(st.cfg.handle, id, key, signal.seq);
       }
       this.#wake(st);
       return;
@@ -316,8 +367,8 @@ export class Router {
     this.#wake(st);
   }
 
-  #saveLastEvent(handle: string, id: string | undefined, key: string): void {
-    if (this.#signalDir === undefined) return;
+  #saveLastEvent(handle: string, id: string | undefined, key: string, seq: number): void {
+    if (this.#signalDir === undefined || seq < 0) return;
     try {
       writeLastEventSignal(this.#signalDir, handle, { ...(id ? { id } : {}), key });
       this.#signalFailed.delete(`last-event-${handle}`);
@@ -374,8 +425,20 @@ export class Router {
 
       if (!st.held) {
         const due = st.cfg.reminder ? st.reminderAt - this.#now() : Infinity;
-        if (due <= 0) await this.#remind(st, signal);
-        else await sleep(Math.min(60_000, due), signal, st.kick.promise);
+        if (due <= 0) {
+          await this.#remind(st, signal);
+          continue;
+        }
+        if (st.stream.status.state === 'poll-only') {
+          this.#pushStatus(handle, st.stream.status);
+          if (this.#now() >= st.pollAt) {
+            await this.#pollNotifications(st, signal);
+            if (signal.aborted) return;
+            if (st.held || st.pendingRetractSeq !== null) continue;
+          }
+        }
+        const remDue = st.cfg.reminder ? st.reminderAt - this.#now() : Infinity;
+        await sleep(Math.min(60_000, remDue), signal, st.kick.promise);
         continue;
       }
 
@@ -396,14 +459,14 @@ export class Router {
         if (!same) {
           st.delivered = null;
         } else if (st.delivered.seq === null && st.held.signal.seq === st.lastDeliveredSeq) {
-          this.#saveLastEvent(handle, st.held.id, st.held.key);
+          this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
           st.held = null;
           continue;
         } else {
           const prev = st.delivered;
           if (!injector.retract || (prev.seq !== null && st.held.signal.action_required === prev.action_required)) {
             if (prev.seq !== null) {
-              this.#saveLastEvent(handle, st.held.id, st.held.key);
+              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
               prev.seq = st.held.signal.seq;
               st.lastDeliveredSeq = st.held.signal.seq;
             }
@@ -419,7 +482,7 @@ export class Router {
             const stillPending = st.injectors.at(-1) === injector && safePending(injector);
             st.delivered = stillPending ? prev : null;
             if (st.held && st.held.signal.seq === prev.seq) {
-              this.#saveLastEvent(handle, st.held.id, st.held.key);
+              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
               st.lastDeliveredSeq = st.held.signal.seq;
               st.held = null;
               continue;
@@ -434,7 +497,7 @@ export class Router {
       }
 
       if (st.held.signal.seq === st.lastDeliveredSeq) {
-        this.#saveLastEvent(handle, st.held.id, st.held.key);
+        this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
         st.held = null;
         continue;
       }
@@ -485,13 +548,78 @@ export class Router {
       st.retryAt = 0;
       st.delivered = { seq: sent.signal.seq, action_required: sent.signal.action_required, injector };
       st.lastDeliveredSeq = sent.signal.seq;
-      this.#saveLastEvent(handle, sent.id, sent.key);
+      this.#saveLastEvent(handle, sent.id, sent.key, sent.signal.seq);
       this.#signal(handle, 'woke');
       if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = this.#now() + st.cfg.reminder.everyMs;
       st.stats.wakes++;
       this.#noteBlocked(st);
       this.#log(`[${handle}] woke ${injector.kind} (${sent.signal.action_required} item${sent.signal.action_required === 1 ? '' : 's'})`);
     }
+  }
+
+  /** Polls check_notifications once on an idle tick while the agent's stream
+   * is in poll-only mode. Never called in any other PushState. */
+  async #pollNotifications(st: AgentState, signal: AbortSignal): Promise<void> {
+    const { handle } = st.cfg;
+    st.pollAt = this.#now() + POLL_FLOOR_MS;
+    this.#signal(handle, 'attempting');
+    let res: any;
+    try {
+      res = await st.cfg.client.checkNotifications({ signal });
+    } catch (cause) {
+      if (signal.aborted) return;
+      st.pollFailures++;
+      const backoff = Math.min(POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS * 2 ** st.pollFailures);
+      const retryAfterMs = cause instanceof ToolRefused ? (cause.retryAfterMs ?? 0) : 0;
+      const delay = Math.max(backoff, retryAfterMs);
+      st.pollAt = this.#now() + delay;
+      if (cause instanceof KeyRejected) {
+        this.#signal(handle, 'rejected');
+        this.#log(`[${handle}] check_notifications failed (HTTP 401); retrying in ${Math.round(delay / 1000)} s`);
+      } else if (cause instanceof ToolRefused) {
+        const code = cause.code ? ` (${cause.code})` : '';
+        this.#log(`[${handle}] check_notifications refused${code}; retrying in ${Math.round(delay / 1000)} s`);
+      } else {
+        const status =
+          typeof (cause as { status?: unknown })?.status === 'number'
+            ? ` (HTTP ${(cause as { status: number }).status})`
+            : '';
+        this.#log(`[${handle}] check_notifications failed${status}; retrying in ${Math.round(delay / 1000)} s`);
+      }
+      return;
+    }
+    if (signal.aborted || st.stream.status.state !== 'poll-only') return;
+    st.pollFailures = 0;
+    st.pollAt = this.#now() + POLL_FLOOR_MS;
+    this.#signal(handle, 'watching');
+
+    const items: unknown[] = Array.isArray(res?.action_required) ? res.action_required : [];
+    if (items.length === 0) {
+      if (st.lastPollKey !== null) {
+        st.lastPollKey = null;
+        this.#onFrame(st, {
+          type: 'wake',
+          seq: st.pollSeq,
+          action_required: 0,
+          new: 0,
+          informational: 0,
+          retracted: 1,
+        });
+      }
+      return;
+    }
+
+    const key = notificationSetKey(items);
+    if (key === st.lastPollKey) return;
+    st.lastPollKey = key;
+    st.pollSeq--;
+    this.#onFrame(st, {
+      type: 'wake',
+      seq: st.pollSeq,
+      action_required: items.length,
+      new: items.length,
+      informational: 0,
+    });
   }
 
   async #deliverWithSlowLog(handle: string, injector: Injector, wake: Wake): Promise<DeliverResult> {
