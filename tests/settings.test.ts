@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { configPath, loadConfig, type TiloriConfig } from '../src/config.ts';
 import { Router } from '../src/router.ts';
-import { SETTABLE, applyChanges, followConfig, liveSettings, parseAssignment, resetEdit, showText } from '../src/settings.ts';
+import { SETTABLE, applyChanges, followConfig, liveSettings, logIgnoredKeys, parseAssignment, resetEdit, showText } from '../src/settings.ts';
 import { directRouter } from '../src/watch.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
 import { allowHome } from './allow-home.ts';
@@ -274,6 +274,12 @@ describe('config command', () => {
     for (const key of ['wakes_per_hour', 'direct_wakes_per_hour', 'pause_seconds', 'post_wake_minutes', 'wake_filter']) {
       expect(ignoredLines[0]).toContain(key);
     }
+  });
+
+  test('a null agent entry in config.json is read as empty', () => {
+    const logs: string[] = [];
+    logIgnoredKeys(JSON.parse('{"url":"https://x.test","agents":{"scout":null}}'), ['scout', 'gone'], (m) => logs.push(m));
+    expect(logs).toEqual([]);
   });
 
   test('the help text lists every settable key with its bounds', async () => {

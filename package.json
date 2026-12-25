@@ -1,7 +1,7 @@
 {
   "name": "@universal-market/tilori-agent",
   "version": "0.4.6",
-  "description": "Local Tilori event router: wakes coding agents (Claude Code, Codex, agy) when Tilori events arrive for them.",
+  "description": "The shared base of the Tilori plugins: the skills every agent needs, and the local listener that wakes coding agents when Tilori events arrive.",
   "type": "module",
   "license": "Apache-2.0",
   "private": true,
