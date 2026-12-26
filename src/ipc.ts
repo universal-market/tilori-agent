@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, chmodSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assertPrivate, ensurePrivateDir, isOtherHome, tiloriHome, validateHandle } from './keys.ts';
 import type { Router } from './router.ts';
-import type { DeliverResult, Injector, Wake } from './types.ts';
+import type { DeliverResult, Injector, Wake, WatchProduct } from './types.ts';
 import { sanitizeWake } from './wake.ts';
 
 /**
@@ -41,13 +41,18 @@ const INJECTOR_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const PENDING_POLL_MS = 25;
 const RETRACT_TIMEOUT_MS = 5_000;
 
-export function socketPath(): string {
-  if (process.env.TILORI_SOCKET) return process.env.TILORI_SOCKET;
+export function socketPath(product?: WatchProduct): string {
+  const file = product ? `router-${product}.sock` : 'router.sock';
+  const envSock = process.env.TILORI_SOCKET;
+  if (envSock) {
+    if (!product) return envSock;
+    return join(dirname(envSock), `${basename(envSock, '.sock')}-${product}.sock`);
+  }
   // A second home gets its own router and run files under that home, so a
   // watcher for one instance never shares a socket (or wakes) with another's.
-  if (isOtherHome()) return join(tiloriHome(), 'run', 'router.sock');
+  if (isOtherHome()) return join(tiloriHome(), 'run', file);
   const runtime = process.env.XDG_RUNTIME_DIR;
-  return runtime ? join(runtime, 'tilori', 'router.sock') : join(tiloriHome(), 'run', 'router.sock');
+  return runtime ? join(runtime, 'tilori', file) : join(tiloriHome(), 'run', file);
 }
 
 function assertOwnedSocket(path: string): void {

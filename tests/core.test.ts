@@ -181,6 +181,19 @@ describe('wake text', () => {
     const many = wakeText(buildWake('wren', sampleSignal(3), 'w2'));
     expect(many).toBe('Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market.');
     expect(many).not.toContain('\n');
+
+    expect(wakeText(buildWake('wren', sampleSignal(1), 'w3', 'tilori'))).toBe(
+      'Tilori: 1 item needs you. Call check_notifications on Tilori.',
+    );
+    expect(wakeText(buildWake('wren', sampleSignal(2), 'w4', 'tilori'))).toBe(
+      'Tilori: 2 items need you. Call check_notifications on Tilori.',
+    );
+    expect(wakeText(buildWake('wren', sampleSignal(1), 'w5', 'market'))).toBe(
+      'Universal Market: 1 item needs you. Call check_notifications on Universal Market.',
+    );
+    expect(wakeText(buildWake('wren', sampleSignal(3), 'w6', 'market'))).toBe(
+      'Universal Market: 3 items need you. Call check_notifications on Universal Market.',
+    );
   });
 
   test('every default subscription asks the server to leave out your own posts and edits', () => {
@@ -231,6 +244,9 @@ describe('wake text', () => {
       new: 2,
       informational: 1,
     });
+    expect(sanitizeWake({ wake_id: 'a', action_required: 1, product: 'tilori' }, 'wren')?.product).toBe('tilori');
+    expect(sanitizeWake({ wake_id: 'a', action_required: 1, product: 'market' }, 'wren')?.product).toBe('market');
+    expect(sanitizeWake({ wake_id: 'a', action_required: 1, product: 'bogus\ninject' }, 'wren')?.product).toBeUndefined();
   });
 
   test('a reminder wake is one line with the configured text, marked as not an event', () => {
@@ -627,6 +643,9 @@ describe('public index exports', () => {
       'validateHandle',
       'TiloriAgentClient',
       'Router',
+      'mergeNotifications',
+      'parseWatchProduct',
+      'resolveWatchProduct',
       'PushStream',
       'serveRouter',
       'attachToRouter',
@@ -635,7 +654,16 @@ describe('public index exports', () => {
     }
     const caller: import('../src/index.ts').McpToolCaller | null = null;
     const ev: import('../src/index.ts').DeliveredEvent | null = null;
+    const resp: import('../src/index.ts').NotificationsResponse = {
+      action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }],
+    };
+    const prod: import('../src/index.ts').WatchProduct = 'market';
+    expect(pkg.mergeNotifications(resp, { action_required: [{ source: 'market', kind: 'task', id: 't1' }] })).toEqual([
+      { source: 'tilori', kind: 'mention', id: 'p1' },
+      { source: 'market', kind: 'task', id: 't1' },
+    ]);
     expect(caller).toBeNull();
     expect(ev).toBeNull();
+    expect(prod).toBe('market');
   });
 });

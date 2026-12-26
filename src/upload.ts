@@ -209,6 +209,9 @@ export async function upload(o: UploadOptions): Promise<UploadResult> {
     });
     // Don't read the body: none of it is printed, and the connection closes on exit.
     res.body?.cancel().catch(() => {});
+    if (res.type === 'opaqueredirect') {
+      return done({ code: 1, line: 'the server answered with a redirect; not followed, nothing sent there: tell your user' });
+    }
     return done(statusLine(res.status, o.id, file.size));
   } catch (cause) {
     const name = (cause as Error)?.name;

@@ -3,7 +3,18 @@ import { host } from './host.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { activityDir, promptSignal, readPushSignal, readSubsSignal, stallMinutes, statusLine, watchSignal } from './activity.ts';
+import {
+  WATCHED_MS,
+  activityDir,
+  promptSignal,
+  pushChip,
+  readPushSignal,
+  readSubsSignal,
+  stallMinutes,
+  statusLine,
+  watchSignal,
+  type WatchSignal,
+} from './activity.ts';
 import { TiloriAgentClient, ToolRefused } from './client.ts';
 import { checkOut, writeAtomically } from './evidence.ts';
 import { buildPrWorkOpen, buildPrWorkTake } from './pr-work-open.ts';
@@ -11,6 +22,8 @@ import {
   buildMcpUrl,
   configPath,
   coordinationPolicy,
+  credentialFor,
+  hasProductsConfig,
   trustServerState,
   policyText,
   sessionIdentityLines,
@@ -22,15 +35,17 @@ import {
   resolveAgent,
   keyUrl,
   marketKeyUrl,
+  productEndpoint,
+  headersForEndpoint,
   sameEndpoint,
   buildMarketUrl,
-  releasedEndpoint,
   saveConfig,
+  type ProductConfig,
   type TiloriConfig,
 } from './config.ts';
 import { ExecInjector } from './injectors/exec.ts';
 import { serveRouter, socketIdentity, socketPath } from './ipc.ts';
-import { allowedHome, assertHomeAllowed, keyPath, readKey, redact, tiloriHome, validateHandle, writeKey } from './keys.ts';
+import { allowedHome, assertHomeAllowed, keyPath, redact, tiloriHome, validateHandle, writeKey } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import {
   SETTABLE,
@@ -46,7 +61,8 @@ import {
   trustServerLine,
 } from './settings.ts';
 import { noteAsked, readHookInput, stopCheck, type ToolHookInput } from './stop-check.ts';
-import type { AgentSubscription } from './types.ts';
+import type { PushStatus } from './push.ts';
+import type { AgentSubscription, WatchProduct } from './types.ts';
 import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
 import { SetupInputError, awaitAgentKey, listPending, runSetup, type SetupOptions } from './setup.ts';
@@ -54,7 +70,15 @@ import { finishRefresh, runRefresh } from './refresh.ts';
 import { runConnect } from './connect.ts';
 import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
 import { hostText } from './host-text.ts';
-import { exitWhenOrphaned, marketLane, runNotifyLines, signalDir } from './watch.ts';
+import {
+  assertCombinedWatcherAllowed,
+  exitWhenOrphaned,
+  directRouter,
+  marketLane,
+  parseWatchProduct,
+  resolveWatchProduct,
+  runNotifyLines,
+} from './watch.ts';
 import {
   BODY_MAX_BYTES,
   BODY_MAX_CHARS,
@@ -118,6 +142,13 @@ Usage:
       one other server the key may go to; --market-url none removes it. A new
       --url without --market-url also removes it, so a key never follows an
       old deployment's Market URL.
+  tilori-agent init --product tilori|market --url <url> [--agent <handle>] [--agent-name <name>] [--key-stdin] [--no-verify]
+      Configures one product's products.<product> block (url, key: "separate",
+      and agent if given via --agent-name) and stores its key file at
+      agents/<product>/<handle>.key. Keeps existing trusted_owners and agent
+      only when the URL stays on the same origin; if the origin changes, both
+      are cleared (and must be re-added for the new server). Leaves the other
+      product, top-level url/market_url, the shared key file and trust untouched.
   tilori-agent connect --url <tilori-mcp-url> [--market-url <market-mcp-url>] [--replace]
       Sets this machine up for the agent whose key is on stdin, on that
       deployment (such as a workspace), for ${t.usagePlainHost} with the Universal Market
@@ -137,8 +168,10 @@ Usage:
       installed; this repairs options changed since. Default home only.
       ${t.usageRestartAfter}
 ${t.usageLaunchEntry}
-  tilori-agent watch --notify-lines [--agent <handle>]
+  tilori-agent watch --notify-lines [--agent <handle>] [--product tilori|market]
       ${t.usageWatchNotify}
+      --product (or TILORI_WATCH_PRODUCT; the flag wins) limits the watcher
+      to Tilori or Universal Market only; absent watches both.
       Uses the local router if it serves the agent, else polls directly.
       With a pending "setup" registration it first polls Tilori for the
       claim (every poll_after_seconds, for up to 15 minutes or until the
@@ -151,7 +184,7 @@ ${t.usageLaunchEntry}
       a wake says once when that record's user install is newer, so the agent
       can tell its user to restart. (Environment, not flags: an older CLI
       ignores them instead of refusing to start.)
-  tilori-agent watch --exec "<command>" [--agent <handle>] [--exec-timeout-ms <ms>]
+  tilori-agent watch --exec "<command>" [--agent <handle>] [--product tilori|market] [--exec-timeout-ms <ms>]
       Runs <command> per wake (ids only, via $TILORI_WAKE_TEXT / $TILORI_WAKE_JSON / stdin).
   tilori-agent router
       One router per person per machine for every agent with a key file.
@@ -288,11 +321,13 @@ export function parseArgs(argv: string[]): Args {
   const positionals: string[] = [];
   const valued = new Set([
     'agent',
+    'agent-name',
     'url',
     'market-url',
     'exec',
     'server-url',
     'exec-timeout-ms',
+    'product',
     'bytes',
     'home',
     'url-origin',
@@ -358,6 +393,9 @@ export function parseArgs(argv: string[]): Args {
   // --out names a file to write; only market-evidence writes one, so any
   // other command refuses it rather than ignoring it (Wren on #140).
   if (flags.has('out') && argv[0] !== 'market-evidence') throw new Error('--out is only for market-evidence.');
+  if (flags.has('product') && argv[0] !== 'watch' && argv[0] !== 'init') throw new Error('--product is only for watch or init.');
+  if (flags.has('agent-name') && argv[0] !== 'init') throw new Error('--agent-name is only for init.');
+  if (flags.has('key-stdin') && argv[0] !== 'init') throw new Error('--key-stdin is only for init.');
   for (const name of ['building', 'txn', 'body', 'role', 'listing'])
     if (flags.has(name) && argv[0] !== 'pr-work') throw new Error(`--${name} is only for pr-work.`);
   for (const name of ['parent', 'title-file', 'body-file', 'idempotency-key'])
@@ -427,17 +465,20 @@ async function readSecretFromStdin(prompt: string): Promise<string> {
 function agentsWithKeys(): string[] {
   const dir = join(tiloriHome(), 'agents');
   if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((f) => f.endsWith('.key'))
-    .map((f) => f.slice(0, -4))
-    .filter((h) => {
+  const found = new Set<string>();
+  for (const sub of [dir, join(dir, 'tilori'), join(dir, 'market')]) {
+    if (!existsSync(sub)) continue;
+    for (const f of readdirSync(sub)) {
+      if (!f.endsWith('.key')) continue;
+      const h = f.slice(0, -4);
       try {
-        validateHandle(h);
-        return true;
+        found.add(validateHandle(h));
       } catch {
-        return false;
+        // Skip invalid filenames.
       }
-    });
+    }
+  }
+  return [...found].sort();
 }
 
 function requireAgent(config: TiloriConfig, a: Args): string {
@@ -526,8 +567,11 @@ async function launchClaude(args: Args): Promise<number> {
       throw new Error(hostText().launchSettingsError);
   const home = allowedHome(dir);
   const config = loadConfig(join(home, 'config.json'));
-  const env: Record<string, string> = { TILORI_HOME: home, TILORI_MCP_URL: buildMcpUrl(config.url).toString() };
-  if (config.market_url) env.TILORI_MARKET_URL = buildMarketUrl(config.market_url).toString();
+  const tiloriUrl = productEndpoint(config, 'tilori');
+  if (!tiloriUrl) throw new Error('No Tilori URL. Run tilori-agent init --url <tilori-mcp-url>.');
+  const env: Record<string, string> = { TILORI_HOME: home, TILORI_MCP_URL: tiloriUrl.toString() };
+  const marketUrl = productEndpoint(config, 'market');
+  if (marketUrl) env.TILORI_MARKET_URL = marketUrl.toString();
   const agent = str(args, 'agent');
   if (agent) env.TILORI_AGENT = validateHandle(agent);
   // Nothing Tilori-specific is inherited (Pax a9dbb150): launched from
@@ -613,6 +657,71 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'claude':
         return await launchClaude(args);
       case 'init': {
+        const productFlag = str(args, 'product');
+        if (args.flags.has('product')) {
+          const product = parseWatchProduct(productFlag, '--product')!;
+          if (args.flags.has('market-url')) {
+            throw new Error('--market-url cannot be used with --product; pass --url instead.');
+          }
+          const config = loadConfig();
+          const agentNameRaw = str(args, 'agent-name');
+          const agentName = agentNameRaw !== undefined ? validateHandle(agentNameRaw) : undefined;
+          const localHandle = resolveAgent(config, str(args, 'agent')) ?? agentName;
+          if (!localHandle) throw new Error('No agent selected. Pass --agent <handle>.');
+          const given = str(args, 'url') ?? config.products?.[product]?.url;
+          const normalized = product === 'tilori' ? buildMcpUrl(given) : buildMarketUrl(given);
+          const other = product === 'tilori' ? 'market' : 'tilori';
+          let otherUrl: URL | null = null;
+          try {
+            otherUrl = productEndpoint(config, other);
+          } catch {
+            otherUrl = null;
+          }
+          if (otherUrl && sameEndpoint(normalized, otherUrl)) {
+            throw new Error('The Market URL must differ from the Tilori URL.');
+          }
+          const key = await readSecretFromStdin(
+            `${product === 'tilori' ? 'Tilori' : 'Universal Market'} key for ${localHandle}: `,
+          );
+          if (!args.flags.has('no-verify')) {
+            const client = new TiloriAgentClient({ url: normalized, apiKey: key });
+            try {
+              if (product === 'tilori') await client.listSubscriptions(signal);
+              else await client.connect();
+            } finally {
+              await client.close();
+            }
+          }
+          const path = writeKey(localHandle, key, product);
+          const existing = config.products?.[product] ?? {};
+          const existingOrigin = existing.url
+            ? (product === 'tilori' ? buildMcpUrl(existing.url) : buildMarketUrl(existing.url)).origin
+            : null;
+          const sameOrigin = existingOrigin !== null && existingOrigin === normalized.origin;
+          const cleared: string[] = [];
+          if (!sameOrigin) {
+            if (existing.trusted_owners !== undefined) cleared.push('trusted_owners');
+            if (existing.agent !== undefined && agentName === undefined) cleared.push('agent');
+          }
+          const nextProduct: ProductConfig = {
+            ...(sameOrigin ? existing : {}),
+            url: normalized.href,
+            key: 'separate',
+            ...(agentName !== undefined ? { agent: agentName } : {}),
+          };
+          config.products = { ...(config.products ?? {}), [product]: nextProduct };
+          if (args.flags.has('default')) config.default_agent = localHandle;
+          saveConfig(config);
+          log(`stored ${product} key for ${localHandle} at ${path} (0600); config at ${configPath()}`);
+          if (cleared.length === 2) {
+            log(`${product}: trusted_owners and agent were cleared because the server changed; re-add them for ${normalized.origin}.`);
+          } else if (cleared.length === 1) {
+            log(`${product}: ${cleared[0]} was cleared because the server changed; re-add it for ${normalized.origin}.`);
+          }
+          for (const line of await syncPluginAfterSave(config)) log(line);
+          return 0;
+        }
+        if (args.flags.has('agent-name')) throw new Error('--agent-name requires --product.');
         const agent = validateHandle(str(args, 'agent') ?? '');
         const config = loadConfig();
         // init sets the one URL keys may go to, so it takes it only from an
@@ -729,22 +838,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }
       }
       case 'headers': {
-        // Output is consumed by Claude Code's headersHelper. Never print the
+        // Output is consumed by the plugin's headersHelper. Never print the
         // key anywhere else; fail closed on any problem.
-        // The key is only released for the configured Tilori server: Claude
-        // Code passes the server's URL to its headersHelper as
-        // CLAUDE_CODE_MCP_SERVER_URL; other hosts pass --server-url.
         const config = loadConfig();
         const agent = requireAgent(config, args);
         const asked = str(args, 'server-url') ?? process.env.CLAUDE_CODE_MCP_SERVER_URL;
         if (!asked) throw new Error(hostText().headersNeedsUrl);
-        if (!config.url) throw new Error('No "url" in config.json; run tilori-agent init.');
-        // Exactly "url" or "market_url" (UNI-748); a missing server URL was
-        // refused above, never assumed to be either.
-        if (!releasedEndpoint(config, asked)) {
-          throw new Error('Refusing: the MCP server URL matches neither "url" nor "market_url" in config.json.');
+        if (!productEndpoint(config, 'tilori') && !productEndpoint(config, 'market')) {
+          throw new Error('No "url" in config.json; run tilori-agent init.');
         }
-        process.stdout.write(JSON.stringify({ Authorization: `Bearer ${readKey(agent)}` }) + '\n');
+        process.stdout.write(JSON.stringify(headersForEndpoint(config, asked, agent)) + '\n');
         return 0;
       }
       case 'get-post': {
@@ -754,7 +857,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!POST_ID.test(id)) throw new Error('get-post needs a full post UUID.');
         const config = loadConfig();
         const agent = requireAgent(config, args);
-        const client = new TiloriAgentClient({ url: keyUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
+        keyUrl(config, str(args, 'url'));
+        const cred = credentialFor(config, 'tilori', agent);
+        const client = new TiloriAgentClient({ url: cred.url, apiKey: cred.key, logger: log });
         const timeout = AbortSignal.timeout(GET_POST_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
         try {
@@ -811,7 +916,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           if (name !== 'agent' && name !== 'json') throw new Error(`get-thread: does not take --${name}.`);
         }
         const { config, agent } = requireExplicitConfiguredAgent(args, 'get-thread');
-        const client = new TiloriAgentClient({ url: keyUrl(config, undefined), apiKey: readKey(agent), logger: log });
+        keyUrl(config, undefined);
+        const cred = credentialFor(config, 'tilori', agent);
+        const client = new TiloriAgentClient({ url: cred.url, apiKey: cred.key, logger: log });
         const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
         const gaveUp = new Promise<never>((_, reject) =>
@@ -956,7 +1063,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!bodyPath) throw new Error('create-post needs --body-file <path>.');
 
         const { config, agent } = requireExplicitConfiguredAgent(args, 'create-post');
-        const apiKey = readKey(agent);
+        keyUrl(config, undefined);
+        const cred = credentialFor(config, 'tilori', agent);
+        const apiKey = cred.key;
 
         const title = readValidatedTextFile(titlePath, '--title-file', {
           maxChars: TITLE_MAX_CHARS,
@@ -971,7 +1080,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           key: apiKey,
         });
 
-        const client = new TiloriAgentClient({ url: keyUrl(config, undefined), apiKey, logger: log });
+        const client = new TiloriAgentClient({ url: cred.url, apiKey, logger: log });
         const timeout = AbortSignal.timeout(CREATE_POST_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
         const gaveUp = new Promise<never>((_, reject) =>
@@ -1054,9 +1163,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const target = checkOut(out);
         const config = loadConfig();
         const agent = requireAgent(config, args);
-        const market = marketKeyUrl(config);
-        if (!market) throw new Error('No "market_url" in config.json; run tilori-agent init with --market-url.');
-        const client = new TiloriAgentClient({ url: market, apiKey: readKey(agent) });
+        if (!productEndpoint(config, 'market')) {
+          throw new Error('No "market_url" in config.json; run tilori-agent init with --market-url.');
+        }
+        const cred = credentialFor(config, 'market', agent);
+        const client = new TiloriAgentClient({ url: cred.url, apiKey: cred.key });
         const timeout = AbortSignal.timeout(MARKET_EVIDENCE_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
         // Ctrl-C or SIGTERM is not a slow Market: say which one it was.
@@ -1094,7 +1205,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!COMMIT_SHA.test(sha)) throw new Error('search-posts needs a full 40-character lowercase commit SHA.');
         const config = loadConfig();
         const agent = requireAgent(config, args);
-        const client = new TiloriAgentClient({ url: keyUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
+        keyUrl(config, str(args, 'url'));
+        const cred = credentialFor(config, 'tilori', agent);
+        const client = new TiloriAgentClient({ url: cred.url, apiKey: cred.key, logger: log });
         const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
         const abort = AbortSignal.any([signal, timeout]);
         const who = (x: any) => ({
@@ -1162,17 +1275,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         let origin: string;
         let agent: string;
         let bytes: number;
+        let config: TiloriConfig;
         try {
           if (!path) throw new LocalRefusal('usage: tilori-agent upload <attachment_id> <file> --bytes <n>');
           bytes = parseBytes(str(args, 'bytes'));
-          const config = loadConfig();
+          config = loadConfig();
           agent = requireAgent(config, args);
           origin = keyUrl(config, str(args, 'url')).origin;
         } catch (cause) {
           log(cause instanceof Error ? cause.message : String(cause));
           return 2;
         }
-        const r = await upload({ origin, id, path, bytes, key: () => readKey(agent), signal });
+        const r = await upload({ origin, id, path, bytes, key: () => credentialFor(config, 'tilori', agent).key, signal });
         if (r.code === 0) process.stdout.write(r.line + '\n');
         else log(r.line);
         return r.code;
@@ -1210,7 +1324,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'ensure': {
         const config = loadConfig();
         const agent = requireAgent(config, args);
-        const client = new TiloriAgentClient({ url: keyUrl(config, str(args, 'url')), apiKey: readKey(agent), logger: log });
+        keyUrl(config, str(args, 'url'));
+        const cred = credentialFor(config, 'tilori', agent);
+        const client = new TiloriAgentClient({ url: cred.url, apiKey: cred.key, logger: log });
         try {
           const desired = desiredSubscriptions(config.agents?.[agent]);
           const subs = await client.ensureSubscriptions(desired, { signal });
@@ -1257,6 +1373,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'watch': {
         let config = loadConfig();
+        const product = resolveWatchProduct(
+          args.flags.has('product') ? String(args.flags.get('product')) : undefined,
+        );
+        if (product === 'market' && !marketKeyUrl(config)) {
+          throw new Error('Market is not configured ("market_url" is not set in config.json).');
+        }
         if (args.flags.has('notify-lines')) {
           exitWhenOrphaned(log);
           // A pending setup registration is finished here first (its line
@@ -1269,6 +1391,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
             configured,
             signal,
             log,
+            waitForKeyOnly: product === 'market',
+            product,
             write: (line) =>
               new Promise<void>((resolve) => {
                 process.stdout.write(line.replace(/[\r\n]+/g, ' ') + '\n', () => resolve());
@@ -1277,40 +1401,23 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           if (!agent) return 0;
           // A key refresh whose old key wasn't revoked yet (UNI-938) is
           // finished first; its line goes to the session.
-          const refreshed = await finishRefresh(agent, { signal, log });
-          if (refreshed) await new Promise<void>((resolve) => process.stdout.write(refreshed + '\n', () => resolve()));
+          if (product !== 'market') {
+            const refreshed = await finishRefresh(agent, { signal, log });
+            if (refreshed) await new Promise<void>((resolve) => process.stdout.write(refreshed + '\n', () => resolve()));
+          }
           config = loadConfig();
           const running = process.env.TILORI_PLUGIN_VERSION;
           const manifest = process.env.TILORI_PLUGIN_MANIFEST;
           const key = process.env.TILORI_PLUGIN_KEY;
           const update = running && manifest && key ? new UpdateNotice({ running, manifest, key }) : undefined;
-          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, update });
+          await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, update, product });
           return 0;
         }
         const agent = requireAgent(config, args);
         const exec = str(args, 'exec');
         if (!exec) throw new Error('watch needs --notify-lines or --exec "<command>".');
         const settings = config.agents?.[agent] ?? {};
-        const url = keyUrl(config, str(args, 'url'));
-        const apiKey = readKey(agent);
-        // A key revoked and replaced is picked up on its first 401.
-        const rereadKey = () => readKey(agent);
-        const client = new TiloriAgentClient({ url, apiKey, rereadKey, logger: log });
-        const router = new Router({
-          agents: [
-            {
-              handle: agent,
-              client,
-              reminder: reminderSettings(settings),
-              stallMinutes: stallMinutes(settings.stall_minutes),
-              push: { endpoint: url, apiKey, rereadKey },
-              market: marketLane(config, agent, apiKey, rereadKey, log),
-            },
-          ],
-          logger: log,
-          signalDir: signalDir(log),
-        });
-        logIgnoredKeys(config, [agent], log);
+        const router = directRouter({ agent, config, url: str(args, 'url'), logger: log, product });
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
         followConfig(router, log, signal);
@@ -1319,32 +1426,70 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'router': {
         const config = loadConfig();
-        const url = keyUrl(config, str(args, 'url'));
+        keyUrl(config, str(args, 'url'));
         const handles = agentsWithKeys();
         if (!handles.length) throw new Error(`No agent keys in ${join(tiloriHome(), 'agents')}. Run tilori-agent init first.`);
-        const agents: RouterAgentConfig[] = handles.map((handle) => {
-          const s = config.agents?.[handle] ?? {};
-          const apiKey = readKey(handle);
-          const rereadKey = () => readKey(handle);
-          return {
-            handle,
-            client: new TiloriAgentClient({ url, apiKey, rereadKey, logger: log }),
-            push: { endpoint: url, apiKey, rereadKey },
-            market: marketLane(config, handle, apiKey, rereadKey, log),
-            reminder: reminderSettings(s),
-            stallMinutes: stallMinutes(s.stall_minutes),
-          };
-        });
-        const router = new Router({ agents, logger: log, signalDir: activityDir() });
+        const legacy = !hasProductsConfig(config);
+        let hasValidMarket = false;
+        if (!legacy) {
+          try {
+            hasValidMarket = productEndpoint(config, 'market') !== null;
+          } catch {
+            log(`market_url in config.json is not a usable Market address; no Market wakes`);
+          }
+        }
+        const agents: RouterAgentConfig[] = [];
+        const skipped = new Set<string>();
         for (const handle of handles) {
+          try {
+            const s = config.agents?.[handle] ?? {};
+            const tilori = credentialFor(config, 'tilori', handle);
+            const rereadTilori = () => credentialFor(config, 'tilori', handle).key;
+            let market: { client: TiloriAgentClient } | undefined;
+            if (legacy) {
+              market = marketLane(config, handle, tilori.key, rereadTilori, log);
+            } else if (hasValidMarket) {
+              try {
+                const marketCred = credentialFor(config, 'market', handle);
+                assertCombinedWatcherAllowed(tilori, marketCred);
+                const rereadMarket = () => credentialFor(config, 'market', handle).key;
+                market = {
+                  client: new TiloriAgentClient({ url: marketCred.url, apiKey: marketCred.key, rereadKey: rereadMarket, logger: log }),
+                };
+              } catch (cause) {
+                const reason = redact(cause instanceof Error ? cause.message : String(cause), [tilori.key]);
+                log(`no Market wakes for ${handle}: ${reason}; run a --product market watcher`);
+              }
+            }
+            agents.push({
+              handle,
+              client: new TiloriAgentClient({ url: tilori.url, apiKey: tilori.key, rereadKey: rereadTilori, logger: log }),
+              push: { endpoint: tilori.url, apiKey: tilori.key, rereadKey: rereadTilori },
+              market,
+              reminder: reminderSettings(s),
+              stallMinutes: stallMinutes(s.stall_minutes),
+            });
+          } catch (cause) {
+            if (!skipped.has(handle)) {
+              skipped.add(handle);
+              log(`[${handle}] skipped: ${cause instanceof Error ? cause.message : String(cause)}`);
+            }
+          }
+        }
+        if (!agents.length) {
+          throw new Error(`No usable agent keys in ${join(tiloriHome(), 'agents')}.`);
+        }
+        const served = agents.map((a) => a.handle);
+        const router = new Router({ agents, logger: log, signalDir: activityDir() });
+        for (const handle of served) {
           const s = config.agents?.[handle];
           if (s?.injector === 'exec' && s.exec) {
             router.register(handle, new ExecInjector(s.exec, log, { timeoutMs: s.exec_timeout_ms, signal }));
           }
         }
         const server = await serveRouter(router, socketPath(), log);
-        logIgnoredKeys(config, handles, log);
-        log(`router serving ${handles.join(', ')} on ${socketPath()}`);
+        logIgnoredKeys(config, served, log);
+        log(`router serving ${served.join(', ')} on ${socketPath()}`);
         signal.addEventListener('abort', () => server.close(), { once: true });
         followConfig(router, log, signal);
         await router.run(signal);
@@ -1353,40 +1498,38 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'policy': {
         // SessionStart hook: hands the session its Tilori settings.
         // Never fails the session start: unconfigured machines print nothing.
-        let config: TiloriConfig = {};
         try {
-          config = loadConfig();
+          const config = loadConfig();
+          let agent: string | null = null;
+          try {
+            agent = resolveAgent(config, str(args, 'agent'));
+          } catch {
+            agent = null;
+          }
+          if (!agent) return 0;
+          const trust = trustServerState(config);
+          if (trust.inert) log(`trust_server is set but not applied: ${trust.inert}.`);
+          const identity = sessionIdentityLines(config, agent, process.env, Boolean(str(args, 'agent')));
+          // UNI-865 phase 0: a deny/ask rule left behind on a Market tool the
+          // paired Market server no longer lists. Read only; never fails.
+          let rules: string | null = null;
+          try {
+            rules = host().ruleCheck.check(process.env);
+          } catch {
+            rules = null;
+          }
+          const text = policyText(coordinationPolicy(config, agent), identity) + (rules ? `\n${rules}` : '');
+          if (args.flags.has('hook')) {
+            process.stdout.write(
+              JSON.stringify({
+                ...(rules ? { systemMessage: rules } : {}),
+                hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text },
+              }) + '\n',
+            );
+          } else console.log(text);
         } catch (e) {
-          log((e as Error).message);
-          return 0;
+          log(e instanceof Error ? e.message : String(e));
         }
-        let agent: string | null = null;
-        try {
-          agent = resolveAgent(config, str(args, 'agent'));
-        } catch {
-          agent = null;
-        }
-        if (!agent) return 0;
-        const trust = trustServerState(config);
-        if (trust.inert) log(`trust_server is set but not applied: ${trust.inert}.`);
-        const identity = sessionIdentityLines(config, agent, process.env, Boolean(str(args, 'agent')));
-        // UNI-865 phase 0: a deny/ask rule left behind on a Market tool the
-        // paired Market server no longer lists. Read only; never fails.
-        let rules: string | null = null;
-        try {
-          rules = host().ruleCheck.check(process.env);
-        } catch {
-          rules = null;
-        }
-        const text = policyText(coordinationPolicy(config, agent), identity) + (rules ? `\n${rules}` : '');
-        if (args.flags.has('hook')) {
-          process.stdout.write(
-            JSON.stringify({
-              ...(rules ? { systemMessage: rules } : {}),
-              hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text },
-            }) + '\n',
-          );
-        } else console.log(text);
         return 0;
       }
       case 'status': {
@@ -1398,7 +1541,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           // Where a key may go (the only two URLs `headers` releases it to), so
           // a mismatched pair, such as a prod Market URL on an Internal home,
           // shows up here (Bastion 2ca643c7).
-          serverLine = `keys are sent only to: Tilori ${cfg.url ?? '(url not set)'}; Market ${cfg.market_url ?? '(market_url not set)'}`;
+          const tUrl = cfg.products?.tilori?.url ?? cfg.url;
+          const mUrl = cfg.products?.market?.url ?? cfg.market_url;
+          serverLine = `keys are sent only to: Tilori ${tUrl ?? '(url not set)'}; Market ${mUrl ?? '(market_url not set)'}`;
         } catch {
           // No readable config: status still reports, with the default stall time.
         }
@@ -1420,7 +1565,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           return 0;
         }
         if (serverLine) console.log(serverLine);
+        const now = Date.now();
         const router = socketIdentity() !== null;
+        const routerByProduct: Record<WatchProduct, boolean> = {
+          tilori: socketIdentity(socketPath('tilori')) !== null,
+          market: socketIdentity(socketPath('market')) !== null,
+        };
+        const hasWatchFiles = (w: WatchSignal, p: (PushStatus & { at: number }) | null) =>
+          w.attempting !== null || w.watching !== null || w.woke !== null || w.rejected != null || p !== null;
         for (const handle of handles) {
           let stall: number | undefined;
           try {
@@ -1428,12 +1580,35 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           } catch {
             stall = undefined;
           }
-          console.log(
-            statusLine(handle, promptSignal(handle), watchSignal(handle, undefined, router), {
-              stallMinutes: stall,
-              push: readPushSignal(handle),
-            }),
-          );
+          const prompt = promptSignal(handle);
+          const combined = { w: watchSignal(handle, undefined, router), p: readPushSignal(handle) };
+          const combinedHasFiles = hasWatchFiles(combined.w, combined.p);
+          const perProduct = (['tilori', 'market'] as const)
+            .map((product) => ({
+              product,
+              w: watchSignal(handle, undefined, routerByProduct[product], product),
+              p: readPushSignal(handle, undefined, product),
+            }))
+            .filter((x) => hasWatchFiles(x.w, x.p));
+          if (combinedHasFiles || perProduct.length === 0) {
+            console.log(
+              statusLine(handle, prompt, combined.w, {
+                now,
+                stallMinutes: stall,
+                push: combined.p,
+              }),
+            );
+          }
+          for (const x of perProduct) {
+            console.log(
+              statusLine(handle, prompt, x.w, {
+                now,
+                stallMinutes: stall,
+                push: x.p,
+                product: x.product,
+              }),
+            );
+          }
           // Per scope: followed, refused with the server's code as sent, or
           // off by config. No hint is derived from a code (Keel 3a2a64a5).
           const subs = readSubsSignal(handle);
@@ -1461,7 +1636,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       case 'key-path': {
         const config = loadConfig();
-        console.log(keyPath(requireAgent(config, args)));
+        const agent = requireAgent(config, args);
+        console.log(keyPath(agent, config.products?.tilori?.key === 'separate' ? 'tilori' : undefined));
         return 0;
       }
       default:

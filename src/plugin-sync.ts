@@ -1,4 +1,4 @@
-import { buildMarketUrl, buildMcpUrl, sameEndpoint, type TiloriConfig } from './config.ts';
+import { buildMarketUrl, buildMcpUrl, sameEndpoint, validateProducts, type TiloriConfig } from './config.ts';
 import { isOtherHome, tiloriHome } from './keys.ts';
 import { host, type OptionName, type PluginConfig, type PluginIO, type PluginValues } from './host.ts';
 import { hostText } from './host-text.ts';
@@ -51,9 +51,12 @@ function plain(raw: string, url: URL, what: string): string {
 /** The option values config.json implies: always tilori_url, and market_url
  * when config.json has one. Throws on an unusable URL. */
 export function wantedValues(config: TiloriConfig): PluginValues {
-  if (!config.url) throw new Error('No "url" in config.json; run tilori-agent init --url <tilori-mcp-url> first.');
-  const values: PluginValues = { tilori_url: plain(config.url, buildMcpUrl(config.url), 'Tilori') };
-  if (config.market_url) values.market_url = plain(config.market_url, buildMarketUrl(config.market_url), 'Market');
+  validateProducts(config);
+  const tiloriRaw = config.products?.tilori?.url ?? config.url;
+  const marketRaw = config.products?.market?.url ?? config.market_url;
+  if (!tiloriRaw) throw new Error('No "url" in config.json; run tilori-agent init --url <tilori-mcp-url> first.');
+  const values: PluginValues = { tilori_url: plain(tiloriRaw, buildMcpUrl(tiloriRaw), 'Tilori') };
+  if (marketRaw) values.market_url = plain(marketRaw, buildMarketUrl(marketRaw), 'Market');
   return values;
 }
 

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildMcpUrl, loadConfig } from './config.ts';
+import { credentialFor, loadConfig, productEndpoint } from './config.ts';
 import {
   assertPrivate,
   ensurePrivateDir,
@@ -61,17 +61,17 @@ export interface PendingRefresh extends PendingRegistration {
   complete_url: string;
 }
 
-export function oldKeyPath(handle: string): string {
-  return keyPath(handle) + '.old';
+export function oldKeyPath(handle: string, separate = false): string {
+  return keyPath(handle, separate ? 'tilori' : undefined) + '.old';
 }
 /** A backup equal to the key file means the switch never happened (the
  * process stopped between the backup and the new key): the backup is
  * dropped, with nothing to complete (Bastion b4c72c3f). True when it was. */
-function dropStaleBackup(handle: string): boolean {
-  const path = oldKeyPath(handle);
+function dropStaleBackup(handle: string, separate = false): boolean {
+  const path = oldKeyPath(handle, separate);
   if (!existsSync(path)) return false;
   assertPrivate(path);
-  if (readFileSync(path, 'utf8').trim() !== readKey(handle)) return false;
+  if (readFileSync(path, 'utf8').trim() !== readKey(handle, separate ? 'tilori' : undefined)) return false;
   deleteFile(path);
   return true;
 }
@@ -172,8 +172,9 @@ export function readRefresh(handle: string): PendingRefresh | null {
  * key is sent, as `headers` releases it only to that server. */
 export function refreshOrigin(): URL {
   const config = loadConfig();
-  if (!config.url) throw new SetupInputError(hostText().refreshNoServer);
-  const origin = new URL(buildMcpUrl(config.url).origin);
+  const endpoint = productEndpoint(config, 'tilori');
+  if (!endpoint) throw new SetupInputError(hostText().refreshNoServer);
+  const origin = new URL(endpoint.origin);
   if (!allowedUrl(origin, origin)) throw new SetupInputError('The configured Tilori server is not https.');
   return origin;
 }
@@ -272,14 +273,17 @@ export interface RefreshOptions extends HttpOptions {
  * use, 1 when it isn't (each with one fixed line), 2 for bad input. */
 export async function runRefresh(o: RefreshOptions): Promise<number> {
   const handle = validateHandle(o.handle);
-  if (!existsSync(keyPath(handle))) throw new SetupInputError(REFRESH_LINES.noKey(handle));
+  const config = loadConfig();
+  const separate = config.products?.tilori?.key === 'separate';
+  if (!existsSync(keyPath(handle, separate ? 'tilori' : undefined))) throw new SetupInputError(REFRESH_LINES.noKey(handle));
   // Bastion ac87faf9: never start one refresh over another's backup.
-  if (!dropStaleBackup(handle) && existsSync(oldKeyPath(handle))) {
+  if (!dropStaleBackup(handle, separate) && existsSync(oldKeyPath(handle, separate))) {
     o.out(REFRESH_LINES.unfinished(handle));
     return 1;
   }
   const origin = refreshOrigin();
-  const current = readKey(handle);
+  const cred = credentialFor(config, 'tilori', handle);
+  const current = cred.key;
   const secrets = [current];
   const log = (m: string) => o.log(redact(m, secrets));
   const now = o.now ?? Date.now;
@@ -309,11 +313,11 @@ export async function runRefresh(o: RefreshOptions): Promise<number> {
   while (!o.signal?.aborted) {
     const ans = await checkStatus(p, o);
     if (ans.kind === 'claimed') {
-      if (ans.handle !== handle) {
+      if (ans.handle !== cred.agent) {
         o.out(REFRESH_LINES.kept(handle));
         return 1;
       }
-      return swapKey(handle, current, p, ans.tilori, { ...o, log });
+      return swapKey(handle, cred.agent, cred.separate, current, p, ans.tilori, { ...o, log });
     }
     if (ans.kind === 'gone' || ans.kind === 'unusable') {
       deleteFile(refreshPath(handle));
@@ -334,24 +338,27 @@ export async function runRefresh(o: RefreshOptions): Promise<number> {
 /** Approved: back up, switch, check, complete. */
 async function swapKey(
   handle: string,
+  expectedAgent: string,
+  separate: boolean,
   current: string,
   p: PendingRefresh,
   tilori: URL,
   o: RefreshOptions,
 ): Promise<number> {
-  writePrivateFile(oldKeyPath(handle), current + '\n');
-  writeKey(handle, p.api_key);
-  const owner = await readOwner(tilori, p.api_key, handle, o);
+  const prod = separate ? 'tilori' : undefined;
+  writePrivateFile(oldKeyPath(handle, separate), current + '\n');
+  writeKey(handle, p.api_key, prod);
+  const owner = await readOwner(tilori, p.api_key, expectedAgent, o);
   if (!owner) {
     // The old key still works (complete was never called): put it back.
-    writeKey(handle, current);
-    deleteFile(oldKeyPath(handle));
+    writeKey(handle, current, prod);
+    deleteFile(oldKeyPath(handle, separate));
     o.out(REFRESH_LINES.kept(handle));
     return 1;
   }
   const done = await completeRefresh(p.complete_url, p.api_key, o);
   if (done) {
-    deleteFile(oldKeyPath(handle));
+    deleteFile(oldKeyPath(handle, separate));
     deleteFile(refreshPath(handle));
   }
   o.out(done === 'completed' ? REFRESH_LINES.done(handle) : done ? REFRESH_LINES.oldMayLive(handle) : REFRESH_LINES.doneLater(handle));
@@ -364,18 +371,21 @@ async function swapKey(
  * throws. */
 export async function finishRefresh(handle: string, o: HttpOptions & { log: (m: string) => void }): Promise<string | null> {
   try {
-    if (!existsSync(oldKeyPath(handle)) || dropStaleBackup(handle)) return null;
-    const key = readKey(handle);
+    const config = loadConfig();
+    const separate = config.products?.tilori?.key === 'separate';
+    if (!existsSync(oldKeyPath(handle, separate)) || dropStaleBackup(handle, separate)) return null;
+    const cred = credentialFor(config, 'tilori', handle);
+    const key = cred.key;
     const log = (m: string) => o.log(redact(m, [key]));
     let url: string;
     try {
-      url = readRefresh(handle)?.complete_url ?? new URL(COMPLETE_PATH, refreshOrigin()).href;
+      url = readRefresh(handle)?.complete_url ?? new URL(COMPLETE_PATH, cred.origin).href;
     } catch {
-      url = new URL(COMPLETE_PATH, refreshOrigin()).href;
+      url = new URL(COMPLETE_PATH, cred.origin).href;
     }
     const done = await completeRefresh(url, key, { ...o, log });
     if (!done) return null;
-    deleteFile(oldKeyPath(handle));
+    deleteFile(oldKeyPath(handle, separate));
     deleteFile(refreshPath(handle));
     return done === 'completed' ? REFRESH_LINES.done(handle) : REFRESH_LINES.oldMayLive(handle);
   } catch (cause) {

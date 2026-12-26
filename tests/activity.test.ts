@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { removeTempDirs, tempDir } from './temp.ts';
-import { activityDir, ago, promptSignal, stallMinutes, statusLine, touchSignal, watchSignal } from '../src/activity.ts';
+import { activityDir, ago, promptSignal, readLastEventSignal, signalFile, stallMinutes, statusLine, touchSignal, watchSignal, writeLastEventSignal } from '../src/activity.ts';
 import { Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
@@ -202,6 +202,20 @@ describe('status line', () => {
     expect(() => touchSignal(dir, 'watching', 'wren')).toThrow();
     expect(lstatSync(target).mtimeMs).toBe(1000);
     expect(() => touchSignal(dir, 'woke', '../x')).toThrow();
+  });
+
+  test('signalFile separates product with a dot so "x" + tilori never collides with "x-tilori" combined', () => {
+    for (const kind of ['watching', 'woke', 'push', 'caps', 'last-event']) {
+      expect(signalFile(kind, 'x', 'tilori')).toBe(`${kind}-x.tilori`);
+      expect(signalFile(kind, 'x-tilori')).toBe(`${kind}-x-tilori`);
+      expect(signalFile(kind, 'x', 'tilori')).not.toBe(signalFile(kind, 'x-tilori'));
+    }
+    touchSignal(dir, 'watching', 'x', 'tilori');
+    writeLastEventSignal(dir, 'x', { id: 'wake:1:1:1:0:0', key: '1:1:1:0:0' }, 'tilori');
+    expect(watchSignal('x', dir, false, 'tilori').watching).not.toBeNull();
+    expect(watchSignal('x-tilori', dir).watching).toBeNull();
+    expect(readLastEventSignal('x', dir, 'tilori')?.id).toBe('wake:1:1:1:0:0');
+    expect(readLastEventSignal('x-tilori', dir)).toBeNull();
   });
 });
 

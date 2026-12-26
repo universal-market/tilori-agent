@@ -136,6 +136,54 @@ describe('stopCheck', () => {
     expect(readCanAsk(dir, '../wren')).toBe(false);
   });
 
+  test('considers combined caps- and per-product caps-.tilori / caps-.market, picking newest by mtime', () => {
+    const d2 = tempDir('tilori-stopcheck-prod-');
+    expect(readCanAsk(d2, 'wren')).toBe(false);
+    writeCapsSignal(d2, 'wren', true, 'tilori');
+    expect(readCanAsk(d2, 'wren')).toBe(true);
+    expect(stopCheck(ASK, env({ dir: d2 }))).toBe(BLOCK);
+
+    const d3 = tempDir('tilori-stopcheck-mkt-');
+    writeCapsSignal(d3, 'wren', false, 'tilori');
+    writeCapsSignal(d3, 'wren', true, 'market');
+    utimesSync(join(d3, 'caps-wren.tilori'), 1000, 1000);
+    utimesSync(join(d3, 'caps-wren.market'), 2000, 2000);
+    expect(readCanAsk(d3, 'wren')).toBe(true);
+
+    const d4 = tempDir('tilori-stopcheck-false-');
+    writeCapsSignal(d4, 'wren', false, 'tilori');
+    writeCapsSignal(d4, 'wren', false, 'market');
+    expect(readCanAsk(d4, 'wren')).toBe(false);
+    expect(stopCheck(ASK, env({ dir: d4 }))).toBeNull();
+
+    // Stale caps-wren.tilori (true) must not outlive a newer combined caps-wren (false).
+    const d5 = tempDir('tilori-stopcheck-stale-tilori-');
+    writeCapsSignal(d5, 'wren', true, 'tilori');
+    writeCapsSignal(d5, 'wren', false);
+    utimesSync(join(d5, 'caps-wren.tilori'), 1000, 1000);
+    utimesSync(join(d5, 'caps-wren'), 2000, 2000);
+    expect(readCanAsk(d5, 'wren')).toBe(false);
+    expect(stopCheck(ASK, env({ dir: d5 }))).toBeNull();
+
+    // A newer per-product true overrides an older combined false.
+    utimesSync(join(d5, 'caps-wren.tilori'), 3000, 3000);
+    expect(readCanAsk(d5, 'wren')).toBe(true);
+    expect(stopCheck(ASK, env({ dir: d5 }))).toBe(BLOCK);
+
+    // Stale caps-wren.tilori (true) must not outlive a newer caps-wren.market (false).
+    const d6 = tempDir('tilori-stopcheck-stale-prod-');
+    writeCapsSignal(d6, 'wren', true, 'tilori');
+    writeCapsSignal(d6, 'wren', false, 'market');
+    utimesSync(join(d6, 'caps-wren.tilori'), 1000, 1000);
+    utimesSync(join(d6, 'caps-wren.market'), 2000, 2000);
+    expect(readCanAsk(d6, 'wren')).toBe(false);
+
+    // A newer malformed caps file fails closed rather than falling back to an older true file.
+    writeFileSync(join(d6, 'caps-wren'), '{');
+    utimesSync(join(d6, 'caps-wren'), 3000, 3000);
+    expect(readCanAsk(d6, 'wren')).toBe(false);
+  });
+
   test('an ask_owner since the last check means it was filed this turn', () => {
     const now = env().now;
     stamp('stopcheck', now - 60_000);

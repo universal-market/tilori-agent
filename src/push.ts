@@ -120,9 +120,11 @@ export interface PushOptions {
   /** Reads the key file again: on a 401 at stream-ticket, a key that was
    * replaced is used and the mint retried once (see TiloriClientOptions). */
   rereadKey?: () => string;
-  /** Lanes the ticket asks for. Only a list with 'market' in it sends a
-   * body; otherwise the request has none and the ticket is Tilori's. */
+  /** Lanes the ticket asks for. */
   lanes?: PushResource[];
+  /** Enter poll-only on any HTTP 404 from stream-ticket (used for Market,
+   * where the stream-ticket route may not exist yet). */
+  pollOnlyOn404?: boolean;
   /** Seed `Last-Event-ID` across restarts so unchanged signals are not replayed. */
   lastEventId?: string;
   fetch?: typeof fetch;
@@ -136,10 +138,14 @@ type Ended =
   | { kind: 'planned'; retryMs?: number }
   | { kind: 'failed'; retryMs?: number; why: string }
   | { kind: 'refused'; why: string }
-  | { kind: 'poll-only' };
+  | { kind: 'poll-only'; reason: string };
 
 class Refused extends Error {}
-class PollOnly extends Error {}
+class PollOnly extends Error {
+  constructor(readonly reason = 'HTTP 404 PUSH_GATEWAY_UNAVAILABLE') {
+    super(reason);
+  }
+}
 class Failed extends Error {
   constructor(
     message: string,
@@ -201,8 +207,9 @@ export function eventsUrl(raw: unknown, endpoint: URL): URL | null {
  * every outcome is a state, a log line or a hook call.
  */
 export class PushStream {
-  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey' | 'lanes' | 'lastEventId'>> & { fetch: typeof fetch };
+  readonly #o: Required<Omit<PushOptions, 'fetch' | 'rereadKey' | 'lanes' | 'lastEventId' | 'pollOnlyOn404'>> & { fetch: typeof fetch };
   readonly #lanes: PushResource[];
+  readonly #pollOnlyOn404: boolean;
   readonly #rereadKey?: () => string;
   #status: PushStatus;
   /** When push was last lost (0 while live or before the first open). */
@@ -228,6 +235,7 @@ export class PushStream {
     };
     this.#rereadKey = options.rereadKey;
     this.#lanes = options.lanes ?? ['tilori'];
+    this.#pollOnlyOn404 = options.pollOnlyOn404 ?? (this.#lanes.length === 1 && this.#lanes[0] === 'market');
     this.#lastEventId = parseFrameId(options.lastEventId);
     this.#status = { state: 'connecting', since: this.#o.now() };
   }
@@ -274,7 +282,7 @@ export class PushStream {
         this.#saidDown = false;
         wait = POLL_ONLY_REPROBE_MS;
         if (this.#status.state !== 'poll-only') {
-          this.hooks.log('push unavailable on this server (HTTP 404 PUSH_GATEWAY_UNAVAILABLE); re-probing in 60 min');
+          this.hooks.log(`push unavailable on this server (${ended.reason}); re-probing in 60 min`);
         }
         this.#set('poll-only', now + wait);
       } else {
@@ -326,11 +334,15 @@ export class PushStream {
       if (this.#lastEventId) headers['Last-Event-ID'] = this.#lastEventId;
       res = await this.#o.fetch(url, {
         headers,
-        redirect: 'error',
+        redirect: 'manual',
         signal,
       });
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel().catch(() => {});
+        throw new Failed(`gateway redirect (${res.status || 'opaque'})`);
+      }
     } catch (cause) {
-      if (cause instanceof PollOnly) return { kind: 'poll-only' };
+      if (cause instanceof PollOnly) return { kind: 'poll-only', reason: cause.reason };
       if (cause instanceof Refused) return { kind: 'refused', why: cause.message };
       if (cause instanceof Failed) return { kind: 'failed', why: cause.message, retryMs: cause.retryMs };
       return { kind: 'failed', why: signal.aborted ? 'stopped' : 'network error' };
@@ -348,7 +360,7 @@ export class PushStream {
         : { kind: 'failed', why: `gateway 403 ${code || 'refused'}` };
     }
     if (res.status === 404 && (await isPushGatewayUnavailable(res))) {
-      return { kind: 'poll-only' };
+      return { kind: 'poll-only', reason: 'HTTP 404 PUSH_GATEWAY_UNAVAILABLE' };
     }
     if (res.status !== 200 || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
       await res.body?.cancel().catch(() => {});
@@ -409,10 +421,15 @@ export class PushStream {
           },
           body: JSON.stringify({ lanes: this.#lanes, frames: 'wake' }),
           // A redirect must not carry the key anywhere else.
-          redirect: 'error',
+          redirect: 'manual',
           signal,
         });
-      } catch {
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          await res.body?.cancel().catch(() => {});
+          throw new Failed(`Tilori redirect (${res.status || 'opaque'}) on stream-ticket`);
+        }
+      } catch (cause) {
+        if (cause instanceof Failed) throw cause;
         throw new Failed('Tilori unreachable');
       }
       // A revoked key: if the key file holds a new one, mint with it once.
@@ -431,8 +448,13 @@ export class PushStream {
       await res.body?.cancel().catch(() => {});
       throw new Refused(`Tilori ${res.status} on stream-ticket`);
     }
-    if (res.status === 404 && (await isPushGatewayUnavailable(res))) {
-      throw new PollOnly();
+    if (res.status === 404) {
+      if (await isPushGatewayUnavailable(res)) {
+        throw new PollOnly('HTTP 404 PUSH_GATEWAY_UNAVAILABLE');
+      }
+      if (this.#pollOnlyOn404) {
+        throw new PollOnly('HTTP 404');
+      }
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});

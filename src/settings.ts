@@ -4,9 +4,10 @@ import { DEFAULT_STALL_MINUTES, MAX_STALL_MINUTES, stallMinutes } from './activi
 import {
   ownerDecisionCheck,
   MIN_REMINDER_MINUTES,
-  buildMcpUrl,
   configPath,
+  hasProductsConfig,
   loadConfig,
+  productEndpoint,
   reminderSettings,
   saveConfig,
   trustServerState,
@@ -197,7 +198,9 @@ export function setTrustServer(to: 'on' | 'off', path = configPath(), now = () =
   }
   let origin: string;
   try {
-    origin = buildMcpUrl(config.url).origin;
+    const endpoint = productEndpoint(config, 'tilori');
+    if (!endpoint) throw new Error('No Tilori URL. Run tilori-agent init --url <tilori-mcp-url>.');
+    origin = endpoint.origin;
   } catch (cause) {
     throw new Error(`trust_server needs a valid url in config.json first (${cause instanceof Error ? cause.message : String(cause)}).`);
   }
@@ -211,7 +214,16 @@ export function setTrustServer(to: 'on' | 'off', path = configPath(), now = () =
 export function trustServerLine(config: TiloriConfig): string {
   const t = trustServerState(config);
   const note = 'no effect on wakes; the server decides wakes';
-  if (t.on) return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}    every account on this server may assign work (${note})`;
+  if (t.on) {
+    let scope = '';
+    if (hasProductsConfig(config)) {
+      const matched: string[] = [];
+      if (trustServerState(config, 'tilori').on) matched.push('tilori');
+      if (trustServerState(config, 'market').on) matched.push('market');
+      if (matched.length) scope = ` [${matched.join(', ')}]`;
+    }
+    return `trust_server = on for ${t.origin}${t.set_at ? ` since ${t.set_at}` : ''}${scope}    every account on this server may assign work (${note})`;
+  }
   return t.inert ? `trust_server = off (set but not applied: ${t.inert})    (${note})` : `trust_server = off    (${note})`;
 }
 

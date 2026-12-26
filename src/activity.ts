@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { socketPath } from './ipc.ts';
 import { HANDLE_RE, validateHandle } from './keys.ts';
 import { parseFrameId, type PushState, type PushStatus } from './push.ts';
+import type { WatchProduct } from './types.ts';
 import { hostText } from './host-text.ts';
 
 /**
@@ -46,11 +47,18 @@ export function activityDir(): string {
 
 export type SignalKind = 'attempting' | 'watching' | 'woke' | 'rejected';
 
-/** Sets `<kind>-<agent>` in the run directory to now. The file is opened
+/** Per-product suffix when a watcher runs for one product, keeping both-product names unchanged.
+ * Uses "." because agent handles (HANDLE_RE) cannot contain dots, preventing collisions like "x" + tilori vs "x-tilori". */
+export function signalFile(kind: string, handle: string, product?: WatchProduct): string {
+  const h = validateHandle(handle);
+  return product ? `${kind}-${h}.${product}` : `${kind}-${h}`;
+}
+
+/** Sets `<kind>-<agent>` (or `<kind>-<agent>.<product>`) in the run directory to now. The file is opened
  * without following a symlink, created 0600 if missing, and its times set
  * through the descriptor. Throws on failure; callers treat it as best effort. */
-export function touchSignal(dir: string, kind: SignalKind, handle: string): void {
-  const path = join(dir, `${kind}-${validateHandle(handle)}`);
+export function touchSignal(dir: string, kind: SignalKind, handle: string, product?: WatchProduct): void {
+  const path = join(dir, signalFile(kind, handle, product));
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const now = new Date();
@@ -60,10 +68,10 @@ export function touchSignal(dir: string, kind: SignalKind, handle: string): void
   }
 }
 
-/** Writes `push-<agent>`: the push stream's state, for `status`. Opened like
+/** Writes `push-<agent>` (or `push-<agent>.<product>`): the push stream's state, for `status`. Opened like
  * a signal (no symlink, 0600) and truncated; throws on failure (best effort). */
-export function writePushSignal(dir: string, handle: string, s: PushStatus): void {
-  const path = join(dir, `push-${validateHandle(handle)}`);
+export function writePushSignal(dir: string, handle: string, s: PushStatus, product?: WatchProduct): void {
+  const path = join(dir, signalFile('push', handle, product));
   const fd = openSync(
     path,
     constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
@@ -76,14 +84,14 @@ export function writePushSignal(dir: string, handle: string, s: PushStatus): voi
   }
 }
 
-/** Writes `caps-<agent>` for `stop-check` (stop-check.ts): whether the agent
+/** Writes `caps-<agent>` (or `caps-<agent>.<product>`) for `stop-check` (stop-check.ts): whether the agent
  * lists ask_owner, as exactly `{"ask_owner":true|false}`. Opened like a
  * signal (no symlink, 0600) and truncated; throws on failure (best effort). */
-export function writeCapsSignal(dir: string, handle: string, askOwner: boolean): void {
-  const path = join(dir, `caps-${validateHandle(handle)}`);
+export function writeCapsSignal(dir: string, handle: string, askOwner: boolean, product?: WatchProduct): void {
+  const path = join(dir, signalFile('caps', handle, product));
   const fd = openSync(
     path,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+    constants.O_WRONLY | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) | constants.O_TRUNC,
     0o600,
   );
   try {
@@ -98,10 +106,10 @@ export interface LastEventSignal {
   key: string;
 }
 
-/** Writes `last-event-<agent>` so a restarted listener sends `Last-Event-ID`
+/** Writes `last-event-<agent>` (or `last-event-<agent>.<product>`) so a restarted listener sends `Last-Event-ID`
  * and drops an identical replayed frame. Opened without following symlinks, 0600. */
-export function writeLastEventSignal(dir: string, handle: string, entry: LastEventSignal): void {
-  const path = join(dir, `last-event-${validateHandle(handle)}`);
+export function writeLastEventSignal(dir: string, handle: string, entry: LastEventSignal, product?: WatchProduct): void {
+  const path = join(dir, signalFile('last-event', handle, product));
   const fd = openSync(
     path,
     constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
@@ -115,10 +123,10 @@ export function writeLastEventSignal(dir: string, handle: string, entry: LastEve
   }
 }
 
-/** Reads `last-event-<agent>`, or null if missing, invalid, or not owned by this user. */
-export function readLastEventSignal(handle: string, dir = activityDir()): LastEventSignal | null {
+/** Reads `last-event-<agent>` (or `last-event-<agent>.<product>`), or null if missing, invalid, or not owned by this user. */
+export function readLastEventSignal(handle: string, dir = activityDir(), product?: WatchProduct): LastEventSignal | null {
   if (!HANDLE_RE.test(handle)) return null;
-  const path = join(dir, `last-event-${handle}`);
+  const path = join(dir, signalFile('last-event', handle, product));
   try {
     const st = lstatSync(path);
     if (!st.isFile() || st.size > 512) return null;
@@ -190,9 +198,9 @@ const PUSH_STATES = new Set<PushState>(['connecting', 'live', 'reconnecting', 'd
 
 /** `push-<agent>` as written by a router, or null: missing, not this user's
  * regular file, too big, or not a valid state. */
-export function readPushSignal(handle: string, dir = activityDir()): (PushStatus & { at: number }) | null {
+export function readPushSignal(handle: string, dir = activityDir(), product?: WatchProduct): (PushStatus & { at: number }) | null {
   if (!HANDLE_RE.test(handle)) return null;
-  const path = join(dir, `push-${handle}`);
+  const path = join(dir, signalFile('push', handle, product));
   try {
     const st = lstatSync(path);
     if (!st.isFile() || st.size > 512) return null;
@@ -298,14 +306,14 @@ export interface WatchSignal {
   router: boolean;
 }
 
-export function watchSignal(handle: string, dir = activityDir(), router = false): WatchSignal {
-  const at = (kind: string) => (HANDLE_RE.test(handle) ? mtime(join(dir, `${kind}-${handle}`)) : null);
+export function watchSignal(handle: string, dir = activityDir(), router = false, product?: WatchProduct): WatchSignal {
+  const at = (kind: string, prod?: WatchProduct) => (HANDLE_RE.test(handle) ? mtime(join(dir, signalFile(kind, handle, prod))) : null);
   const activity = at('activity');
   return {
-    attempting: at('attempting'),
-    watching: at('watching'),
-    woke: at('woke'),
-    rejected: at('rejected'),
+    attempting: at('attempting', product),
+    watching: at('watching', product),
+    woke: at('woke', product),
+    rejected: at('rejected', product),
     activity,
     reports: activity !== null || at('blocked') !== null,
     router,
@@ -340,34 +348,39 @@ export function statusLine(
   handle: string,
   signal: PromptSignal,
   watch: WatchSignal,
-  opts: { now?: number; stallMinutes?: number; push?: (PushStatus & { at: number }) | null } = {},
+  opts: { now?: number; stallMinutes?: number; push?: (PushStatus & { at: number }) | null; product?: WatchProduct } = {},
 ): string {
   const now = opts.now ?? Date.now();
-  if (signal.blockedSince !== null) return `${handle}: blocked on a prompt since ${clock(signal.blockedSince)}`;
+  const label = opts.product ? `${handle} (${opts.product})` : handle;
+  if (signal.blockedSince !== null) return `${label}: blocked on a prompt since ${clock(signal.blockedSince)}`;
   const chip = pushChip(opts.push ?? null, now);
   // Push mode polls only on push, so a push that is out explains an
   // unwatched agent better than "nothing is running".
   if (chip && opts.push!.state !== 'live' && opts.push!.state !== 'poll-only')
     return opts.push!.state === 'refused'
-      ? `${handle}: ${chip}: Tilori refused the agent's key for push; ${CHECK}`
-      : `${handle}: ${chip}; wakes resume when push is back and nothing is lost.`;
+      ? `${label}: ${chip}: Tilori refused the agent's key for push; ${CHECK}`
+      : `${label}: ${chip}; wakes resume when push is back and nothing is lost.`;
   // A watcher whose key is refused retries once a minute (UNI-761): while
   // that's fresh and newer than its last good poll, say so, not "never watched".
   const refusedAt = watch.rejected ?? null;
   const rejected = refusedAt !== null && now - refusedAt < WATCHED_MS && (watch.watching ?? 0) < refusedAt;
-  if (rejected)
-    return `${handle}: stopped: Tilori refused the agent's key (HTTP 401). Re-run tilori-agent init --agent ${handle} with the agent's key; the watcher picks it up within a minute.`;
+  if (rejected) {
+    const initCmd = opts.product
+      ? `tilori-agent init --product ${opts.product} --agent ${handle}`
+      : `tilori-agent init --agent ${handle}`;
+    return `${label}: stopped: Tilori refused the agent's key (HTTP 401). Re-run ${initCmd} with the agent's key; the watcher picks it up within a minute.`;
+  }
   const failing = watch.attempting !== null && now - watch.attempting < WATCHED_MS;
   if (watch.watching === null) {
     // A first long poll can take 25 s to answer, so a fresh attempt with no
     // success yet may just be starting.
     return failing
-      ? `${handle}: never watched on this machine: a monitor or router is polling, but no poll has succeeded yet; if this lasts more than a minute, ${CHECK}`
-      : `${handle}: never watched on this machine: ${hostText().startItAdvice}`;
+      ? `${label}: never watched on this machine: a monitor or router is polling, but no poll has succeeded yet; if this lasts more than a minute, ${CHECK}`
+      : `${label}: never watched on this machine: ${hostText().startItAdvice}`;
   }
   if (now - watch.watching >= WATCHED_MS) {
     const why = failing && watch.attempting! > watch.watching ? FAILING : hostText().startItAdvice;
-    return `${handle}: not watched for ${span(now - watch.watching)} (since ${at(watch.watching, now)}): ${why}`;
+    return `${label}: not watched for ${span(now - watch.watching)} (since ${at(watch.watching, now)}): ${why}`;
   }
   let wake = 'no wakes yet';
   if (watch.woke !== null) {
@@ -380,7 +393,7 @@ export function statusLine(
       wake += now - watch.woke < stallMs ? ', no action yet' : `, no action for ${span(now - watch.woke)}`;
   }
   const how = chip ? chip : watch.router ? 'polled by the router' : 'polled directly';
-  return `${handle}: watched; ${wake}; ${how}`;
+  return `${label}: watched; ${wake}; ${how}`;
 }
 
 /** Validates `stall_minutes` (default 10; 0 turns the stall line off; at

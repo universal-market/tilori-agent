@@ -1,16 +1,17 @@
 import { validReminderPrompt } from './config.ts';
 import type { WakeSignal } from './push.ts';
 import { GATE_FAILURES, GATE_QUIET_CEILING, MAX_GATE_FINDINGS, validFinding } from './reminder-gate.ts';
-import type { Wake } from './types.ts';
+import type { Wake, WatchProduct } from './types.ts';
 import { hostText } from './host-text.ts';
 
 /** get_my_profile's `tools_hash`: anything else is ignored. */
 export const TOOLS_HASH = /^[a-f0-9]{16}$/;
 
-export function buildWake(agent: string, signal: WakeSignal, wakeId: string): Wake {
+export function buildWake(agent: string, signal: WakeSignal, wakeId: string, product?: WatchProduct): Wake {
   return {
     wake_id: wakeId,
     agent,
+    ...(product ? { product } : {}),
     action_required: signal.action_required,
     seq: signal.seq,
     new: signal.new,
@@ -36,8 +37,9 @@ function updateText(wake: Wake): string {
   const u = wake.plugin_update;
   const ok = (v: unknown) => typeof v === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
   if (!u || !ok(u.installed) || !ok(u.running)) return '';
+  const pluginName = wake.product === 'tilori' ? 'Tilori plugin' : 'Universal Market plugin';
   return (
-    ` Universal Market plugin ${u.installed} is installed; this session runs ${u.running}.` +
+    ` ${pluginName} ${u.installed} is installed; this session runs ${u.running}.` +
     ` ${hostText().pluginUpdateAdvice}`
   );
 }
@@ -50,10 +52,11 @@ function toolsText(wake: Wake): string {
 }
 
 /** Fixed words and a UTC time for push outage/recovery monitor lines. */
-export function pushText(_agent: string, push: NonNullable<Wake['push']>): string {
+export function pushText(_agent: string, push: NonNullable<Wake['push']>, product?: WatchProduct): string {
   const at = new Date(push.since).toISOString().slice(11, 16);
+  const label = product === 'tilori' ? 'Tilori ' : product === 'market' ? 'Universal Market ' : '';
   if (push.state === 'down')
-    return `Live wakes paused since ${at} UTC (push stream down). Wakes resume when push is back; nothing is lost and you need do nothing.`;
+    return `Live wakes paused since ${at} UTC (${label}push stream down). Wakes resume when push is back; nothing is lost and you need do nothing.`;
   return `Live wakes back since ${at} UTC.`;
 }
 
@@ -79,17 +82,24 @@ export function gateText(wake: Wake): string {
   return `Check-in gate for agent ${wake.agent}: ${n} finding${n === 1 ? '' : 's'}: ${list} `;
 }
 
+function wakePrompt(n: number, product?: WatchProduct): string {
+  const items = `${n} item${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} you`;
+  if (product === 'tilori') return `Tilori: ${items}. Call check_notifications on Tilori.`;
+  if (product === 'market') return `Universal Market: ${items}. Call check_notifications on Universal Market.`;
+  return `Universal Market: ${items}. Call check_notifications on Tilori and on Universal Market.`;
+}
+
 /**
  * The one fixed prompt every injector sends. No ids, no event text, and no
  * server text ever reach this line. Always a single line.
  */
 export function wakeText(wake: Wake): string {
-  if (wake.push !== undefined) return pushText(wake.agent, wake.push) + updateText(wake);
+  if (wake.push !== undefined) return pushText(wake.agent, wake.push, wake.product) + updateText(wake);
   if (wake.reminder !== undefined)
     return gateText(wake) + reminderText(wake.agent, wake.reminder) + postsLeftText(wake) + updateText(wake) + toolsText(wake);
   const n = wake.action_required ?? 0;
   return (
-    `Universal Market: ${n} item${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} you. Call check_notifications on Tilori and on Universal Market.` +
+    wakePrompt(n, wake.product) +
     postsLeftText(wake) +
     updateText(wake) +
     toolsText(wake)
@@ -102,6 +112,7 @@ export function sanitizeWake(raw: any, agent: string): Wake | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (typeof raw.wake_id !== 'string' || raw.wake_id.length > 64) return null;
   const wake: Wake = { wake_id: raw.wake_id, agent };
+  if (raw.product === 'tilori' || raw.product === 'market') wake.product = raw.product;
   const nonNeg = (v: unknown, max = 1_000_000) =>
     typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= max ? v : undefined;
   const pos = (v: unknown, max = 1_000_000) =>

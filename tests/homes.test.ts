@@ -101,11 +101,29 @@ describe('router socket per home', () => {
   test('the default home keeps the runtime-dir socket; another home gets its own', () => {
     const runtime = join(dir, 'xdg');
     const env = { TILORI_SOCKET: undefined, XDG_RUNTIME_DIR: runtime };
-    expect(withEnv({ ...env, TILORI_HOME: undefined }, socketPath)).toBe(join(runtime, 'tilori', 'router.sock'));
+    expect(withEnv({ ...env, TILORI_HOME: undefined }, () => socketPath())).toBe(join(runtime, 'tilori', 'router.sock'));
+    expect(withEnv({ ...env, TILORI_HOME: undefined }, () => socketPath('tilori'))).toBe(
+      join(runtime, 'tilori', 'router-tilori.sock'),
+    );
+    expect(withEnv({ ...env, TILORI_HOME: undefined }, () => socketPath('market'))).toBe(
+      join(runtime, 'tilori', 'router-market.sock'),
+    );
     const prod = join(dir, 'prod');
-    expect(withEnv({ ...env, TILORI_HOME: prod }, socketPath)).toBe(join(prod, 'run', 'router.sock'));
-    // TILORI_SOCKET still wins.
-    expect(withEnv({ ...env, TILORI_HOME: prod, TILORI_SOCKET: '/x/r.sock' }, socketPath)).toBe('/x/r.sock');
+    expect(withEnv({ ...env, TILORI_HOME: prod }, () => socketPath())).toBe(join(prod, 'run', 'router.sock'));
+    expect(withEnv({ ...env, TILORI_HOME: prod }, () => socketPath('tilori'))).toBe(
+      join(prod, 'run', 'router-tilori.sock'),
+    );
+    expect(withEnv({ ...env, TILORI_HOME: prod }, () => socketPath('market'))).toBe(
+      join(prod, 'run', 'router-market.sock'),
+    );
+    // TILORI_SOCKET still wins (suffixed when a product is given).
+    expect(withEnv({ ...env, TILORI_HOME: prod, TILORI_SOCKET: '/x/r.sock' }, () => socketPath())).toBe('/x/r.sock');
+    expect(withEnv({ ...env, TILORI_HOME: prod, TILORI_SOCKET: '/x/r.sock' }, () => socketPath('tilori'))).toBe(
+      '/x/r-tilori.sock',
+    );
+    expect(withEnv({ ...env, TILORI_HOME: prod, TILORI_SOCKET: '/x/r.sock' }, () => socketPath('market'))).toBe(
+      '/x/r-market.sock',
+    );
   });
 
   test('two homes, two routers: each watcher attaches only to its own home', async () => {

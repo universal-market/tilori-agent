@@ -1,13 +1,39 @@
 import { activityDir, stallMinutes } from './activity.ts';
 import { TiloriAgentClient } from './client.ts';
-import { assertKeyUrl, keyUrl, marketKeyUrl, reminderSettings, type TiloriConfig } from './config.ts';
+import {
+  assertKeyUrl,
+  credentialFor,
+  hasProductsConfig,
+  keyUrl,
+  marketKeyUrl,
+  productEndpoint,
+  reminderSettings,
+  type ProductCredential,
+  type TiloriConfig,
+} from './config.ts';
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
-import { ensurePrivateDir, readKey } from './keys.ts';
+import { ensurePrivateDir } from './keys.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import { followConfig, logIgnoredKeys } from './settings.ts';
-import type { Injector } from './types.ts';
+import type { Injector, WatchProduct } from './types.ts';
 import type { UpdateNotice } from './update-notice.ts';
+
+export function parseWatchProduct(raw: string | undefined, source = '--product'): WatchProduct | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === 'tilori' || raw === 'market') return raw;
+  throw new Error(`${source} must be "tilori" or "market".`);
+}
+
+export function resolveWatchProduct(
+  flagValue: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): WatchProduct | undefined {
+  if (flagValue !== undefined) return parseWatchProduct(flagValue, '--product');
+  const fromEnv = env.TILORI_WATCH_PRODUCT;
+  if (fromEnv === undefined || fromEnv === '') return undefined;
+  return parseWatchProduct(fromEnv, 'TILORI_WATCH_PRODUCT');
+}
 
 export interface RunWakesOptions {
   agent: string;
@@ -20,6 +46,8 @@ export interface RunWakesOptions {
   routerCheckMs?: number;
   /** Exit the process when its parent ends (for session-scoped adapters). */
   exitWithParent?: boolean;
+  /** Limit this watcher to one product ('tilori' or 'market'). Absent watches both. */
+  product?: WatchProduct;
   /**
    * Optional credentials for hosts that keep agent keys in their own store.
    * Only used in direct mode; if a running router serves `agent`, `runWakes`
@@ -46,6 +74,8 @@ export interface NotifyLinesOptions {
   routerCheckMs?: number;
   /** Says once when a newer plugin is installed than this session runs. */
   update?: UpdateNotice;
+  /** Limit this watcher to one product ('tilori' or 'market'). Absent watches both. */
+  product?: WatchProduct;
   /**
    * Optional credentials for hosts that keep agent keys in their own store.
    * Only used in direct mode; if a running router serves `agent`, `runWakes`
@@ -98,11 +128,23 @@ export function exitWhenOrphaned(log: (m: string) => void = () => {}): void {
   orphanCheck.unref();
 }
 
+/** Both-products watcher requires both products on the same origin with the
+ * same key; otherwise exits with a clear message telling the user to run one
+ * watcher per product. */
+export function assertCombinedWatcherAllowed(tilori: ProductCredential, market: ProductCredential | null): void {
+  if (!market) return;
+  if (tilori.origin !== market.origin || tilori.keyPath !== market.keyPath || tilori.key !== market.key) {
+    throw new Error(
+      'Tilori and Universal Market use different origins or keys; run one watcher per product (--product tilori and --product market).',
+    );
+  }
+}
+
 /** The agent's Market lane (UNI-861 S2), or undefined when config.json has
  * no market_url: then nothing connects to Market and the key goes nowhere
- * else. The key goes only to that recorded address (marketKeyUrl). A
- * market_url that can't be used is logged in fixed words and leaves the
- * Tilori lane running. */
+ * else. The key goes through `credentialFor` when `products.market` is
+ * configured, or `marketKeyUrl` for legacy config. A legacy `market_url`
+ * that can't be used is logged in fixed words and leaves the Tilori lane running. */
 export function marketLane(
   config: TiloriConfig,
   handle: string,
@@ -111,34 +153,142 @@ export function marketLane(
   logger?: (m: string) => void,
   explicitUrl?: URL | null,
 ): { client: TiloriAgentClient } | undefined {
-  let url: URL | null;
   if (explicitUrl !== undefined) {
-    url = explicitUrl ? assertKeyUrl(explicitUrl) : null;
-  } else {
-    try {
-      url = marketKeyUrl(config);
-    } catch {
-      logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
-      return undefined;
-    }
+    const url = explicitUrl ? assertKeyUrl(explicitUrl) : null;
+    return url ? { client: new TiloriAgentClient({ url, apiKey, rereadKey, logger }) } : undefined;
+  }
+  if (config.products?.market?.url !== undefined || config.products?.market?.key !== undefined) {
+    const cred = credentialFor(config, 'market', handle);
+    return {
+      client: new TiloriAgentClient({
+        url: cred.url,
+        apiKey: cred.key,
+        rereadKey: () => credentialFor(config, 'market', handle).key,
+        logger,
+      }),
+    };
+  }
+  let url: URL | null;
+  try {
+    url = marketKeyUrl(config);
+  } catch {
+    logger?.(`[${handle}] market_url in config.json is not a usable Market address; no Market wakes`);
+    return undefined;
   }
   return url ? { client: new TiloriAgentClient({ url, apiKey, rereadKey, logger }) } : undefined;
 }
 
-/** Builds a one-agent router that talks to Tilori directly with the agent's key. */
+function resolveMarketWatchUrl(opts: Pick<NotifyLinesOptions, 'config' | 'credentials'>): URL {
+  const creds = opts.credentials;
+  const marketUrl = creds ? (creds.marketUrl ? assertKeyUrl(creds.marketUrl) : null) : marketKeyUrl(opts.config);
+  if (!marketUrl) {
+    throw new Error('Market is not configured ("market_url" is not set in config.json).');
+  }
+  return marketUrl;
+}
+
+/** Builds a one-agent router that talks to Tilori (or Market) directly with the agent's key. */
 export function directRouter(opts: NotifyLinesOptions): Router {
   const settings = opts.config.agents?.[opts.agent] ?? {};
-  // Checked before the key is read.
+  const product = opts.product;
   const creds = opts.credentials;
-  const url = creds ? assertKeyUrl(creds.url) : keyUrl(opts.config, opts.url);
-  if (creds?.marketUrl) assertKeyUrl(creds.marketUrl);
-  // A key revoked and replaced is picked up on its first 401.
-  const rereadKey = creds ? () => creds.readKey() : () => readKey(opts.agent);
-  const apiKey = rereadKey();
-  const client = new TiloriAgentClient({ url, apiKey, rereadKey, logger: opts.logger });
-  const market = creds
-    ? marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger, creds.marketUrl ?? null)
-    : marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger);
+
+  if (product === 'market') {
+    if (creds) {
+      const marketUrl = resolveMarketWatchUrl(opts);
+      const rereadKey = () => creds.readKey();
+      const apiKey = rereadKey();
+      const marketClient = new TiloriAgentClient({ url: marketUrl, apiKey, rereadKey, logger: opts.logger });
+      if (opts.logger) logIgnoredKeys(opts.config, [opts.agent], opts.logger);
+      return new Router({
+        agents: [
+          {
+            handle: opts.agent,
+            client: marketClient,
+            stallMinutes: stallMinutes(settings.stall_minutes),
+            push: { endpoint: marketUrl, apiKey, rereadKey, lanes: ['market'], pollOnlyOn404: true },
+            product: 'market',
+          },
+        ],
+        logger: opts.logger,
+        signalDir: signalDir(opts.logger),
+      });
+    }
+    // Checked via credentialFor before any key is sent.
+    const cred = credentialFor(opts.config, 'market', opts.agent);
+    const rereadKey = () => credentialFor(opts.config, 'market', opts.agent).key;
+    const marketClient = new TiloriAgentClient({ url: cred.url, apiKey: cred.key, rereadKey, logger: opts.logger });
+    if (opts.logger) logIgnoredKeys(opts.config, [opts.agent], opts.logger);
+    return new Router({
+      agents: [
+        {
+          handle: opts.agent,
+          client: marketClient,
+          stallMinutes: stallMinutes(settings.stall_minutes),
+          push: { endpoint: cred.url, apiKey: cred.key, rereadKey, lanes: ['market'], pollOnlyOn404: true },
+          product: 'market',
+        },
+      ],
+      logger: opts.logger,
+      signalDir: signalDir(opts.logger),
+    });
+  }
+
+  if (creds) {
+    const url = assertKeyUrl(creds.url);
+    if (product === undefined && creds.marketUrl) assertKeyUrl(creds.marketUrl);
+    const rereadKey = () => creds.readKey();
+    const apiKey = rereadKey();
+    const client = new TiloriAgentClient({ url, apiKey, rereadKey, logger: opts.logger });
+    const market =
+      product === 'tilori'
+        ? undefined
+        : marketLane(opts.config, opts.agent, apiKey, rereadKey, opts.logger, creds.marketUrl ?? null);
+    if (opts.logger) logIgnoredKeys(opts.config, [opts.agent], opts.logger);
+    return new Router({
+      agents: [
+        {
+          handle: opts.agent,
+          client,
+          reminder: reminderSettings(settings),
+          stallMinutes: stallMinutes(settings.stall_minutes),
+          push: { endpoint: url, apiKey, rereadKey, ...(product ? { lanes: [product] } : {}) },
+          market,
+          ...(product ? { product } : {}),
+        },
+      ],
+      logger: opts.logger,
+      signalDir: signalDir(opts.logger),
+    });
+  }
+
+  // Checked before any key is read (preserves --url / TILORI_URL refusal order).
+  keyUrl(opts.config, opts.url);
+  const tilori = credentialFor(opts.config, 'tilori', opts.agent);
+  const rereadTilori = () => credentialFor(opts.config, 'tilori', opts.agent).key;
+  const client = new TiloriAgentClient({ url: tilori.url, apiKey: tilori.key, rereadKey: rereadTilori, logger: opts.logger });
+
+  let market: { client: TiloriAgentClient } | undefined;
+  if (product !== 'tilori') {
+    if (!hasProductsConfig(opts.config)) {
+      market = marketLane(opts.config, opts.agent, tilori.key, rereadTilori, opts.logger);
+    } else {
+      let hasValidMarket = false;
+      try {
+        hasValidMarket = productEndpoint(opts.config, 'market') !== null;
+      } catch {
+        opts.logger?.(`[${opts.agent}] market_url in config.json is not a usable Market address; no Market wakes`);
+      }
+      if (hasValidMarket) {
+        const marketCred = credentialFor(opts.config, 'market', opts.agent);
+        assertCombinedWatcherAllowed(tilori, marketCred);
+        const rereadMarket = () => credentialFor(opts.config, 'market', opts.agent).key;
+        market = {
+          client: new TiloriAgentClient({ url: marketCred.url, apiKey: marketCred.key, rereadKey: rereadMarket, logger: opts.logger }),
+        };
+      }
+    }
+  }
   if (opts.logger) logIgnoredKeys(opts.config, [opts.agent], opts.logger);
   return new Router({
     agents: [
@@ -147,8 +297,9 @@ export function directRouter(opts: NotifyLinesOptions): Router {
         client,
         reminder: reminderSettings(settings),
         stallMinutes: stallMinutes(settings.stall_minutes),
-        push: { endpoint: url, apiKey, rereadKey },
+        push: { endpoint: tilori.url, apiKey: tilori.key, rereadKey: rereadTilori, ...(product ? { lanes: [product] } : {}) },
         market,
+        ...(product ? { product } : {}),
       },
     ],
     logger: opts.logger,
@@ -163,9 +314,26 @@ export function directRouter(opts: NotifyLinesOptions): Router {
  */
 export async function runWakes(opts: RunWakesOptions): Promise<void> {
   const log = opts.logger ?? (() => {});
+  if (opts.product === 'market') {
+    if (opts.credentials) resolveMarketWatchUrl(opts);
+    else credentialFor(opts.config, 'market', opts.agent);
+  } else if (!opts.credentials && opts.product === undefined && hasProductsConfig(opts.config)) {
+    let mUrl: URL | null = null;
+    try {
+      mUrl = productEndpoint(opts.config, 'market');
+    } catch {
+      // Malformed legacy market_url is logged in directRouter.
+    }
+    if (mUrl && productEndpoint(opts.config, 'tilori')) {
+      assertCombinedWatcherAllowed(
+        credentialFor(opts.config, 'tilori', opts.agent),
+        credentialFor(opts.config, 'market', opts.agent),
+      );
+    }
+  }
   if (opts.exitWithParent) exitWhenOrphaned(log);
   const { injector } = opts;
-  const path = socketPath();
+  const path = socketPath(opts.product);
   // A router that refused this agent (it doesn't serve it) is not retried
   // until the socket is replaced.
   let refused: string | null = null;
@@ -200,7 +368,7 @@ export async function runWakes(opts: RunWakesOptions): Promise<void> {
     const router = directRouter(opts);
     router.register(opts.agent, injector);
     followConfig(router, log, stop.signal);
-    log(`watching Tilori directly for ${opts.agent}`);
+    log(`watching ${opts.product === 'market' ? 'Universal Market' : 'Tilori'} directly for ${opts.agent}`);
     const check = setInterval(async () => {
       if (!stop.signal.aborted && (await usable())) {
         log('a router appeared; switching to it');

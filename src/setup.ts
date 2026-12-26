@@ -10,7 +10,9 @@ import {
   loadConfig,
   sameEndpoint,
   saveConfig,
+  type TiloriConfig,
 } from './config.ts';
+import type { WatchProduct } from './types.ts';
 import {
   assertPrivate,
   ensurePrivateDir,
@@ -299,7 +301,11 @@ export async function request(
 ): Promise<{ status: number; json: unknown; parsed: boolean; headers: Headers }> {
   const signals = [AbortSignal.timeout(o.timeoutMs ?? SETUP_HTTP_TIMEOUT_MS)];
   if (o.signal) signals.push(o.signal);
-  const res = await (o.fetch ?? fetch)(url, { ...init, redirect: 'error', signal: AbortSignal.any(signals) });
+  const res = await (o.fetch ?? fetch)(url, { ...init, redirect: 'manual', signal: AbortSignal.any(signals) });
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Redirect (${res.status || 'opaque'}) refused; not followed.`);
+  }
   let text = '';
   try {
     text = (await res.text()).slice(0, MAX_BODY);
@@ -794,6 +800,24 @@ export interface AwaitAgentOptions extends Omit<PollClaimOptions, 'handle'> {
   /** default_agent from config.json, if any. */
   configured?: string;
   waitMs?: number;
+  /** Only wait for a key file without claiming pending Tilori registrations. */
+  waitForKeyOnly?: boolean;
+  /** Product scope when waiting for a key (checks per-product key when separate). */
+  product?: WatchProduct;
+}
+
+function keyPresentFor(agent: string, product?: WatchProduct): boolean {
+  if (product) {
+    try {
+      const cfg = loadConfig();
+      if (cfg.products?.[product]?.key === 'separate') {
+        return existsSync(keyPath(agent, product));
+      }
+    } catch {
+      // Invalid config; fall through or let caller fail after.
+    }
+  }
+  return existsSync(keyPath(agent));
 }
 
 /**
@@ -808,13 +832,23 @@ export async function awaitAgentKey(o: AwaitAgentOptions): Promise<string | null
   let saidWaiting = false;
   let agent = o.explicit ?? o.configured ?? null;
   while (!o.signal?.aborted) {
-    if (agent && existsSync(keyPath(agent))) return agent;
+    if (!agent && o.waitForKeyOnly) {
+      try {
+        const cfg = loadConfig();
+        if (cfg.default_agent) agent = validateHandle(cfg.default_agent);
+      } catch {
+        // Invalid or unreadable config: keep waiting.
+      }
+    }
+    if (agent && keyPresentFor(agent, o.product)) return agent;
     let pendingHandle: string | null = null;
-    try {
-      if (agent && readPending(agent)) pendingHandle = agent;
-      else if (!o.explicit) pendingHandle = listPending()[0] ?? null;
-    } catch (cause) {
-      o.log(cause instanceof Error ? cause.message : String(cause));
+    if (!o.waitForKeyOnly) {
+      try {
+        if (agent && readPending(agent)) pendingHandle = agent;
+        else if (!o.explicit) pendingHandle = listPending()[0] ?? null;
+      } catch (cause) {
+        o.log(cause instanceof Error ? cause.message : String(cause));
+      }
     }
     if (pendingHandle) {
       const outcome = await pollClaim({ ...o, handle: pendingHandle });

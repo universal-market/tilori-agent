@@ -87,6 +87,8 @@ await runWakes({
 
 `url` and `marketUrl` follow the same rules as `config.json`: HTTPS, or HTTP only for localhost (`localhost`, `127.0.0.1`, `[::1]`), with no embedded username or password. Keys never leave the process except to those URLs (and are never logged or placed in a `Wake`).
 
+`credentials` sends that one `readKey()` key to both `credentials.url` and `credentials.marketUrl`. Hosts with per-product keys should run one watcher per product (`product: 'tilori'` and `product: 'market'`), each with its own `readKey`.
+
 `credentials` only apply in direct mode. If a running `tilori-agent router` serves `agent`, `runWakes` attaches to it and the router uses its own keys.
 
 ## Depending on `@universal-market/tilori-agent`

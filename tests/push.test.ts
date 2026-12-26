@@ -558,6 +558,40 @@ describe('push stream', () => {
     expect(r.statuses.at(-1)?.state).toBe('poll-only');
   });
 
+  test('market-only stream enters poll-only on plain 404 and logs one line', async () => {
+    const t = fakeTime();
+    const { f, calls } = fakeFetch({
+      mints: [
+        () => new Response('not found', { status: 404 }),
+        () => new Response('not found', { status: 404 }),
+      ],
+    });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    let sleeps = 0;
+    await new PushStream(
+      {
+        endpoint: new URL('http://127.0.0.1:1/mcp/v1'),
+        apiKey: KEY,
+        lanes: ['market'],
+        fetch: f,
+        now: t.now,
+        sleep: async (ms, s) => {
+          sleeps++;
+          if (sleeps >= 2) ac.abort();
+          await t.sleep(ms, s);
+        },
+      },
+      hooks,
+    ).run(ac.signal);
+    expect(JSON.parse(calls[0]!.body!)).toEqual({ lanes: ['market'], frames: 'wake' });
+    expect(t.sleeps).toEqual([POLL_ONLY_REPROBE_MS, POLL_ONLY_REPROBE_MS]);
+    expect(r.down).toHaveLength(0);
+    expect(r.statuses.at(-1)?.state).toBe('poll-only');
+    expect(r.logs).toHaveLength(1);
+    expect(r.logs[0]).toContain('HTTP 404');
+  });
+
   test('plain 404 without exact PUSH_GATEWAY_UNAVAILABLE code keeps normal reconnecting->down path', async () => {
     const nonMatches = [
       () => new Response('not found', { status: 404 }),

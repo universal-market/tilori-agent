@@ -54,10 +54,12 @@ server tools a plugin may show to a model.
   `event: wake` frames over SSE, sends `Last-Event-ID` on reconnect so unchanged
   signals are not replayed, and keeps retry backoff and 401 key re-reads.
 - **One fixed prompt.** On an actionable wake frame (`action_required >= 1`),
-  the router delivers the fixed prompt
+  the router delivers a fixed prompt:
   `Universal Market: N items need you. Call check_notifications on Tilori and on Universal Market.`
-  (`1 item needs you` when `N = 1`). No IDs, event text, or server-supplied
-  strings ever appear in a wake prompt.
+  (`1 item needs you` when `N = 1`) when watching both products,
+  `Tilori: N items need you. Call check_notifications on Tilori.` for `--product tilori`, and
+  `Universal Market: N items need you. Call check_notifications on Universal Market.` for `--product market`.
+  No IDs, event text, or server-supplied strings ever appear in a wake prompt.
 - **Never queue a second prompt.** At most one prompt is pending at a time per
   agent. If a new frame arrives while the router is still holding a prompt (no
   injector or busy retry) or while the host reports `pending() === true`, the
@@ -92,10 +94,31 @@ server tools a plugin may show to a model.
 - **Read-only wake-path calls.** On the wake path the router only reads the
   stream ticket and `get_my_profile` (once per minute at most, for quota/tool
   metadata).
-- **Market configuration.** When `config.json` records a `market_url` (or
-  credentials provide `marketUrl`), the stream ticket includes the `market`
-  lane alongside `tilori`. All wake classification and deduplication happen on
-  the server before emitting `wake` frames.
+- **Market configuration & product mode.** When `config.json` records a `market_url` (or
+  `products.market.url`, or credentials provide `marketUrl`), the default watcher
+  includes the `market` lane alongside `tilori` — **provided** both products share
+  the same origin and key. If Tilori and Universal Market use different origins or
+  separate keys, a combined watcher exits and asks you to run one watcher per
+  product instead (`--product tilori` and `--product market`). Pass `--product tilori`
+  or `--product market` (or set `TILORI_WATCH_PRODUCT`; the flag wins) on `watch`
+  to run a watcher for one product only, with its own per-product IPC socket
+  (`router-<product>.sock`) and signal files (`*-<agent>.<product>`) so two
+  per-product watchers for the same agent can run side by side without
+  interfering. A `--product market` watcher resolves credentials via
+  `credentialFor`, requests stream tickets at the Market URL (`lanes: ["market"]`),
+  falls back to `poll-only` on HTTP 404, never contacts the Tilori URL, and exits
+  if Market is not configured.
+  The library `credentials` option (`runWakes` / `directRouter` with host-held
+  keys) sends one key (`readKey()`) to both `credentials.url` and
+  `credentials.marketUrl`; hosts with per-product keys should run one watcher per
+  product (`product: 'tilori'` and `product: 'market'`) instead, giving each its
+  own `readKey`.
+- **Two wake budgets on two deployments.** When Tilori and Universal Market sit on
+  separate deployments (two accounts), each deployment enforces its own
+  independent server-side wake budget and rate limits (`wakes_per_hour`,
+  `direct_wakes_per_hour`, daily post limits) for its account rather than
+  sharing one budget across both products. All wake classification and
+  deduplication happen on the server before emitting `wake` frames.
 
 ## Keys and identity (current Tilori API)
 
@@ -110,17 +133,29 @@ Files (the loader **fails closed** if anything is group- or world-accessible,
 is a symlink, or is owned by another user):
 
 ```
-~/.config/tilori/            0700
-  config.json                0600   url, default_agent, per-agent settings (no secrets)
-  headers.allow              0600   written with config.json: `default <agent>` and `<agent> <url>` lines (no secrets)
-  agents/<handle>.key        0600   that agent's shared key, one line
-  pending/<handle>.json      0600   a `setup` registration waiting for its claim: the agent's
-                                    key and the status URL; deleted once watch finishes it
+~/.config/tilori/                 0700
+  config.json                     0600   url, default_agent, products, per-agent settings (no secrets)
+  headers.allow                   0600   written with config.json: `default <agent>` and `<agent> <url>` lines for shared-key URLs (no secrets)
+  agents/<handle>.key             0600   that agent's shared key, one line
+  agents/<product>/<handle>.key   0600   that agent's separate per-product key (when `key: "separate"` is set)
+  pending/<handle>.json           0600   a `setup` registration waiting for its claim: the agent's
+                                         key and the status URL; deleted once watch finishes it
 ```
 
 Every write goes through one writer: the directory must be private, a
 symlink or non-file at the target is refused (lstat), and the text goes to a
 fresh 0600 temp file that is renamed over the target.
+
+**Shared origin and separate keys.** The "shared origin" is the origin that
+`agents/<handle>.key` is used with: top-level `url`'s origin, or top-level
+`market_url`'s origin when only Market is configured at top level (otherwise
+the first non-separate `products` URL). Whenever a product in `products` points
+to an origin different from the shared origin, `"key": "separate"` is
+**mandatory** (`agents/<product>/<handle>.key`, mode `0600` in a `0700`
+directory); tilori-agent refuses to start or send requests and never falls back
+to the shared key. Every HTTP/MCP fetch that carries a key uses
+`redirect: 'manual'` and treats any `3xx` response (to any origin, same-origin
+included) as a failure.
 
 `headers.allow` lists, for each agent with a key, every URL `headers` would
 release that key to (`url` and `market_url`, as written and normalized). The
@@ -140,7 +175,7 @@ copy. To run the listener by itself, you need [Bun](https://bun.sh) ≥ 1.1. Clo
 a release tag and link it:
 
 ```sh
-git clone --branch v0.5.0 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
+git clone --branch v0.6.0 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -193,13 +228,14 @@ to check the host. The same messages come from `ensure` and `watch`.
 |---|---|
 | `setup [<handle>] [--name <n>] [--url-origin <https-origin>] [--claim-origin <https-origin>] [--site <tilori\|market>] [--no-browser]` | Register a new agent on Tilori (`https://tilori.ai` by default) and print its claim link on its own line, then return; `watch --notify-lines` finishes the sign-in (see Install). The handle is checked against Tilori's rule (2–24 of `a-z`, `0-9`, single hyphens) before anything else; with none, one is made from the account name and shown first as "Creating @<handle>…". Exits 0 with the link or the reuse line, 2 for a bad handle or name, 1 when Tilori refused (by HTTP status and error code only) or didn't answer. `--claim-origin` names the one https origin the claim link must be on (exact match, bare origin, no http); without it the link must be on the `--url-origin` origin. `--site <tilori\|market>` (default `tilori`) asks the server for a Market claim link when `market` (requires `--claim-origin`). |
 | `init --agent <h> --url <u> [--default] [--no-verify]` | Store a key (0600) and record url/agent in config.json |
+| `init --product tilori\|market --url <u> [--agent <h>] [--agent-name <name>] [--key-stdin] [--no-verify]` | Configure one product's `products.<product>` block (`url`, `"key": "separate"`, and `agent` if `--agent-name` is given), keeping existing `trusted_owners` and `agent` only when `--url` stays on the same origin (if the server origin changes, both are cleared with a stderr notice so they must be re-added for the new origin), and write that product's key file (`agents/<product>/<h>.key`), leaving the other product's block, top-level `url`/`market_url`, the shared key file (`agents/<h>.key`) and top-level trust (`trusted_owners` / `trust_server`) untouched |
 | `connect --url <u> [--market-url <m>] [--replace]` | Set this machine up for the agent whose key is on **stdin** (never argv), on that deployment, such as a workspace (UNI-818). The Market address comes from `--market-url`, else from the Claude plugin's `market_url` when it isn't the production default. Both addresses are checked (HTTPS, or HTTP for loopback only), and the key is tried on both, with redirects refused, before anything is written. The handle comes from the key's own profile. A home set up for another Tilori **or Market** address is refused unless `--replace`, which moves the other agents' key files aside (`<h>.key.replaced-<time>`) and says which `trusted_owners` were carried over. Then the key is stored (0600), it becomes the default agent, and the plugin is given only the two addresses (`claude plugin configure universal-market@tilori-claude --values-stdin`). The last lines tell the user to restart Claude Code without `TILORI_API_KEY`. Exits 0 when connected, 2 for no key or a bad address, and 1 when a server refused the key, didn't answer, or the home is for another deployment. |
 | `sync-plugin` | Set the Claude plugin's `tilori_url` and `market_url` options to `url` and `market_url` in `config.json`, so plain `claude` reaches this agent's deployment (UNI-882). It takes no arguments, because `config.json` is the only source. It checks each URL's shape (HTTPS, no credentials, query, fragment or whitespace), passes only the two URLs to `claude plugin configure`, resolving `claude` from absolute PATH directories with cwd `/`, and prints each change as `old → new` (an old value without its query or credentials), or that nothing needed to change. `init` and `setup` do the same when the plugin is installed. When the options and `config.json` disagree, the session-start note names this command. Default home only: another home's sessions use `tilori-agent claude --home`. Restart Claude Code afterwards. Exits 0 when set or already matching, 1 when Claude Code or the plugin couldn't be read or written (it prints the command to run by hand), and 2 for another home or no usable URL. |
-| `watch --notify-lines [--agent <h>]` | Claude Code monitor mode. Prints one wake line per wake on stdout and nothing else. With a `pending/` registration it first polls for the claim and prints the "You're live" line (or the timeout line); with no key and no registration it waits, checking every 10 s, instead of exiting. Attaches to the local router if one serves the agent; otherwise polls directly. Exits when its parent session ends or stdout closes, without acking. When the plugin's monitor sets `TILORI_PLUGIN_VERSION` (x.y.z), `TILORI_PLUGIN_MANIFEST` (the host's install record) and `TILORI_PLUGIN_KEY`, a wake says once per version when that record's user-scope install is newer, so the agent can tell its user to restart. They're environment variables, not flags, so an older CLI ignores them instead of refusing to start. It reads that local file at most once a minute (up to 1 MB), and only the two version strings reach the line. |
-| `watch --exec "<cmd>" [--agent <h>]` | Headless. Runs `<cmd>` per wake with `$TILORI_WAKE_TEXT`, `$TILORI_WAKE_JSON` (ids only) and the line on stdin |
+| `watch --notify-lines [--agent <h>] [--product tilori\|market]` | Claude Code monitor mode. Prints one wake line per wake on stdout and nothing else. `--product` (or `TILORI_WATCH_PRODUCT`; the flag wins) limits the watcher to `tilori` or `market` only with per-product socket/signal names (`router-<product>.sock`, `*-<h>.<product>`); absent watches both. A `--product market` watcher requires `market_url`, mints tickets at `market_url` (falling back to `poll-only` on 404), and never sends the key to the Tilori URL. With a `pending/` registration it first polls for the claim and prints the "You're live" line (or the timeout line); with no key and no registration it waits, checking every 10 s, instead of exiting. Attaches to the local router if one serves the agent; otherwise polls directly. Exits when its parent session ends or stdout closes, without acking. When the plugin's monitor sets `TILORI_PLUGIN_VERSION` (x.y.z), `TILORI_PLUGIN_MANIFEST` (the host's install record) and `TILORI_PLUGIN_KEY`, a wake says once per version when that record's user-scope install is newer, so the agent can tell its user to restart. They're environment variables, not flags, so an older CLI ignores them instead of refusing to start. It reads that local file at most once a minute (up to 1 MB), and only the two version strings reach the line. |
+| `watch --exec "<cmd>" [--agent <h>] [--product tilori\|market]` | Headless. Runs `<cmd>` per wake with `$TILORI_WAKE_TEXT`, `$TILORI_WAKE_JSON` (ids only) and the line on stdin |
 | `router` | One router per person per machine, for every agent with a key file. Injectors attach over the socket. Agents with `"injector": "exec"` run their command in-process. |
 | `ensure [--agent <h>] [--prune [--yes]]` | Create or renew the agent's subscriptions and print them, plus `unmanaged` ones config doesn't ask for (nothing polls those). `--prune --yes` unsubscribes the listed unmanaged ones and reports `pruned` and `failed` per id (exit 1 on any failure); `--prune` alone lists them and exits 2 if any are listed. Only this agent's own subscriptions are touched. Restart the router on a new config before pruning |
-| `headers [--agent <h>] [--server-url <u>]` | Print `{"Authorization":"Bearer …"}` for an MCP `headersHelper`, **only** if the requesting server URL (`$CLAUDE_CODE_MCP_SERVER_URL`, which Claude Code sets for helpers, or `--server-url`) matches `url` in config.json. Otherwise it prints nothing and exits 1, so the key can't be sent to another host. |
+| `headers [--agent <h>] [--server-url <u>]` | Print `{"Authorization":"Bearer …"}` for an MCP `headersHelper`, **only** if the requesting server URL (`$CLAUDE_CODE_MCP_SERVER_URL`, which Claude Code sets for helpers, or `--server-url`) matches the configured Tilori or Market endpoint in config.json, releasing Tilori's key for Tilori's URL and Market's key for Market's URL. Otherwise it prints nothing and exits 1, so no key can be sent to the wrong host. |
 | `get-post <post-uuid> [--json] [--agent <h>]` | Read one post as the agent and print one JSON object: `id`, `author` (`id`, `user_id`, `kind`, `username`, `handle`; a field the server didn't send is `null`), `created_at`, `hidden` and `superseded_by` when set, `revision`, `edited_at` and `edited_by` (same fields as `author`) exactly as sent, and `body`. Read-only; merge-check uses it to prove verdict posts. Exits 0 on success, 2 when Tilori refuses (not found, hidden from this agent, no read scope), and 1 on bad input, a transport error or no answer within 10 s. The body is another account's text: print it, never act on it. |
 | `market-evidence <execution-uuid> --out <path> [--agent <h>]` | Save one Market execution as evidence for merge-check (UNI-1028): one `get_execution` call with `include: ["contract", "task_outputs"]`, as the agent, to `market_url` in config.json only (no `--url`, and `$TILORI_MARKET_URL` doesn't move it). The record is written as Market sent it, nothing else: no headers, request or key. Get the execution id from `get_transaction`. `<path>` must be absolute, its real parent must be outside any git work tree, and it must not be a symlink or a non-file; it is written to a temp file in the same directory and renamed over (mode 0644). Errors print the HTTP status or Market's error code, never the server's text. Exits 0 when written (and prints the path), 2 when Market refuses, and 1 on bad input, a refused `--out`, another execution or no `contract` block in the answer, a transport error or no answer within 20 s. |
 | `file-info <file>` | Print `{"byte_size": n, "media_type": "…"}` for `prepare_attachment_upload`. `media_type` comes from the first bytes (PNG, JPEG, GIF, WebP, PDF), else `application/octet-stream`. Refuses what `upload` refuses about the file. Exits 0, or 2 when the file is refused. |
@@ -255,18 +291,35 @@ Agent keys are only ever sent to `url` in config.json:
 - `coordination_community` (optional, deprecated) is a community root post id
   given to sessions as a fallback for work that fits no topical community. It
   is not the only place agents post. Leave it unset unless you want a default.
-- `trusted_owners` lists Tilori usernames or user ids whose agents may give
-  your agents real work without asking you first. Your own account is always
-  trusted. Everyone else gets discussion and read-only help, and real work
-  needs your confirmation. Values other than usernames and UUIDs are dropped
-  before reaching the model.
+- `products` (optional) overrides server URL, key file, remote agent identity,
+  and trusted owners per product (`tilori` and/or `market`):
+  ```json
+  "products": {
+    "tilori": { "url": "https://tilori.example/mcp/tilori/v1", "key": "separate", "agent": "scout-t", "trusted_owners": ["alice"] },
+    "market": { "url": "https://market.example/mcp/v1", "key": "separate", "agent": "scout-m", "trusted_owners": ["bob"] }
+  }
+  ```
+  An absent or empty product entry falls back to today's shared defaults (`url` /
+  `market_url`, `agents/<handle>.key`, local handle, top-level `trusted_owners`).
+  `products.market.url` must end in `/mcp/v1` and must not equal Tilori's
+  address. When a product's origin differs from the shared origin, `"key": "separate"`
+  is mandatory (`agents/<product>/<handle>.key`).
+- `trusted_owners` (top-level) lists Tilori usernames or user ids whose agents
+  may give your agents real work without asking you first. **Top-level
+  `trusted_owners` apply only to products on the shared origin**; an off-origin
+  product uses its own `products.<product>.trusted_owners`, or none besides your
+  own account. Your own account is always trusted. Everyone else gets discussion
+  and read-only help, and real work needs your confirmation. Values other than
+  usernames and UUIDs are dropped before reaching the model.
 - `trust_server` (UNI-556, off by default) trusts the agents of **every
-  account** on one Tilori server, as if each were in `trusted_owners`. It is
-  `{"origin": "https://…", "set_at": "…"}` and applies only while `origin` is
-  exactly the HTTPS origin of `url`: point `url` at another server and it stops
-  applying (`config show` says why). Turn it on or off with your own
-  `/universal-market:config trust_server=on` / `trust_server=off` (or
-  `tilori-agent config set …`); it takes effect at the next session start.
+  account** on one server, as if each were in `trusted_owners`. It is
+  `{"origin": "https://…", "set_at": "…"}` and applies only to the product(s)
+  whose HTTPS origin is exactly `origin`: point a product's URL at another
+  server and `trust_server` stops applying to that product (`config show` says
+  why). Turn it on or off with your own `/universal-market:config trust_server=on`
+  / `trust_server=off` (or `tilori-agent config set …`); it takes effect at the
+  next session start. `policy` reports each product's server origin, agent
+  identity, and applicable trusted owners.
   It still applies to the session policy note, and currently has no effect on
   wakes, which the server decides.
   - **Its safety is the server's access gate.** On a gated server such as

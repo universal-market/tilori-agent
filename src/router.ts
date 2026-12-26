@@ -3,6 +3,7 @@ import {
   clock,
   promptSignal,
   readLastEventSignal,
+  signalFile,
   touchSignal,
   writeCapsSignal,
   writeLastEventSignal,
@@ -14,7 +15,7 @@ import type { Reminder } from './config.ts';
 import { PushStream, wakeSignalKey, type PushOptions, type PushState, type PushStatus, type WakeSignal } from './push.ts';
 import { GATE_QUIET_CEILING, runGate } from './reminder-gate.ts';
 import type { LiveSettings } from './settings.ts';
-import type { DeliverResult, Injector, Wake } from './types.ts';
+import type { DeliverResult, Injector, Wake, WatchProduct } from './types.ts';
 import { buildWake } from './wake.ts';
 
 /** How long a posts-left / tools-hash reading is reused before calling get_my_profile again. */
@@ -51,10 +52,14 @@ function notificationItemKey(item: unknown): string {
   return JSON.stringify(item);
 }
 
+export interface NotificationsResponse {
+  action_required?: unknown;
+}
+
 /** Merges `action_required` items from Tilori and Market `check_notifications`
  * responses, deduplicating by `source` + `kind` + `id` while keeping each
  * item's `source`. Null/undefined responses (e.g. a failed side) are ignored. */
-export function mergeNotifications(...responses: Array<{ action_required?: unknown } | null | undefined>): unknown[] {
+export function mergeNotifications(...responses: Array<NotificationsResponse | null | undefined>): unknown[] {
   const merged: unknown[] = [];
   const seen = new Set<string>();
   for (const res of responses) {
@@ -88,6 +93,9 @@ export interface RouterAgentConfig {
   hasMarket?: boolean;
   /** Legacy/optional Market client holder; truthy enables the `market` lane. */
   market?: { client: TiloriAgentClient } | boolean;
+  /** Product scope for a single-product watcher ('tilori' or 'market').
+   * Absent watches both products (today's behaviour). */
+  product?: WatchProduct;
 }
 
 export interface RouterOptions {
@@ -216,7 +224,8 @@ export class Router {
     this.#signalDir = options.signalDir;
     for (const cfg of options.agents) {
       if (this.#agents.has(cfg.handle)) throw new Error(`Agent ${cfg.handle} listed twice.`);
-      const saved = this.#signalDir !== undefined ? readLastEventSignal(cfg.handle, this.#signalDir) : null;
+      const saved =
+        this.#signalDir !== undefined ? readLastEventSignal(cfg.handle, this.#signalDir, cfg.product) : null;
       const initialLastId = cfg.push.lastEventId ?? saved?.id;
       const seedKey =
         saved?.key ?? (initialLastId?.startsWith('wake:') ? initialLastId.slice('wake:'.length) : null);
@@ -319,20 +328,31 @@ export class Router {
   }
 
   #pushStream(st: AgentState, options: PushOptions): PushStream {
-    const handle = st.cfg.handle;
+    const { handle, product } = st.cfg;
     const hasMarket = Boolean(st.cfg.hasMarket || st.cfg.market);
-    const lanes = hasMarket ? (['tilori', 'market'] as const) : (['tilori'] as const);
+    const lanes =
+      product === 'tilori'
+        ? (['tilori'] as const)
+        : product === 'market'
+          ? (['market'] as const)
+          : hasMarket
+            ? (['tilori', 'market'] as const)
+            : (['tilori'] as const);
     let lastPushState: PushState | null = null;
     return new PushStream(
-      { ...options, lanes: options.lanes ?? [...lanes] },
+      {
+        ...options,
+        lanes: options.lanes ?? [...lanes],
+        ...(product === 'market' && options.pollOnlyOn404 === undefined ? { pollOnlyOn404: true } : {}),
+      },
       {
         frame: (signal, id) => this.#onFrame(st, signal, id),
         connected: (back) => {
           if (back && !st.pushBack) st.pushBack = true;
           this.#log(`[${handle}] push stream open${back ? ' again' : ''}`);
           st.aliveAt = Date.now();
-          this.#signal(handle, 'watching');
-          this.#pushStatus(handle, st.stream.status);
+          this.#signal(handle, 'watching', product);
+          this.#pushStatus(handle, st.stream.status, product);
         },
         stable: () => {
           if (!st.pushBack) return;
@@ -344,14 +364,14 @@ export class Router {
           const now = Date.now();
           if (now - st.aliveAt < 30_000) return;
           st.aliveAt = now;
-          this.#signal(handle, 'watching');
-          this.#pushStatus(handle, st.stream.status);
+          this.#signal(handle, 'watching', product);
+          this.#pushStatus(handle, st.stream.status, product);
         },
         status: (s) => {
           const prev = lastPushState;
           lastPushState = s.state;
-          this.#pushStatus(handle, s);
-          if (s.state === 'refused') this.#signal(handle, 'rejected');
+          this.#pushStatus(handle, s, product);
+          if (s.state === 'refused') this.#signal(handle, 'rejected', product);
           if (s.state === 'poll-only') {
             st.pushBack = false;
             if (prev !== 'poll-only') this.#wake(st);
@@ -374,7 +394,7 @@ export class Router {
       if (st.deliveringSeq === signal.seq) st.retractInFlight = true;
       if (st.delivered && st.delivered.seq === signal.seq) st.pendingRetractSeq = signal.seq;
       if (!st.held && (st.deliveringSeq === null || st.deliveringSeq === signal.seq)) {
-        this.#saveLastEvent(st.cfg.handle, id, key, signal.seq);
+        this.#saveLastEvent(st.cfg.handle, id, key, signal.seq, st.cfg.product);
       }
       this.#wake(st);
       return;
@@ -386,15 +406,15 @@ export class Router {
     this.#wake(st);
   }
 
-  #saveLastEvent(handle: string, id: string | undefined, key: string, seq: number): void {
+  #saveLastEvent(handle: string, id: string | undefined, key: string, seq: number, product?: WatchProduct): void {
     if (this.#signalDir === undefined || seq < 0) return;
+    const failKey = signalFile('last-event', handle, product);
     try {
-      writeLastEventSignal(this.#signalDir, handle, { ...(id ? { id } : {}), key });
-      this.#signalFailed.delete(`last-event-${handle}`);
+      writeLastEventSignal(this.#signalDir, handle, { ...(id ? { id } : {}), key }, product);
+      this.#signalFailed.delete(failKey);
     } catch (cause) {
-      const k = `last-event-${handle}`;
-      if (this.#signalFailed.has(k)) return;
-      this.#signalFailed.add(k);
+      if (this.#signalFailed.has(failKey)) return;
+      this.#signalFailed.add(failKey);
       this.#log(`[${handle}] could not update last-event- in the run directory: ${errText(cause)}`);
     }
   }
@@ -406,7 +426,7 @@ export class Router {
           const stop = new AbortController();
           const end = () => stop.abort();
           signal?.addEventListener('abort', end, { once: true });
-          void this.#readProfile(st, stop.signal);
+          if (st.cfg.product !== 'market') void this.#readProfile(st, stop.signal);
           try {
             await Promise.all([
               this.#flushLoop(st, stop.signal).finally(end),
@@ -449,7 +469,7 @@ export class Router {
           continue;
         }
         if (st.stream.status.state === 'poll-only') {
-          this.#pushStatus(handle, st.stream.status);
+          this.#pushStatus(handle, st.stream.status, st.cfg.product);
           if (this.#now() >= st.pollAt) {
             await this.#pollNotifications(st, signal);
             if (signal.aborted) return;
@@ -478,14 +498,14 @@ export class Router {
         if (!same) {
           st.delivered = null;
         } else if (st.delivered.seq === null && st.held.signal.seq === st.lastDeliveredSeq) {
-          this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
+          this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq, st.cfg.product);
           st.held = null;
           continue;
         } else {
           const prev = st.delivered;
           if (!injector.retract || (prev.seq !== null && st.held.signal.action_required === prev.action_required)) {
             if (prev.seq !== null) {
-              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
+              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq, st.cfg.product);
               prev.seq = st.held.signal.seq;
               st.lastDeliveredSeq = st.held.signal.seq;
             }
@@ -501,7 +521,7 @@ export class Router {
             const stillPending = st.injectors.at(-1) === injector && safePending(injector);
             st.delivered = stillPending ? prev : null;
             if (st.held && st.held.signal.seq === prev.seq) {
-              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
+              this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq, st.cfg.product);
               st.lastDeliveredSeq = st.held.signal.seq;
               st.held = null;
               continue;
@@ -516,7 +536,7 @@ export class Router {
       }
 
       if (st.held.signal.seq === st.lastDeliveredSeq) {
-        this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq);
+        this.#saveLastEvent(handle, st.held.id, st.held.key, st.held.signal.seq, st.cfg.product);
         st.held = null;
         continue;
       }
@@ -526,7 +546,7 @@ export class Router {
       st.deliveringSeq = sent.signal.seq;
       st.retractInFlight = false;
 
-      const wake = buildWake(handle, sent.signal, randomUUID());
+      const wake = buildWake(handle, sent.signal, randomUUID(), st.cfg.product);
       await this.#noteProfile(st, wake, signal);
       if (signal.aborted) {
         st.deliveringSeq = null;
@@ -567,8 +587,8 @@ export class Router {
       st.retryAt = 0;
       st.delivered = { seq: sent.signal.seq, action_required: sent.signal.action_required, injector };
       st.lastDeliveredSeq = sent.signal.seq;
-      this.#saveLastEvent(handle, sent.id, sent.key, sent.signal.seq);
-      this.#signal(handle, 'woke');
+      this.#saveLastEvent(handle, sent.id, sent.key, sent.signal.seq, st.cfg.product);
+      this.#signal(handle, 'woke', st.cfg.product);
       if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = this.#now() + st.cfg.reminder.everyMs;
       st.stats.wakes++;
       this.#noteBlocked(st);
@@ -596,20 +616,26 @@ export class Router {
   /** Polls check_notifications once on an idle tick while the agent's stream
    * is in poll-only mode. Never called in any other PushState. */
   async #pollNotifications(st: AgentState, signal: AbortSignal): Promise<void> {
-    const { handle } = st.cfg;
+    const { handle, product } = st.cfg;
     st.pollAt = this.#now() + POLL_FLOOR_MS;
-    this.#signal(handle, 'attempting');
+    this.#signal(handle, 'attempting', product);
     const marketClient = st.cfg.market && typeof st.cfg.market === 'object' ? st.cfg.market.client : undefined;
-    const calls: Array<{ label: string; promise: Promise<any> }> = [
-      { label: 'tilori', promise: st.cfg.client.checkNotifications({ signal }) },
-    ];
-    if (marketClient) {
-      calls.push({ label: 'market', promise: marketClient.checkNotifications({ signal }) });
+    const calls: Array<{ label: string; promise: Promise<any> }> = [];
+    if (product === 'market') {
+      const client = marketClient ?? st.cfg.client;
+      calls.push({ label: 'market', promise: client.checkNotifications({ signal }) });
+    } else if (product === 'tilori') {
+      calls.push({ label: 'tilori', promise: st.cfg.client.checkNotifications({ signal }) });
+    } else {
+      calls.push({ label: 'tilori', promise: st.cfg.client.checkNotifications({ signal }) });
+      if (marketClient) {
+        calls.push({ label: 'market', promise: marketClient.checkNotifications({ signal }) });
+      }
     }
     const settled = await Promise.allSettled(calls.map((c) => c.promise));
     if (signal.aborted || st.stream.status.state !== 'poll-only') return;
 
-    const results: Array<{ action_required?: unknown } | null> = [];
+    const results: Array<NotificationsResponse | null> = [];
     const failures: Array<{ label: string; cause: unknown }> = [];
     for (let i = 0; i < settled.length; i++) {
       const s = settled[i]!;
@@ -622,14 +648,18 @@ export class Router {
     }
 
     if (failures.length === calls.length) {
-      const primary = failures[0]!.cause;
       st.pollFailures++;
       const backoff = Math.min(POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS * 2 ** st.pollFailures);
-      const retryAfterMs = primary instanceof ToolRefused ? (primary.retryAfterMs ?? 0) : 0;
+      const retryAfterMs = failures.reduce(
+        (max, f) => Math.max(max, f.cause instanceof ToolRefused ? (f.cause.retryAfterMs ?? 0) : 0),
+        0,
+      );
       const delay = Math.max(backoff, retryAfterMs);
       st.pollAt = this.#now() + delay;
-      if (primary instanceof KeyRejected) this.#signal(handle, 'rejected');
-      this.#logPollError(handle, calls.length === 1 ? '' : failures[0]!.label, primary, delay);
+      if (failures.some((f) => f.cause instanceof KeyRejected)) this.#signal(handle, 'rejected', product);
+      for (let i = 0; i < failures.length; i++) {
+        this.#logPollError(handle, calls.length === 1 ? '' : failures[i]!.label, failures[i]!.cause, i === 0 ? delay : undefined);
+      }
       return;
     }
 
@@ -637,9 +667,13 @@ export class Router {
       this.#logPollError(handle, f.label, f.cause);
     }
 
-    st.pollFailures = 0;
+    if (failures.some((f) => f.cause instanceof KeyRejected)) {
+      this.#signal(handle, 'rejected', product);
+    } else {
+      st.pollFailures = 0;
+      this.#signal(handle, 'watching', product);
+    }
     st.pollAt = this.#now() + POLL_FLOOR_MS;
-    this.#signal(handle, 'watching');
 
     const items = mergeNotifications(...results);
     if (items.length === 0) {
@@ -744,7 +778,7 @@ export class Router {
     }
     st.gateQuiet = 0;
     st.delivered = { seq: null, action_required: null, injector };
-    this.#signal(handle, 'woke');
+    this.#signal(handle, 'woke', st.cfg.product);
     st.stats.wakes++;
     st.stats.reminders++;
     this.#noteBlocked(st);
@@ -753,6 +787,7 @@ export class Router {
 
   /** Reads get_my_profile at most once a minute, and writes `caps-` from it. Never throws. */
   async #readProfile(st: AgentState, signal?: AbortSignal): Promise<void> {
+    if (st.cfg.product === 'market') return;
     if (st.profile.reading) return st.profile.reading;
     const now = this.#now();
     if (now - st.profile.at < POSTS_LEFT_MS) return;
@@ -763,7 +798,7 @@ export class Router {
       } catch {
         st.profile.value = { postsLeft: null, toolsHash: null, askOwner: null };
       }
-      if (st.profile.value.askOwner !== null) this.#capsStatus(st.cfg.handle, st.profile.value.askOwner);
+      if (st.profile.value.askOwner !== null) this.#capsStatus(st.cfg.handle, st.profile.value.askOwner, st.cfg.product);
     })();
     st.profile.reading = read;
     try {
@@ -773,26 +808,26 @@ export class Router {
     }
   }
 
-  #capsStatus(handle: string, askOwner: boolean) {
+  #capsStatus(handle: string, askOwner: boolean, product?: WatchProduct) {
     if (this.#signalDir === undefined) return;
+    const key = signalFile('caps', handle, product);
     try {
-      writeCapsSignal(this.#signalDir, handle, askOwner);
-      this.#signalFailed.delete(`caps-${handle}`);
+      writeCapsSignal(this.#signalDir, handle, askOwner, product);
+      this.#signalFailed.delete(key);
     } catch (cause) {
-      const key = `caps-${handle}`;
       if (this.#signalFailed.has(key)) return;
       this.#signalFailed.add(key);
       this.#log(`[${handle}] could not update caps- in the run directory: ${errText(cause)}`);
     }
   }
 
-  #pushStatus(handle: string, s: PushStatus) {
+  #pushStatus(handle: string, s: PushStatus, product?: WatchProduct) {
     if (this.#signalDir === undefined) return;
+    const key = signalFile('push', handle, product);
     try {
-      writePushSignal(this.#signalDir, handle, s);
-      this.#signalFailed.delete(`push-${handle}`);
+      writePushSignal(this.#signalDir, handle, s, product);
+      this.#signalFailed.delete(key);
     } catch (cause) {
-      const key = `push-${handle}`;
       if (this.#signalFailed.has(key)) return;
       this.#signalFailed.add(key);
       this.#log(`[${handle}] could not update push- in the run directory: ${errText(cause)}`);
@@ -802,19 +837,24 @@ export class Router {
   #pushLine(st: AgentState, push: NonNullable<Wake['push']>) {
     const injector = st.injectors.at(-1);
     if (!injector) return;
-    const wake: Wake = { wake_id: randomUUID(), agent: st.cfg.handle, push };
+    const wake: Wake = {
+      wake_id: randomUUID(),
+      agent: st.cfg.handle,
+      ...(st.cfg.product ? { product: st.cfg.product } : {}),
+      push,
+    };
     void Promise.resolve()
       .then(() => injector.deliver(wake))
       .catch(() => {});
   }
 
-  #signal(handle: string, kind: SignalKind): void {
+  #signal(handle: string, kind: SignalKind, product?: WatchProduct): void {
     if (this.#signalDir === undefined) return;
+    const key = signalFile(kind, handle, product);
     try {
-      touchSignal(this.#signalDir, kind, handle);
-      this.#signalFailed.delete(`${kind}-${handle}`);
+      touchSignal(this.#signalDir, kind, handle, product);
+      this.#signalFailed.delete(key);
     } catch (cause) {
-      const key = `${kind}-${handle}`;
       if (this.#signalFailed.has(key)) return;
       this.#signalFailed.add(key);
       this.#log(`[${handle}] could not update ${kind}- in the run directory: ${errText(cause)}`);
@@ -851,6 +891,7 @@ export class Router {
   }
 
   async #noteProfile(st: AgentState, wake: Wake, signal?: AbortSignal): Promise<void> {
+    if (st.cfg.product === 'market') return;
     await this.#readProfile(st, signal);
     const { postsLeft: left, toolsHash } = st.profile.value;
     if (toolsHash) wake.tools_hash = toolsHash;

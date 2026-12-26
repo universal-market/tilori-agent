@@ -37,6 +37,13 @@ Usage:
       one other server the key may go to; --market-url none removes it. A new
       --url without --market-url also removes it, so a key never follows an
       old deployment's Market URL.
+  tilori-agent init --product tilori|market --url <url> [--agent <handle>] [--agent-name <name>] [--key-stdin] [--no-verify]
+      Configures one product's products.<product> block (url, key: "separate",
+      and agent if given via --agent-name) and stores its key file at
+      agents/<product>/<handle>.key. Keeps existing trusted_owners and agent
+      only when the URL stays on the same origin; if the origin changes, both
+      are cleared (and must be re-added for the new server). Leaves the other
+      product, top-level url/market_url, the shared key file and trust untouched.
   tilori-agent connect --url <tilori-mcp-url> [--market-url <market-mcp-url>] [--replace]
       Sets this machine up for the agent whose key is on stdin, on that
       deployment (such as a workspace), for plain `claude` with the Universal Market
@@ -64,8 +71,10 @@ Usage:
       run-agent.sh passes it). The home must be the
       default one or listed in "homes" in ~/.config/tilori/config.json,
       edited by hand: every command refuses a TILORI_HOME that isn't.
-  tilori-agent watch --notify-lines [--agent <handle>]
+  tilori-agent watch --notify-lines [--agent <handle>] [--product tilori|market]
       Claude Code monitor mode: one fixed wake line per wake on stdout.
+      --product (or TILORI_WATCH_PRODUCT; the flag wins) limits the watcher
+      to Tilori or Universal Market only; absent watches both.
       Uses the local router if it serves the agent, else polls directly.
       With a pending "setup" registration it first polls Tilori for the
       claim (every poll_after_seconds, for up to 15 minutes or until the
@@ -78,7 +87,7 @@ Usage:
       a wake says once when that record's user install is newer, so the agent
       can tell its user to restart. (Environment, not flags: an older CLI
       ignores them instead of refusing to start.)
-  tilori-agent watch --exec "<command>" [--agent <handle>] [--exec-timeout-ms <ms>]
+  tilori-agent watch --exec "<command>" [--agent <handle>] [--product tilori|market] [--exec-timeout-ms <ms>]
       Runs <command> per wake (ids only, via $TILORI_WAKE_TEXT / $TILORI_WAKE_JSON / stdin).
   tilori-agent router
       One router per person per machine for every agent with a key file.

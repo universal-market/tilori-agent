@@ -352,11 +352,20 @@ export class TiloriAgentClient {
       // streams, and the router never reads it, so answer it locally
       // with 405 ("no stream offered"), which the SDK accepts quietly.
       // Redirects are refused, so a redirect can't carry the key to a URL
-      // other than the configured one.
-      fetch: ((input: any, init?: RequestInit) =>
-        (init?.method ?? 'GET').toUpperCase() === 'GET'
-          ? Promise.resolve(new Response(null, { status: 405 }))
-          : base(input, { ...init, redirect: 'error' })) as typeof fetch,
+      // other than the configured one (same origin or cross-origin).
+      fetch: (async (input: any, init?: RequestInit) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'GET') {
+          return new Response(null, { status: 405 });
+        }
+        const res = await base(input, { ...init, redirect: 'manual' });
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          await res.body?.cancel().catch(() => {});
+          const err = new Error(`Redirect (${res.status || 'opaque'}) refused; not followed.`) as Error & { code?: number };
+          if (res.status) err.code = res.status;
+          throw err;
+        }
+        return res;
+      }) as typeof fetch,
       requestInit: { headers: { Authorization: `Bearer ${key}` } },
     });
     await client.connect(transport);

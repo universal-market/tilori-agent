@@ -80,9 +80,13 @@ export interface PollError {
   error_code: string;
 }
 
+export type WatchProduct = 'tilori' | 'market';
+
 export interface Wake {
   wake_id: string;
   agent: string;
+  /** Product scope for a single-product watcher ('tilori' or 'market'); omitted when watching both. */
+  product?: WatchProduct;
   /** Number of actionable items from the push wake signal; omitted on monitor-only lines (push / reminder). */
   action_required?: number;
   seq?: number;

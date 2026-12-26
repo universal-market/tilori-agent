@@ -2,7 +2,13 @@ export * from './types.ts';
 export * from './keys.ts';
 export * from './config.ts';
 export { TiloriAgentClient, READ_TOOLS, ToolRefused, KeyRejected, type McpToolCaller } from './client.ts';
-export { Router, type RouterAgentConfig, type RouterOptions } from './router.ts';
+export {
+  Router,
+  mergeNotifications,
+  type NotificationsResponse,
+  type RouterAgentConfig,
+  type RouterOptions,
+} from './router.ts';
 export { buildWake, sanitizeWake, wakeText } from './wake.ts';
 export {
   PushStream,
@@ -23,7 +29,10 @@ export {
   runWakes,
   runNotifyLines,
   directRouter,
+  assertCombinedWatcherAllowed,
   exitWhenOrphaned,
+  parseWatchProduct,
+  resolveWatchProduct,
   type RunWakesOptions,
   type NotifyLinesOptions,
 } from './watch.ts';

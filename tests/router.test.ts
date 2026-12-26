@@ -1080,7 +1080,7 @@ describe('poll-only mode', () => {
     await done;
   });
 
-  test('poll-only logs Tilori KeyRejected, signals watching, and uses Market items when Market succeeds', async () => {
+  test('poll-only signals rejected and still delivers Market items when Tilori returns KeyRejected', async () => {
     let now = 1_800_000_000_000;
     const dir = tempDir('tilori-poll-rejected-tilori-');
     const tilori = new FakeTilori();
@@ -1122,8 +1122,95 @@ describe('poll-only mode', () => {
     await until(() => inj.wakes.length === 1);
     expect(inj.wakes[0]!.action_required).toBe(1);
     expect(logs.some((l) => l.includes('check_notifications (tilori) failed (HTTP 401)'))).toBe(true);
-    expect(watchSignal('wren', dir).watching).not.toBeNull();
-    expect(watchSignal('wren', dir).rejected).toBeNull();
+    expect(watchSignal('wren', dir).rejected).not.toBeNull();
+    expect(watchSignal('wren', dir).watching).toBeNull();
+
+    ac.abort();
+    await done;
+  });
+
+  test('poll-only signals rejected and still delivers Tilori items when Market returns KeyRejected', async () => {
+    let now = 1_800_000_000_000;
+    const dir = tempDir('tilori-poll-rejected-market-');
+    const tilori = new FakeTilori();
+    const market = new FakeTilori();
+    tilori.gateway.mintStatus = 404;
+    tilori.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    tilori.notifications = {
+      action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }],
+    };
+
+    const origMarketCall = market.callTool.bind(market);
+    market.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') {
+        throw Object.assign(new Error('Unauthorized'), { code: 401 });
+      }
+      return origMarketCall(params, schema, options);
+    };
+
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: tilori.client(),
+          market: { client: market.client() },
+          push: tilori.gateway.options({ now: () => now }),
+        },
+      ],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+      signalDir: dir,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    await until(() => inj.wakes.length === 1);
+    expect(inj.wakes[0]!.action_required).toBe(1);
+    expect(logs.some((l) => l.includes('check_notifications (market) failed (HTTP 401)'))).toBe(true);
+    expect(watchSignal('wren', dir).rejected).not.toBeNull();
+    expect(watchSignal('wren', dir).watching).toBeNull();
+
+    ac.abort();
+    await done;
+  });
+
+  test('tilori-only router requests tilori lane only and polls Tilori only', async () => {
+    let now = 1_800_000_000_000;
+    const tilori = new FakeTilori();
+    const market = new FakeTilori();
+    tilori.gateway.mintStatus = 404;
+    tilori.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    tilori.notifications = { action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }] };
+    market.notifications = { action_required: [{ source: 'market', kind: 'task', id: 't1' }] };
+
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: tilori.client(),
+          market: { client: market.client() },
+          hasMarket: true,
+          product: 'tilori',
+          push: tilori.gateway.options({ now: () => now }),
+        },
+      ],
+      now: () => now,
+      retryMs: 10,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    await until(() => inj.wakes.length === 1);
+    expect(JSON.parse(tilori.gateway.tickets[0]!.body!)).toEqual({ lanes: ['tilori'], frames: 'wake' });
+    expect(tilori.notificationArgs).toHaveLength(1);
+    expect(market.notificationArgs).toHaveLength(0);
+    expect(wakeText(inj.wakes[0]!)).toBe('Tilori: 1 item needs you. Call check_notifications on Tilori.');
 
     ac.abort();
     await done;

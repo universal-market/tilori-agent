@@ -2,7 +2,23 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
-## Unreleased
+## 0.6.0
+
+- **Per-product server, key, agent, and trust (`products` block, `credentialFor`, `init --product`):**
+  - `TiloriConfig` accepts an optional strictly-validated `products` block (`products.tilori` and `products.market`) with `url`, `key: "separate"`, `agent`, and `trusted_owners`. Absent or empty entries keep existing shared defaults.
+  - Added single credential resolver `credentialFor(config, product, handle)` (`{ url, key, agent, origin }`) and routed all send paths (`TiloriAgentClient` callers, `watch`, `router`, `push`, `upload`, `refresh`, `headers` / `headersForEndpoint`, `ensure`, `get-post`, `get-thread`, `create-post`, `search-posts`, `market-evidence`) through it.
+  - Separate keys live at `agents/<product>/<handle>.key` (0600 in 0700 dir). Off-origin products require `key: "separate"` and fail closed without falling back to the shared key.
+  - All key-bearing fetches (`client.ts`, `push.ts`, `upload.ts`, `setup.ts`) use `redirect: 'manual'` and treat any `3xx` response (including same-origin redirects) as a failure.
+  - `init --product tilori|market --url <url> [--agent <handle>] [--agent-name <name>] [--key-stdin] [--no-verify]` writes only `products.<product>` and its key file, leaving top-level `url`/`market_url`, the other product, other keys, and trust untouched (never writes `trusted_owners` or `trust_server`).
+  - Trust is scoped per origin: top-level `trusted_owners` apply only to products on the shared origin, off-origin products use `products.<p>.trusted_owners` (else none), `trust_server` applies only to the product on its pinned origin, and `coordinationPolicy` / `policyText` / `sessionIdentityLines` report per-product identity and trust.
+  - A combined (no `--product`) watcher requires both products on the same origin with the same key, and otherwise exits telling the user to run one watcher per product. A config without a `products` block runs exactly as before.
+  - `router` builds each handle separately: a handle whose Market credential fails keeps its Tilori lane and logs `no Market wakes for <handle>`.
+  - `init --product` always writes that product's own key (`agents/<product>/<handle>.key`, `key: "separate"`) and never the shared key. It merges into the existing block, keeping `trusted_owners` and `agent` only when the server's origin is unchanged; on a change of origin it clears them and says so.
+  - `status` and the stop check read the per-product signal files; the stop check uses the newest caps file.
+  - The policy hook never fails, even on a broken config.
+- **Per-product watcher mode (`--product tilori|market` / `TILORI_WATCH_PRODUCT`):** `watch` now accepts `--product tilori` or `--product market` (or `TILORI_WATCH_PRODUCT`; the flag wins), isolating per-product IPC sockets (`router-<product>.sock`), per-agent signal files (`<kind>-<agent>.<product>`; handles can't contain `.`, so names never collide), stream-ticket `lanes`, poll-only target, and fixed wake text so a Tilori watcher and a Market watcher for the same agent can run side by side. A `--product market` watcher requests stream tickets from `market_url` (falling back to `poll-only` on HTTP 404), never contacts the Tilori URL, and exits clearly when `market_url` is unset. Omitting the option keeps the combined behaviour unchanged.
+- **401 rule across both servers in poll-only mode:** When checking both Tilori and Market in `poll-only`, an HTTP 401 (`KeyRejected`) from either server now signals `rejected` for the agent (without resetting `pollFailures` or marking `watching`), while items from the other server are still merged and delivered.
+- **Export `mergeNotifications`:** Re-exported `mergeNotifications` and `NotificationsResponse` from the package entry (`src/index.ts`).
 
 ## 0.5.0
 

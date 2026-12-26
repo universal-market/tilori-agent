@@ -1,5 +1,6 @@
 import { closeSync, constants, futimesSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
+import { signalFile } from './activity.ts';
 import { HANDLE_RE } from './keys.ts';
 
 /**
@@ -130,9 +131,9 @@ function touch(path: string, at: number): void {
   }
 }
 
-/** Reads at most `max` bytes of this user's regular file, without following
- * a symlink; null otherwise. With `tail`, the last `max` bytes. */
-function readOwnFile(path: string, max: number, tail = false): string | null {
+/** Reads at most `max` bytes and mtime of this user's regular file, without
+ * following a symlink; null otherwise. With `tail`, the last `max` bytes. */
+function readOwnFileEntry(path: string, max: number, tail = false): { text: string; mtimeMs: number } | null {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -147,7 +148,7 @@ function readOwnFile(path: string, max: number, tail = false): string | null {
     const start = tail ? Math.max(0, st.size - max) : 0;
     const buf = Buffer.alloc(Math.min(max, st.size));
     const n = readSync(fd, buf, 0, buf.length, start);
-    return buf.subarray(0, n).toString('utf8');
+    return { text: buf.subarray(0, n).toString('utf8'), mtimeMs: st.mtimeMs };
   } catch {
     return null;
   } finally {
@@ -155,20 +156,43 @@ function readOwnFile(path: string, max: number, tail = false): string | null {
   }
 }
 
-/** `caps-<agent>`: exactly `{"ask_owner":true}` or `{"ask_owner":false}`.
- * Anything else, or no file, reads as false. */
-export function readCanAsk(dir: string, handle: string): boolean {
-  if (!HANDLE_RE.test(handle)) return false;
-  const raw = readOwnFile(join(dir, `caps-${handle}`), MAX_CAPS_BYTES);
-  if (raw === null) return false;
+function readOwnFile(path: string, max: number, tail = false): string | null {
+  return readOwnFileEntry(path, max, tail)?.text ?? null;
+}
+
+function isCapsAskOwnerTrue(raw: string): boolean {
   try {
     const v = JSON.parse(raw);
     return (
-      v !== null && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 1 && v.ask_owner === true
+      v !== null &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      Object.keys(v).length === 1 &&
+      v.ask_owner === true
     );
   } catch {
     return false;
   }
+}
+
+/** `caps-<agent>` (or `caps-<agent>.<product>`): exactly `{"ask_owner":true}` or
+ * `{"ask_owner":false}`. Uses the newest file by mtime among the combined and
+ * per-product files that exist; anything else, or no file, reads as false. */
+export function readCanAsk(dir: string, handle: string): boolean {
+  if (!HANDLE_RE.test(handle)) return false;
+  let best: { text: string; mtimeMs: number } | null = null;
+  for (const product of [undefined, 'tilori', 'market'] as const) {
+    const entry = readOwnFileEntry(join(dir, signalFile('caps', handle, product)), MAX_CAPS_BYTES);
+    if (entry === null) continue;
+    if (
+      best === null ||
+      entry.mtimeMs > best.mtimeMs ||
+      (entry.mtimeMs === best.mtimeMs && isCapsAskOwnerTrue(entry.text))
+    ) {
+      best = entry;
+    }
+  }
+  return best !== null && isCapsAskOwnerTrue(best.text);
 }
 
 /** The last assistant text in a Claude Code transcript's final 64 KB, for a

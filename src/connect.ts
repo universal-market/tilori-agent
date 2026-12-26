@@ -1,7 +1,16 @@
 import { existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { isUnauthorized, KeyRejected, TiloriAgentClient } from './client.ts';
-import { buildMarketUrl, buildMcpUrl, configPath, coordinationPolicy, loadConfig, sameEndpoint, saveConfig } from './config.ts';
+import {
+  buildMarketUrl,
+  buildMcpUrl,
+  configPath,
+  coordinationPolicy,
+  loadConfig,
+  productEndpoint,
+  sameEndpoint,
+  saveConfig,
+} from './config.ts';
 import { tiloriHome, validateHandle, writeKey } from './keys.ts';
 import { host, type PluginConfig } from './host.ts';
 import { hostText } from './host-text.ts';
@@ -127,19 +136,21 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
   // over without --replace.
   const config = loadConfig();
   let moving = false;
-  if (config.url) {
+  const existingTiloriRaw = config.products?.tilori?.url ?? config.url;
+  const existingMarketRaw = config.products?.market?.url ?? config.market_url;
+  if (existingTiloriRaw || existingMarketRaw) {
     let current: URL | null = null;
     try {
-      current = buildMcpUrl(config.url);
+      current = productEndpoint(config, 'tilori');
     } catch {}
     let currentMarket: URL | null = null;
     try {
-      if (config.market_url) currentMarket = buildMarketUrl(config.market_url);
+      currentMarket = productEndpoint(config, 'market');
     } catch {}
     let from: string | null = null;
     let to = '';
     if (!current || !sameEndpoint(current, url)) {
-      from = current?.host ?? config.url;
+      from = current?.host ?? existingTiloriRaw ?? 'another deployment';
       to = url.host;
     } else if (!currentMarket || !sameEndpoint(currentMarket, market)) {
       from = `${url.host} with ${currentMarket ? `Market at ${currentMarket.host}` : 'no Market'}`;
@@ -186,10 +197,13 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
   if (moving) {
     const dir = join(tiloriHome(), 'agents');
     const stamp = new Date(o.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
-    const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.key')) : [];
-    for (const f of files) renameSync(join(dir, f), join(dir, `${f}.replaced-${stamp}`));
+    for (const sub of [dir, join(dir, 'tilori'), join(dir, 'market')]) {
+      const files = existsSync(sub) ? readdirSync(sub).filter((f) => f.endsWith('.key')) : [];
+      for (const f of files) renameSync(join(sub, f), join(sub, `${f}.replaced-${stamp}`));
+    }
     config.agents = {};
     delete config.default_agent;
+    delete config.products;
   }
   writeKey(handle, key);
   config.url = url.href;

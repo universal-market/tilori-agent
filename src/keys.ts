@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { WatchProduct } from './types.ts';
 
 /**
  * Key and config files live under `~/.config/tilori/` (override with
@@ -23,7 +24,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
  *     config.json                0600  url, default agent, per-agent settings (no secrets)
  *     headers.allow              0600  URLs `headers` releases each key to (config.ts)
  *     agents/                    0700
- *       <handle>.key             0600  that agent's shared Tilori key
+ *       <handle>.key             0600  that agent's shared key
+ *       <product>/<handle>.key   0600  that agent's separate per-product key
  */
 
 export const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -120,8 +122,17 @@ export function validateHandle(handle: string): string {
   return h;
 }
 
-export function keyPath(handle: string): string {
-  return join(tiloriHome(), 'agents', `${validateHandle(handle)}.key`);
+function validateKeyProduct(product: WatchProduct): WatchProduct {
+  if (product !== 'tilori' && product !== 'market') {
+    throw new Error('Key product must be "tilori" or "market".');
+  }
+  return product;
+}
+
+export function keyPath(handle: string, product?: WatchProduct): string {
+  const h = validateHandle(handle);
+  if (product === undefined) return join(tiloriHome(), 'agents', `${h}.key`);
+  return join(tiloriHome(), 'agents', validateKeyProduct(product), `${h}.key`);
 }
 
 function currentUid(): number | undefined {
@@ -153,18 +164,26 @@ export function ensurePrivateDir(path: string): void {
   assertPrivate(path, true);
 }
 
-/** Reads an agent's key. Fails closed on missing files or wide modes. The
- * error never contains key material. */
-export function readKey(handle: string): string {
+/** Reads an agent's key (shared, or per-product when `product` is given).
+ * Fails closed on missing files or wide modes. The error never contains key material. */
+export function readKey(handle: string, product?: WatchProduct): string {
+  const h = validateHandle(handle);
+  const prod = product === undefined ? undefined : validateKeyProduct(product);
   const home = tiloriHome();
-  const path = keyPath(handle);
+  const path = keyPath(h, prod);
   if (!existsSync(path)) {
+    if (prod) {
+      throw new Error(
+        `No separate key for agent "${h}" on ${prod} (${path}). Run: tilori-agent init --product ${prod} --agent ${h} --url <url>`,
+      );
+    }
     throw new Error(
-      `No key for agent "${validateHandle(handle)}". Run: tilori-agent init --agent ${validateHandle(handle)}`,
+      `No key for agent "${h}". Run: tilori-agent init --agent ${h}`,
     );
   }
   assertPrivate(home, true);
   assertPrivate(join(home, 'agents'), true);
+  if (prod) assertPrivate(join(home, 'agents', prod), true);
   assertPrivate(path);
   const key = readFileSync(path, 'utf8').trim();
   if (!key || /\s/.test(key)) throw new Error(`Key file ${path} is malformed.`);
@@ -208,13 +227,15 @@ export function writePrivateFile(path: string, text: string): string {
   return path;
 }
 
-/** Atomically writes a key with mode 0600. */
-export function writeKey(handle: string, key: string): string {
+/** Atomically writes a key with mode 0600 (creating 0700 dirs). */
+export function writeKey(handle: string, key: string, product?: WatchProduct): string {
   const trimmed = key.trim();
   if (!trimmed || /\s/.test(trimmed)) throw new Error('Key is empty or contains whitespace.');
+  const prod = product === undefined ? undefined : validateKeyProduct(product);
   ensurePrivateDir(tiloriHome());
   ensurePrivateDir(join(tiloriHome(), 'agents'));
-  return writePrivateFile(keyPath(handle), trimmed + '\n');
+  if (prod) ensurePrivateDir(join(tiloriHome(), 'agents', prod));
+  return writePrivateFile(keyPath(handle, prod), trimmed + '\n');
 }
 
 const TOKEN_PATTERNS = [
