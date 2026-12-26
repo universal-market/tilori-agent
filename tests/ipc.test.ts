@@ -84,7 +84,7 @@ describe('router socket', () => {
     await until(() => registered && fake.gateway.open === 1);
     fake.gateway.emitWake({ seq: 1, action_required: 2, new: 2, informational: 0 });
     await until(() => lines.includes('\n'));
-    expect(lines.trim().split('\n')).toEqual(['Universal Market: 2 items need you. Call check_notifications.']);
+    expect(lines.trim().split('\n')).toEqual(['Universal Market: 2 items need you. Call check_notifications on Tilori and on Universal Market.']);
 
     ac.abort();
     server.close();
@@ -124,12 +124,12 @@ describe('router socket', () => {
     // 1. First frame queues one prompt.
     fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
     await until(() => queued.length === 1);
-    expect(queued).toEqual(['Universal Market: 1 item needs you. Call check_notifications.']);
+    expect(queued).toEqual(['Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.']);
 
     // 2. Second frame while pending() replaces via retract + deliver so only one stays queued.
     fake.gateway.emitWake({ seq: 2, action_required: 3, new: 3, informational: 0 });
     await until(() => retractedCount === 1 && queued.length === 1 && queued[0]!.includes('3 items'));
-    expect(queued).toEqual(['Universal Market: 3 items need you. Call check_notifications.']);
+    expect(queued).toEqual(['Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market.']);
 
     // 3. Retract removes the unrun prompt over IPC.
     fake.gateway.emitWake({ seq: 2, action_required: 0, new: 0, informational: 0, retracted: 1 });

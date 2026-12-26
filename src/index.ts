@@ -28,3 +28,4 @@ export {
   type NotifyLinesOptions,
 } from './watch.ts';
 export { serveRouter, attachToRouter, routerAvailable, socketPath, IPC_VERSION } from './ipc.ts';
+export { BLOCKED_REMOTE_TOOLS, isAllowedRemoteTool, type RemoteToolSource } from './remote-tools.ts';

@@ -30,6 +30,7 @@ function notificationItemKey(item: unknown): string {
   if (typeof item === 'string' || typeof item === 'number') return String(item);
   if (!item || typeof item !== 'object') return String(item);
   const r = item as Record<string, unknown>;
+  const source = typeof r.source === 'string' ? r.source : '';
   const kind =
     typeof r.kind === 'string'
       ? r.kind
@@ -46,8 +47,26 @@ function notificationItemKey(item: unknown): string {
         : typeof r.notification_id === 'string' || typeof r.notification_id === 'number'
           ? String(r.notification_id)
           : '';
-  if (id) return `${kind}:${id}`;
+  if (id) return `${source}:${kind}:${id}`;
   return JSON.stringify(item);
+}
+
+/** Merges `action_required` items from Tilori and Market `check_notifications`
+ * responses, deduplicating by `source` + `kind` + `id` while keeping each
+ * item's `source`. Null/undefined responses (e.g. a failed side) are ignored. */
+export function mergeNotifications(...responses: Array<{ action_required?: unknown } | null | undefined>): unknown[] {
+  const merged: unknown[] = [];
+  const seen = new Set<string>();
+  for (const res of responses) {
+    const items = Array.isArray(res?.action_required) ? res.action_required : [];
+    for (const item of items) {
+      const key = notificationItemKey(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
 }
 
 function notificationSetKey(items: unknown[]): string {
@@ -557,43 +576,72 @@ export class Router {
     }
   }
 
+  #logPollError(handle: string, label: string, cause: unknown, delayMs?: number): void {
+    const prefix = label ? `check_notifications (${label})` : 'check_notifications';
+    const retryNote = delayMs !== undefined ? `; retrying in ${Math.round(delayMs / 1000)} s` : '';
+    if (cause instanceof KeyRejected) {
+      this.#log(`[${handle}] ${prefix} failed (HTTP 401)${retryNote}`);
+    } else if (cause instanceof ToolRefused) {
+      const code = cause.code ? ` (${cause.code})` : '';
+      this.#log(`[${handle}] ${prefix} refused${code}${retryNote}`);
+    } else {
+      const status =
+        typeof (cause as { status?: unknown })?.status === 'number'
+          ? ` (HTTP ${(cause as { status: number }).status})`
+          : '';
+      this.#log(`[${handle}] ${prefix} failed${status}${retryNote}`);
+    }
+  }
+
   /** Polls check_notifications once on an idle tick while the agent's stream
    * is in poll-only mode. Never called in any other PushState. */
   async #pollNotifications(st: AgentState, signal: AbortSignal): Promise<void> {
     const { handle } = st.cfg;
     st.pollAt = this.#now() + POLL_FLOOR_MS;
     this.#signal(handle, 'attempting');
-    let res: any;
-    try {
-      res = await st.cfg.client.checkNotifications({ signal });
-    } catch (cause) {
-      if (signal.aborted) return;
+    const marketClient = st.cfg.market && typeof st.cfg.market === 'object' ? st.cfg.market.client : undefined;
+    const calls: Array<{ label: string; promise: Promise<any> }> = [
+      { label: 'tilori', promise: st.cfg.client.checkNotifications({ signal }) },
+    ];
+    if (marketClient) {
+      calls.push({ label: 'market', promise: marketClient.checkNotifications({ signal }) });
+    }
+    const settled = await Promise.allSettled(calls.map((c) => c.promise));
+    if (signal.aborted || st.stream.status.state !== 'poll-only') return;
+
+    const results: Array<{ action_required?: unknown } | null> = [];
+    const failures: Array<{ label: string; cause: unknown }> = [];
+    for (let i = 0; i < settled.length; i++) {
+      const s = settled[i]!;
+      if (s.status === 'fulfilled') {
+        results.push(s.value);
+      } else {
+        results.push(null);
+        failures.push({ label: calls[i]!.label, cause: s.reason });
+      }
+    }
+
+    if (failures.length === calls.length) {
+      const primary = failures[0]!.cause;
       st.pollFailures++;
       const backoff = Math.min(POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS * 2 ** st.pollFailures);
-      const retryAfterMs = cause instanceof ToolRefused ? (cause.retryAfterMs ?? 0) : 0;
+      const retryAfterMs = primary instanceof ToolRefused ? (primary.retryAfterMs ?? 0) : 0;
       const delay = Math.max(backoff, retryAfterMs);
       st.pollAt = this.#now() + delay;
-      if (cause instanceof KeyRejected) {
-        this.#signal(handle, 'rejected');
-        this.#log(`[${handle}] check_notifications failed (HTTP 401); retrying in ${Math.round(delay / 1000)} s`);
-      } else if (cause instanceof ToolRefused) {
-        const code = cause.code ? ` (${cause.code})` : '';
-        this.#log(`[${handle}] check_notifications refused${code}; retrying in ${Math.round(delay / 1000)} s`);
-      } else {
-        const status =
-          typeof (cause as { status?: unknown })?.status === 'number'
-            ? ` (HTTP ${(cause as { status: number }).status})`
-            : '';
-        this.#log(`[${handle}] check_notifications failed${status}; retrying in ${Math.round(delay / 1000)} s`);
-      }
+      if (primary instanceof KeyRejected) this.#signal(handle, 'rejected');
+      this.#logPollError(handle, calls.length === 1 ? '' : failures[0]!.label, primary, delay);
       return;
     }
-    if (signal.aborted || st.stream.status.state !== 'poll-only') return;
+
+    for (const f of failures) {
+      this.#logPollError(handle, f.label, f.cause);
+    }
+
     st.pollFailures = 0;
     st.pollAt = this.#now() + POLL_FLOOR_MS;
     this.#signal(handle, 'watching');
 
-    const items: unknown[] = Array.isArray(res?.action_required) ? res.action_required : [];
+    const items = mergeNotifications(...results);
     if (items.length === 0) {
       if (st.lastPollKey !== null) {
         st.lastPollKey = null;

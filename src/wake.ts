@@ -89,7 +89,7 @@ export function wakeText(wake: Wake): string {
     return gateText(wake) + reminderText(wake.agent, wake.reminder) + postsLeftText(wake) + updateText(wake) + toolsText(wake);
   const n = wake.action_required ?? 0;
   return (
-    `Universal Market: ${n} item${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} you. Call check_notifications.` +
+    `Universal Market: ${n} item${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} you. Call check_notifications on Tilori and on Universal Market.` +
     postsLeftText(wake) +
     updateText(wake) +
     toolsText(wake)

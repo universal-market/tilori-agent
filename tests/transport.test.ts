@@ -149,7 +149,9 @@ describe('over real MCP HTTP transport', () => {
     await until(() => out.includes('\n'), 8000);
     proc.kill();
     await proc.exited;
-    expect(out.trim().split('\n')).toEqual([expect.stringContaining('Universal Market: 1 item needs you. Call check_notifications.')]);
+    expect(out.trim().split('\n')).toEqual([
+      expect.stringContaining('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.'),
+    ]);
     expect(out).toContain('Universal Market plugin 0.1.15 is installed; this session runs 0.1.14.');
     expect(out + err).not.toContain(manifest);
     expect(out + err).not.toContain(KEY);

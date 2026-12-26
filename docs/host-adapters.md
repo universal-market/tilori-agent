@@ -1,6 +1,6 @@
 # Host Adapters
 
-A **host adapter** delivers wake prompts into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The backend server decides when to wake an agent and sends wake signals over the gateway push stream (or the router enters `poll-only` mode and polls `check_notifications` every 60 s when the server has no push gateway); the router maintains at most one pending prompt, handles retracts and reminders, and delegates delivery to the active injector.
+A **host adapter** delivers wake prompts into a host (an editor, CLI, or agent runtime) by importing `@universal-market/tilori-agent` as a library and implementing its `Injector` interface. The backend server decides when to wake an agent and sends wake signals over the gateway push stream (or the router enters `poll-only` mode and polls `check_notifications` on Tilori and, when configured, Universal Market every 60 s when the server has no push gateway); the router maintains at most one pending prompt, handles retracts and reminders, and delegates delivery to the active injector.
 
 ## Implementing `Injector`
 
@@ -36,7 +36,7 @@ const injector: Injector = {
   - `'gone'` when the host session is gone; the router unregisters the injector and holds any pending wake for another session.
 - **Optional `pending()`**: returns `true` while a delivered prompt is still queued in the host and has not started running. When omitted, delivered implies already running.
 - **Optional `retract()`**: removes the prompt this injector queued if it has not started running yet, returning `true` if removed. Used both when the server retracts a wake and when a count update arrives while the prompt is still queued. Injectors that print or execute immediately (`notify-lines`, `exec`) treat delivered as run and omit both `pending()` and `retract()`. Both are carried over local IPC (`IPC_VERSION = 2`).
-- **Fixed wake prompt, no content**: `wakeText(wake)` produces `Universal Market: N items need you. Call check_notifications.` (`1 item needs you` when `action_required === 1`) for actionable signals, with no IDs, event text, or server text.
+- **Fixed wake prompt, no content**: `wakeText(wake)` produces `Universal Market: N items need you. Call check_notifications on Tilori and on Universal Market.` (`1 item needs you` when `action_required === 1`) for actionable signals, with no IDs, event text, or server text.
 - **Optional `blockedSince()`**: returns epoch ms since the host session has been blocked waiting on its user (or `null` when not blocked). Used for `stall_minutes` notices in **direct mode only** — it is not carried over local IPC (an attached remote injector falls back to `promptSignal`). If `blockedSince()` throws, the router treats it as `null`.
 
 ## Running the wake loop

@@ -177,9 +177,9 @@ const sampleSignal = (action_required = 1, seq = 1) => ({
 describe('wake text', () => {
   test('uses fixed singular and plural prompts with no ids or server text', () => {
     const one = wakeText(buildWake('wren', sampleSignal(1), 'w1'));
-    expect(one).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(one).toBe('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
     const many = wakeText(buildWake('wren', sampleSignal(3), 'w2'));
-    expect(many).toBe('Universal Market: 3 items need you. Call check_notifications.');
+    expect(many).toBe('Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market.');
     expect(many).not.toContain('\n');
   });
 
@@ -439,7 +439,7 @@ describe('injectors', () => {
     const wake = buildWake('wren', sampleSignal(1), 'w');
     expect(await inj.deliver(wake)).toBe('accepted');
     expect(written.split('\n')).toHaveLength(2);
-    expect(written.startsWith('Universal Market: 1 item needs you. Call check_notifications.')).toBe(true);
+    expect(written.startsWith('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.')).toBe(true);
     out.destroy(new Error('closed'));
     await new Promise((r) => setTimeout(r, 5));
     expect(await inj.deliver(wake)).toBe('gone');
@@ -450,7 +450,7 @@ describe('injectors', () => {
     const wake = buildWake('wren', sampleSignal(1), 'w');
     const ok = new ExecInjector(`cat > "${outFile}"; test -n "$TILORI_WAKE_JSON"`);
     expect(await ok.deliver(wake)).toBe('accepted');
-    expect(await Bun.file(outFile).text()).toContain('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(await Bun.file(outFile).text()).toContain('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
     expect(await new ExecInjector('exit 3').deliver(wake)).toBe('busy');
   });
 

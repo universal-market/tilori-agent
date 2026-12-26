@@ -40,8 +40,9 @@ export const SERVER_MANAGED_KEYS = new Set(SERVER_MANAGED.map((x) => x.key));
 export const LEGACY_IGNORED_KEYS: readonly string[] = [...SERVER_MANAGED_KEYS, 'wake_filter'];
 
 /** Returns any legacy server-managed or `wake_filter` keys present on an agent entry. */
-export function ignoredAgentKeys(s: AgentSettings = {}): string[] {
-  const r = s as Record<string, unknown>;
+export function ignoredAgentKeys(s?: AgentSettings | null): string[] {
+  // A hand-edited config.json can hold null here.
+  const r = (s ?? {}) as Record<string, unknown>;
   return LEGACY_IGNORED_KEYS.filter((k) => r[k] !== undefined);
 }
 

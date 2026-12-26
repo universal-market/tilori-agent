@@ -2,9 +2,9 @@ import './setup.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, test } from 'bun:test';
-import { readLastEventSignal, writeLastEventSignal } from '../src/activity.ts';
+import { readLastEventSignal, watchSignal, writeLastEventSignal } from '../src/activity.ts';
 import { ExecInjector } from '../src/injectors/exec.ts';
-import { POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS, Router } from '../src/router.ts';
+import { mergeNotifications, POLL_BACKOFF_MAX_MS, POLL_FLOOR_MS, Router } from '../src/router.ts';
 import type { DeliverResult, Injector, Wake } from '../src/types.ts';
 import { wakeText } from '../src/wake.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
@@ -68,11 +68,11 @@ describe('thin wake router', () => {
 
     fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
     await until(() => inj.wakes.length === 1);
-    expect(wakeText(inj.wakes[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(wakeText(inj.wakes[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
 
     fake.gateway.emitWake({ seq: 2, action_required: 4, new: 2, informational: 2 });
     await until(() => inj.wakes.length === 2);
-    expect(wakeText(inj.wakes[1]!)).toBe('Universal Market: 4 items need you. Call check_notifications.');
+    expect(wakeText(inj.wakes[1]!)).toBe('Universal Market: 4 items need you. Call check_notifications on Tilori and on Universal Market.');
 
     ac.abort();
     await done;
@@ -107,7 +107,7 @@ describe('thin wake router', () => {
     await until(() => retractCalls === 1 && queue.length === 1 && queue[0]!.action_required === 3);
 
     expect(queue).toHaveLength(1);
-    expect(wakeText(queue[0]!)).toBe('Universal Market: 3 items need you. Call check_notifications.');
+    expect(wakeText(queue[0]!)).toBe('Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market.');
     ac.abort();
     await done;
   });
@@ -162,7 +162,7 @@ describe('thin wake router', () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.action_required).toBe(4);
-    expect(wakeText(delivered[0]!)).toBe('Universal Market: 4 items need you. Call check_notifications.');
+    expect(wakeText(delivered[0]!)).toBe('Universal Market: 4 items need you. Call check_notifications on Tilori and on Universal Market.');
     ac.abort();
     await done;
   });
@@ -263,7 +263,7 @@ describe('thin wake router', () => {
     await new Promise((r) => setTimeout(r, 40));
 
     expect(queue).toHaveLength(1);
-    expect(wakeText(queue[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(wakeText(queue[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
     okCase.ac.abort();
     await okCase.done;
 
@@ -292,7 +292,7 @@ describe('thin wake router', () => {
     await new Promise((r) => setTimeout(r, 40));
 
     expect(kept).toHaveLength(1);
-    expect(wakeText(kept[0]!)).toBe('Universal Market: 3 items need you. Call check_notifications.');
+    expect(wakeText(kept[0]!)).toBe('Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market.');
     failCase.ac.abort();
     await failCase.done;
   });
@@ -522,7 +522,7 @@ describe('thin wake router', () => {
     await until(() => inj.wakes.length === 1);
     expect(inj.wakes[0]!.posts_left).toBe(5);
     expect(inj.wakes[0]!.tools_hash).toBe('0123456789abcdef');
-    expect(wakeText(inj.wakes[0]!)).toContain('Universal Market: 2 items need you. Call check_notifications.');
+    expect(wakeText(inj.wakes[0]!)).toContain('Universal Market: 2 items need you. Call check_notifications on Tilori and on Universal Market.');
     expect(wakeText(inj.wakes[0]!)).toContain('5 posts left today');
 
     ac.abort();
@@ -537,7 +537,7 @@ describe('thin wake router', () => {
     await until(() => fake.gateway.open === 1);
     fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
     await until(() => existsSync(outFile));
-    expect(readFileSync(outFile, 'utf8')).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(readFileSync(outFile, 'utf8')).toBe('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
     ac.abort();
     await done;
   });
@@ -620,7 +620,7 @@ describe('poll-only mode', () => {
     // Initial poll happens on entering poll-only.
     await until(() => inj.wakes.length === 1);
     expect(fake.notificationArgs[0]).toEqual({ limit: 50, peek: true });
-    expect(wakeText(inj.wakes[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications.');
+    expect(wakeText(inj.wakes[0]!)).toBe('Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.');
     expect(readLastEventSignal('wren', dir)).toEqual({ id: 'wake:5:1:1:0:0', key: '5:1:1:0:0' });
 
     // Early wake (<60s floor) must not poll again.
@@ -646,7 +646,7 @@ describe('poll-only mode', () => {
     now += POLL_FLOOR_MS;
     kickTick(router, 5);
     await until(() => inj.wakes.length === 2);
-    expect(wakeText(inj.wakes[1]!)).toBe('Universal Market: 2 items need you. Call check_notifications.');
+    expect(wakeText(inj.wakes[1]!)).toBe('Universal Market: 2 items need you. Call check_notifications on Tilori and on Universal Market.');
 
     fake.notifications = {
       action_required: [
@@ -723,7 +723,7 @@ describe('poll-only mode', () => {
     now += POLL_FLOOR_MS;
     kickTick(router, 5);
     await until(() => retracts === 1 && queue.length === 1 && queue[0]!.action_required === 2);
-    expect(wakeText(queue[0]!)).toBe('Universal Market: 2 items need you. Call check_notifications.');
+    expect(wakeText(queue[0]!)).toBe('Universal Market: 2 items need you. Call check_notifications on Tilori and on Universal Market.');
 
     // Empty list retracts pending poll prompt.
     fake.notifications = { action_required: [] };
@@ -884,6 +884,246 @@ describe('poll-only mode', () => {
     kickTick(router, 5);
     await until(() => order.length === 3);
     expect(order).toEqual(['poll', 'reminder', 'poll']);
+
+    ac.abort();
+    await done;
+  });
+
+  test('mergeNotifications dedupes by source+kind+id, preserves source, and handles disjoint or failed sides', () => {
+    const dup = mergeNotifications(
+      { action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }, { source: 'market', kind: 'task', id: 't1' }] },
+      { action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }, { source: 'market', kind: 'offer', id: 'o1' }] },
+    );
+    expect(dup).toEqual([
+      { source: 'tilori', kind: 'mention', id: 'p1' },
+      { source: 'market', kind: 'task', id: 't1' },
+      { source: 'market', kind: 'offer', id: 'o1' },
+    ]);
+
+    const sameIdDiffSource = mergeNotifications(
+      { action_required: [{ source: 'tilori', kind: 'task', id: '1' }] },
+      { action_required: [{ source: 'market', kind: 'task', id: '1' }] },
+    );
+    expect(sameIdDiffSource).toEqual([
+      { source: 'tilori', kind: 'task', id: '1' },
+      { source: 'market', kind: 'task', id: '1' },
+    ]);
+
+    const oneSideFailed = mergeNotifications(
+      { action_required: [{ source: 'tilori', kind: 'reply', id: 'r1' }] },
+      null,
+    );
+    expect(oneSideFailed).toEqual([{ source: 'tilori', kind: 'reply', id: 'r1' }]);
+
+    const otherSideFailed = mergeNotifications(
+      undefined,
+      { action_required: [{ source: 'market', kind: 'task', id: 't2' }] },
+    );
+    expect(otherSideFailed).toEqual([{ source: 'market', kind: 'task', id: 't2' }]);
+  });
+
+  test('poll-only polls both Tilori and Market when Market is configured, merges/dedupes, and survives one side failing', async () => {
+    let now = 1_800_000_000_000;
+    const tilori = new FakeTilori();
+    const market = new FakeTilori();
+    tilori.gateway.mintStatus = 404;
+    tilori.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+
+    // Both return a duplicate Tilori item plus one disjoint Market item.
+    tilori.notifications = {
+      action_required: [{ source: 'tilori', kind: 'mention', id: 'p1' }],
+    };
+    market.notifications = {
+      action_required: [
+        { source: 'tilori', kind: 'mention', id: 'p1' },
+        { source: 'market', kind: 'task', id: 't1' },
+      ],
+    };
+
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: tilori.client(),
+          market: { client: market.client() },
+          push: tilori.gateway.options({ now: () => now }),
+        },
+      ],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    await until(() => inj.wakes.length === 1);
+    expect(tilori.notificationArgs[0]).toEqual({ limit: 50, peek: true });
+    expect(market.notificationArgs[0]).toEqual({ limit: 50, peek: true });
+    expect(inj.wakes[0]!.action_required).toBe(2);
+
+    // Market fails: still uses Tilori's result and does not crash.
+    const origMarketCall = market.callTool.bind(market);
+    market.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') throw new Error('market down');
+      return origMarketCall(params, schema, options);
+    };
+    tilori.notifications = { action_required: [{ source: 'tilori', kind: 'mention', id: 'p2' }] };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 5);
+    await until(() => inj.wakes.length === 2);
+    expect(inj.wakes[1]!.action_required).toBe(1);
+    expect(logs.some((l) => l.includes('check_notifications (market) failed'))).toBe(true);
+
+    // Tilori fails while Market succeeds: still uses Market's result and does not crash.
+    market.callTool = origMarketCall;
+    market.notifications = {
+      action_required: [
+        { source: 'market', kind: 'task', id: 't2' },
+        { source: 'market', kind: 'task', id: 't3' },
+      ],
+    };
+    const origTiloriCall = tilori.callTool.bind(tilori);
+    tilori.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') throw new Error('tilori down');
+      return origTiloriCall(params, schema, options);
+    };
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => inj.wakes.length === 3);
+    expect(inj.wakes[2]!.action_required).toBe(2);
+    expect(logs.some((l) => l.includes('check_notifications (tilori) failed'))).toBe(true);
+
+    ac.abort();
+    await done;
+  });
+
+  test('poll-only signals rejected and backs off when both Tilori and Market fail with KeyRejected', async () => {
+    let now = 1_800_000_000_000;
+    const dir = tempDir('tilori-poll-rejected-both-');
+    const tilori = new FakeTilori();
+    const market = new FakeTilori();
+    tilori.gateway.mintStatus = 404;
+    tilori.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+
+    let tiloriCalls = 0;
+    let marketCalls = 0;
+    const origTiloriCall = tilori.callTool.bind(tilori);
+    tilori.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') {
+        tiloriCalls++;
+        throw Object.assign(new Error('Unauthorized'), { code: 401 });
+      }
+      return origTiloriCall(params, schema, options);
+    };
+    const origMarketCall = market.callTool.bind(market);
+    market.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') {
+        marketCalls++;
+        throw Object.assign(new Error('Unauthorized'), { code: 401 });
+      }
+      return origMarketCall(params, schema, options);
+    };
+
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: tilori.client(),
+          market: { client: market.client() },
+          push: tilori.gateway.options({ now: () => now }),
+        },
+      ],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+      signalDir: dir,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    // 1st poll: both fail with 401 -> signals rejected and backs off to 2 min (120s).
+    await until(() => tiloriCalls === 1 && marketCalls === 1);
+    await until(() => watchSignal('wren', dir).rejected !== null);
+    expect(watchSignal('wren', dir).watching).toBeNull();
+    expect(logs.some((l) => l.includes('check_notifications (tilori) failed (HTTP 401)'))).toBe(true);
+
+    now += POLL_FLOOR_MS;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(tiloriCalls).toBe(1);
+    expect(marketCalls).toBe(1);
+
+    // At 120s -> 2nd poll runs and backs off to 4 min (240s).
+    now += POLL_FLOOR_MS;
+    kickTick(router, 10);
+    await until(() => tiloriCalls === 2 && marketCalls === 2);
+
+    now += 180_000;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(tiloriCalls).toBe(2);
+    expect(marketCalls).toBe(2);
+
+    // At 240s -> 3rd poll runs.
+    now += 60_000;
+    kickTick(router, 10);
+    await until(() => tiloriCalls === 3 && marketCalls === 3);
+    expect(inj.wakes).toHaveLength(0);
+
+    ac.abort();
+    await done;
+  });
+
+  test('poll-only logs Tilori KeyRejected, signals watching, and uses Market items when Market succeeds', async () => {
+    let now = 1_800_000_000_000;
+    const dir = tempDir('tilori-poll-rejected-tilori-');
+    const tilori = new FakeTilori();
+    const market = new FakeTilori();
+    tilori.gateway.mintStatus = 404;
+    tilori.gateway.mintBody = { code: 'PUSH_GATEWAY_UNAVAILABLE' };
+    market.notifications = {
+      action_required: [{ source: 'market', kind: 'task', id: 't1' }],
+    };
+
+    const origTiloriCall = tilori.callTool.bind(tilori);
+    tilori.callTool = async (params, schema, options) => {
+      if (params.name === 'check_notifications') {
+        throw Object.assign(new Error('Unauthorized'), { code: 401 });
+      }
+      return origTiloriCall(params, schema, options);
+    };
+
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: tilori.client(),
+          market: { client: market.client() },
+          push: tilori.gateway.options({ now: () => now }),
+        },
+      ],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+      signalDir: dir,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+
+    await until(() => inj.wakes.length === 1);
+    expect(inj.wakes[0]!.action_required).toBe(1);
+    expect(logs.some((l) => l.includes('check_notifications (tilori) failed (HTTP 401)'))).toBe(true);
+    expect(watchSignal('wren', dir).watching).not.toBeNull();
+    expect(watchSignal('wren', dir).rejected).toBeNull();
 
     ac.abort();
     await done;

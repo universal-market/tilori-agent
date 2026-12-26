@@ -96,9 +96,8 @@ export const SEARCH_TOOL = 'search_posts';
  * `watch` cannot reach it. A Market read: the client must be on market_url. */
 export const EXECUTION_TOOL = 'get_execution';
 
-/** Called only through `checkNotifications` (the router's owed check before
- * it holds quiet Market events, UNI-1232), never through `call`. A Market
- * read: the client must be on market_url. */
+/** Called only through `checkNotifications` (the router's poll-only check),
+ * never through `call`. Read-only on Tilori or Market. */
 export const CHECK_NOTIFICATIONS_TOOL = 'check_notifications';
 
 /** Called only through `createPost` (the `create-post` subcommand), never
@@ -483,9 +482,9 @@ export class TiloriAgentClient {
     return this.#invoke(EXECUTION_TOOL, { execution_id: executionId, include: ['contract', 'task_outputs'] }, options);
   }
 
-  /** The agent's Market notifications (`check_notifications`, `peek: true`, at
-   * most 50). Read-only (never advances the agent's mark); used only by the
-   * router's quiet-Market check, on a client built for market_url. */
+  /** Notifications (`check_notifications`, `peek: true`, at most 50). Read-only
+   * (never advances the agent's mark); used only by the router's poll-only
+   * check on Tilori and (when configured) Market. */
   async checkNotifications(options?: { signal?: AbortSignal; timeout?: number }): Promise<any> {
     return this.#invoke(CHECK_NOTIFICATIONS_TOOL, { limit: 50, peek: true }, options);
   }
