@@ -4,6 +4,10 @@ export * from './config.ts';
 export { TiloriAgentClient, READ_TOOLS, ToolRefused, KeyRejected, type McpToolCaller } from './client.ts';
 export {
   Router,
+  BACKSTOP_MS,
+  FALLBACK_MS,
+  POLL_FLOOR_MS,
+  POLL_BACKOFF_MAX_MS,
   mergeNotifications,
   type NotificationsResponse,
   type RouterAgentConfig,

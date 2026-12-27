@@ -78,7 +78,15 @@ export function writePushSignal(dir: string, handle: string, s: PushStatus, prod
     0o600,
   );
   try {
-    writeSync(fd, JSON.stringify({ state: s.state, since: s.since, ...(s.next !== undefined ? { next: s.next } : {}) }));
+    writeSync(
+      fd,
+      JSON.stringify({
+        state: s.state,
+        since: s.since,
+        ...(s.next !== undefined ? { next: s.next } : {}),
+        ...(s.reason !== undefined ? { reason: s.reason } : {}),
+      }),
+    );
   } finally {
     closeSync(fd);
   }
@@ -195,6 +203,7 @@ export function readSubsSignal(handle: string, dir = activityDir()): { entries: 
 }
 
 const PUSH_STATES = new Set<PushState>(['connecting', 'live', 'reconnecting', 'down', 'refused', 'poll-only']);
+const PUSH_REASON_RE = /^[a-z0-9_-]{1,32}$/;
 
 /** `push-<agent>` as written by a router, or null: missing, not this user's
  * regular file, too big, or not a valid state. */
@@ -211,6 +220,7 @@ export function readPushSignal(handle: string, dir = activityDir(), product?: Wa
       state: raw.state,
       since: raw.since,
       ...(Number.isInteger(raw.next) ? { next: raw.next } : {}),
+      ...(typeof raw.reason === 'string' && PUSH_REASON_RE.test(raw.reason) ? { reason: raw.reason } : {}),
       at: st.mtimeMs,
     };
   } catch {
@@ -224,7 +234,7 @@ export const PUSH_FRESH_MS = 7 * 60_000;
 
 /** Juniper's push chip: "push live", "push reconnecting · next try 2 min",
  * "push down since 14:03 UTC · next try 4 min", "push refused · access",
- * "polling · no push on this server".
+ * "polling · no push on this server", or "push silent; polling".
  * Null when push is off or no running router keeps the file fresh. */
 export function pushChip(s: (PushStatus & { at: number }) | null, now = Date.now()): string | null {
   if (!s || now - s.at >= PUSH_FRESH_MS) return null;
@@ -241,7 +251,7 @@ export function pushChip(s: (PushStatus & { at: number }) | null, now = Date.now
     case 'refused':
       return 'push refused · access';
     case 'poll-only':
-      return 'polling · no push on this server';
+      return s.reason === 'silent' ? 'push silent; polling' : 'polling · no push on this server';
   }
 }
 
@@ -306,9 +316,14 @@ export interface WatchSignal {
   router: boolean;
 }
 
+/** Epoch ms of the agent's latest tool call (`activity-<agent>`), or null. */
+export function activityAt(handle: string, dir = activityDir()): number | null {
+  return HANDLE_RE.test(handle) ? mtime(join(dir, signalFile('activity', handle))) : null;
+}
+
 export function watchSignal(handle: string, dir = activityDir(), router = false, product?: WatchProduct): WatchSignal {
   const at = (kind: string, prod?: WatchProduct) => (HANDLE_RE.test(handle) ? mtime(join(dir, signalFile(kind, handle, prod))) : null);
-  const activity = at('activity');
+  const activity = activityAt(handle, dir);
   return {
     attempting: at('attempting', product),
     watching: at('watching', product),

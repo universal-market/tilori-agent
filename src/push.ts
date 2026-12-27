@@ -53,6 +53,8 @@ export interface PushStatus {
   since: number;
   /** When the next attempt is due (reconnecting, down, refused, poll-only). */
   next?: number;
+  /** Optional reason for `poll-only` (e.g. `'silent'` during silent-stream fallback). */
+  reason?: string;
 }
 
 export type PushResource = 'tilori' | 'market';
@@ -100,8 +102,11 @@ export interface PushHooks {
   /** Called for each valid `event: wake` frame received on the SSE stream. */
   frame(signal: WakeSignal, id?: string): void;
   /** The stream is open. `back` is set when a "down" line was said and no
-   * "back" line yet (one is owed once the stream holds, see `stable`). */
-  connected(back: boolean): void;
+   * "back" line yet (one is owed once the stream holds, see `stable`).
+   * `info.unplanned` is true when reconnecting after a drop (failed,
+   * reconnecting, down, or refused), and false on initial open, planned
+   * reopens, or returning from poll-only/fallback. */
+  connected(back: boolean, info?: { unplanned: boolean }): void;
   /** The stream has lived MIN_LIVED_MS: push holds again. An owed "back"
    * line is said now, never for a stream that drops sooner. */
   stable(): void;
@@ -138,7 +143,8 @@ type Ended =
   | { kind: 'planned'; retryMs?: number }
   | { kind: 'failed'; retryMs?: number; why: string }
   | { kind: 'refused'; why: string }
-  | { kind: 'poll-only'; reason: string };
+  | { kind: 'poll-only'; reason: string }
+  | { kind: 'fallback' };
 
 class Refused extends Error {}
 class PollOnly extends Error {
@@ -220,6 +226,10 @@ export class PushStream {
   #steadied = true;
   #failures = 0;
   #lastEventId: string | undefined;
+  #unplannedReconnect = false;
+  #attemptCtl: AbortController | null = null;
+  #fallbackUntil: number | null = null;
+  #fallbackSleepCtl: AbortController | null = null;
 
   constructor(
     options: PushOptions,
@@ -248,11 +258,38 @@ export class PushStream {
     return this.#lastEventId;
   }
 
-  #set(state: PushState, next?: number) {
+  #set(state: PushState, next?: number, reason?: string) {
     const now = this.#o.now();
-    const since = state === 'down' ? this.#lostAt : state === this.#status.state ? this.#status.since : now;
-    this.#status = { state, since, ...(next !== undefined ? { next } : {}) };
+    const since =
+      state === 'down'
+        ? this.#lostAt
+        : state === this.#status.state && reason === this.#status.reason
+          ? this.#status.since
+          : now;
+    this.#status = {
+      state,
+      since,
+      ...(next !== undefined ? { next } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    };
     this.hooks.status(this.#status);
+  }
+
+  /** Closes any active stream and pauses push in `poll-only` (`reason: 'silent'`)
+   * until `until` (epoch ms) or `resumeFromFallback()` is called. */
+  enterFallback(until: number): void {
+    this.#fallbackUntil = until;
+    this.#attemptCtl?.abort();
+  }
+
+  /** Ends an active silent-stream fallback early (e.g. when a router's clock
+   * reaches `until`) so `run()` attempts push again right away. */
+  resumeFromFallback(): void {
+    this.#fallbackUntil = null;
+    if (this.#status.state === 'poll-only' && this.#status.reason === 'silent') {
+      this.#set('connecting');
+    }
+    this.#fallbackSleepCtl?.abort();
   }
 
   /** 5 s doubling to 5 min, each between 80% and 120%. */
@@ -264,11 +301,47 @@ export class PushStream {
   async run(signal: AbortSignal): Promise<void> {
     this.hooks.status(this.#status);
     while (!signal.aborted) {
-      const ended = await this.#attempt(signal);
+      const attemptCtl = new AbortController();
+      this.#attemptCtl = attemptCtl;
+      const onStop = () => attemptCtl.abort();
+      signal.addEventListener('abort', onStop, { once: true });
+      let ended: Ended;
+      try {
+        ended = this.#fallbackUntil !== null ? { kind: 'fallback' } : await this.#attempt(attemptCtl.signal, signal);
+      } finally {
+        signal.removeEventListener('abort', onStop);
+        if (this.#attemptCtl === attemptCtl) this.#attemptCtl = null;
+      }
       if (signal.aborted) return;
       const now = this.#o.now();
       let wait: number;
-      if (ended.kind === 'planned') {
+      if (ended.kind === 'fallback') {
+        const until = this.#fallbackUntil ?? now + 30 * 60_000;
+        this.#failures = 0;
+        this.#lostAt = 0;
+        this.#saidDown = false;
+        this.#unplannedReconnect = false;
+        this.#set('poll-only', until, 'silent');
+        const sleepCtl = new AbortController();
+        this.#fallbackSleepCtl = sleepCtl;
+        const onSleepStop = () => sleepCtl.abort();
+        signal.addEventListener('abort', onSleepStop, { once: true });
+        try {
+          const remaining = Math.max(0, until - this.#o.now());
+          if (remaining > 0 && !sleepCtl.signal.aborted) {
+            await this.#o.sleep(remaining, sleepCtl.signal);
+          }
+        } finally {
+          signal.removeEventListener('abort', onSleepStop);
+          if (this.#fallbackSleepCtl === sleepCtl) this.#fallbackSleepCtl = null;
+          this.#fallbackUntil = null;
+        }
+        if (!signal.aborted && this.#status.state === 'poll-only' && this.#status.reason === 'silent') {
+          this.#set('connecting');
+        }
+        continue;
+      } else if (ended.kind === 'planned') {
+        this.#unplannedReconnect = false;
         // The gateway's planned reopen (or a drain): back soon, no line. The
         // floor and jitter spread every agent's mint over a few seconds.
         wait =
@@ -280,12 +353,14 @@ export class PushStream {
         this.#failures = 0;
         this.#lostAt = 0;
         this.#saidDown = false;
+        this.#unplannedReconnect = false;
         wait = POLL_ONLY_REPROBE_MS;
         if (this.#status.state !== 'poll-only') {
           this.hooks.log(`push unavailable on this server (${ended.reason}); re-probing in 60 min`);
         }
         this.#set('poll-only', now + wait);
       } else {
+        this.#unplannedReconnect = true;
         if (!this.#lostAt) this.#lostAt = now;
         if (ended.kind === 'refused') {
           this.#failures = 0;
@@ -323,7 +398,7 @@ export class PushStream {
   }
 
   /** Mints a ticket, opens the stream and reads it until it ends. */
-  async #attempt(signal: AbortSignal): Promise<Ended> {
+  async #attempt(signal: AbortSignal, outerSignal: AbortSignal): Promise<Ended> {
     let res: Response;
     try {
       const { ticket, url } = await this.#mint(signal);
@@ -342,10 +417,11 @@ export class PushStream {
         throw new Failed(`gateway redirect (${res.status || 'opaque'})`);
       }
     } catch (cause) {
+      if (this.#fallbackUntil !== null && !outerSignal.aborted) return { kind: 'fallback' };
       if (cause instanceof PollOnly) return { kind: 'poll-only', reason: cause.reason };
       if (cause instanceof Refused) return { kind: 'refused', why: cause.message };
       if (cause instanceof Failed) return { kind: 'failed', why: cause.message, retryMs: cause.retryMs };
-      return { kind: 'failed', why: signal.aborted ? 'stopped' : 'network error' };
+      return { kind: 'failed', why: outerSignal.aborted ? 'stopped' : 'network error' };
     }
     if (res.status === 403) {
       const code = await res
@@ -368,6 +444,8 @@ export class PushStream {
     }
     const opened = this.#o.now();
     const back = this.#saidDown;
+    const unplanned = this.#unplannedReconnect;
+    this.#unplannedReconnect = false;
     // The failure count, the outage start and "down" are cleared only once
     // the stream has lived MIN_LIVED_MS (#steady), so streams that open and
     // end at once keep backing off, and an outage spans them: one "down"
@@ -375,7 +453,7 @@ export class PushStream {
     this.#openedAt = opened;
     this.#steadied = false;
     this.#set('live');
-    this.hooks.connected(back);
+    this.hooks.connected(back, { unplanned });
     this.hooks.alive();
     let retryMs: number | undefined;
     let broke = false;
@@ -384,7 +462,8 @@ export class PushStream {
     } catch {
       broke = true;
     }
-    if (signal.aborted) return { kind: 'planned' };
+    if (this.#fallbackUntil !== null && !outerSignal.aborted) return { kind: 'fallback' };
+    if (outerSignal.aborted) return { kind: 'planned' };
     const lived = this.#o.now() - opened;
     this.#steady();
     if (broke) return { kind: 'failed', why: 'stream broke' };
