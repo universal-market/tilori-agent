@@ -7,6 +7,16 @@ import type { HostText } from './host-text.ts';
 
 export type OptionName = 'tilori_url' | 'market_url';
 export type PluginValues = Partial<Record<OptionName, string>>;
+export type PluginName = 'universal-market' | 'tilori' | 'market';
+
+export interface PluginTarget {
+  /** The plugin's id as the host names it. */
+  id: string;
+  /** Short name for user-facing messages. */
+  name: string;
+  /** The option keys this plugin accepts. */
+  options: readonly OptionName[];
+}
 
 export interface PluginConfig {
   /** The plugin's configured market_url, if set. */
@@ -19,22 +29,24 @@ export interface PluginConfig {
   tilori_default?: string;
 }
 
-/** Host config mirror: reads and writes the host plugin's two address options
+/** Host config mirror: reads and writes the host plugin's address options
  * (Claude: `claude plugin configure`). Nothing secret ever passes through it. */
 export interface PluginIO {
-  /** The plugin's id as the host names it, for the by-hand fix lines. */
+  /** The default plugin's id as the host names it, for the by-hand fix lines. */
   pluginId: string;
+  /** All installed/known plugins that carry Tilori or Market URL options. */
+  plugins: readonly PluginTarget[];
   /** The plugin's stable launcher path, for the lines that tell a user to run it. */
   launcher: string;
   /** The plugin's options; null when the host or the plugin isn't there. */
-  read: () => Promise<PluginConfig | null>;
+  read: (pluginId?: string) => Promise<PluginConfig | null>;
   /** Sets the given options; resolves to an error word, or null on success. */
-  configure: (values: PluginValues) => Promise<string | null>;
+  configure: (values: PluginValues, pluginId?: string) => Promise<string | null>;
 }
 
 /** Host permission-rule check: one fixed warning line, or null. Reads only; never edits. */
 export interface RuleCheck {
-  check: (env: NodeJS.ProcessEnv) => string | null;
+  check: (env: NodeJS.ProcessEnv, plugin?: PluginName) => string | null;
 }
 
 /** The slice of the design's HostAdapter that S1a-b move behind the seam. Delivery,
@@ -47,6 +59,8 @@ export interface HostAdapter {
   text: HostText;
   pluginIO: PluginIO;
   ruleCheck: RuleCheck;
+  /** Plugin-specific trust_server policy line (when a host supports multiple plugins). */
+  trustServerLine?: (plugin?: PluginName) => string;
   /** Absolute path of the host's CLI binary, resolved from absolute PATH dirs only (S1c: moves with the launcher). */
   binary: (path?: string) => string;
 }

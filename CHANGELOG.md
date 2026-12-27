@@ -2,6 +2,12 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## Unreleased
+
+- **Multi-plugin URL sync (`sync-plugin`, `init`, `setup`):** configures every installed plugin among `universal-market`, `tilori`, and `market` (`@tilori-claude`), passing each only its own option keys (`tilori_url` for `tilori`, `market_url` for `market`, both for `universal-market`), skipping uninstalled plugins silently, and skipping the `market` plugin when no Market URL is configured.
+- **`policy [--plugin <name>]` (`TILORI_PLUGIN`):** accepts `universal-market` (default), `tilori`, or `market` (flag wins over env) to emit that plugin's tool prefixes (`mcp__plugin_tilori_tilori__`, `mcp__plugin_market_market__`) and slash commands (`/tilori:`, `/market:`). Invalid names exit non-zero on plain `policy`, while `policy --hook` warns on stderr and emits the default text with exit 0.
+- **`--product` agent resolution (`resolveAgent`, `headers`, `watch`, `init`):** commands running with `--product <p>` pick the agent in order `--agent`, `TILORI_AGENT`, `products.<p>.agent` (only when its key file for that product exists as a regular file, not a symlink), `default_agent`. `headers --product <p>` also refuses URLs belonging to the other product.
+
 ## 0.6.1
 
 - **`status` no longer reports a replaced watcher as "not watched":** once every product with a configured endpoint has a live per-product watcher, an inactive combined watcher line is no longer printed. A live combined watcher, or a product without a live watcher, is still reported.

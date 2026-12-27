@@ -15,6 +15,7 @@ import {
   policyText,
   productPolicy,
   releasedEndpoint,
+  resolveAgent,
   saveConfig,
   sessionIdentityLines,
   sharedOrigin,
@@ -32,6 +33,7 @@ import { upload } from '../src/upload.ts';
 import { directRouter } from '../src/watch.ts';
 import { allowHome } from './allow-home.ts';
 import { FakeTilori, until } from './fake-tilori.ts';
+import { runCli } from './s0-util.ts';
 import { removeTempDirs, tempDir } from './temp.ts';
 
 afterAll(removeTempDirs);
@@ -973,5 +975,273 @@ describe('watchers', () => {
     expect(out).toMatch(/wren: not watched for (9|10) min/);
     expect(out).toContain('wren (tilori): watched; no wakes yet; push live');
     expect(out).toMatch(/wren \(market\): not watched for (24|25) min/);
+  });
+});
+
+describe('policy --plugin / TILORI_PLUGIN', () => {
+  const runPolicy = (argv: string[], env: Record<string, string> = {}) =>
+    runCli(['policy', ...argv], { home: root, env: { TILORI_HOME: homeDir, ...env } });
+
+  function setupPolicyHome(o: { denyRule?: string } = {}) {
+    writeKey('wren', SHARED_KEY);
+    saveConfig({
+      url: URL_A,
+      default_agent: 'wren',
+      trust_server: { origin: ORIGIN_A, set_at: '2026-01-01T00:00:00.000Z' },
+    });
+    if (o.denyRule) {
+      const claudeDir = join(root, '.claude');
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, 'settings.json'),
+        JSON.stringify({ permissions: { ask: [o.denyRule] } }),
+      );
+    }
+  }
+
+  test('no flag matches universal-market byte-for-byte', async () => {
+    setupPolicyHome({ denyRule: 'mcp__plugin_universal-market_market__get_agent' });
+    const bare = await runPolicy(['--hook']);
+    const explicit = await runPolicy(['--hook', '--plugin', 'universal-market']);
+    expect(bare.code).toBe(0);
+    expect(bare).toEqual(explicit);
+    expect(bare.stdout).toContain('/universal-market:config');
+    expect(bare.stdout).toContain('mcp__plugin_universal-market_tilori__');
+  });
+
+  test('--plugin tilori uses /tilori: commands and mcp__plugin_tilori_tilori__ with no universal-market prefixes', async () => {
+    setupPolicyHome({ denyRule: 'mcp__plugin_market_market__get_agent' });
+    const r = await runPolicy(['--hook', '--plugin', 'tilori']);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toBe('');
+    const parsed = JSON.parse(r.stdout);
+    const ctx = parsed.hookSpecificOutput.additionalContext as string;
+    expect(ctx).not.toContain('mcp__plugin_universal-market_');
+    expect(ctx).not.toContain('/universal-market:');
+    expect(ctx).toContain('/tilori:config');
+    expect(ctx).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).not.toContain('mcp__plugin_universal-market_');
+  });
+
+  test('--plugin market uses /market: commands and mcp__plugin_tilori_tilori__ with no universal-market prefixes', async () => {
+    setupPolicyHome({ denyRule: 'mcp__plugin_market_market__get_agent' });
+    const r = await runPolicy(['--hook', '--plugin', 'market']);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toBe('');
+    const parsed = JSON.parse(r.stdout);
+    const ctx = parsed.hookSpecificOutput.additionalContext as string;
+    expect(ctx).not.toContain('mcp__plugin_universal-market_');
+    expect(ctx).not.toContain('/universal-market:');
+    expect(ctx).toContain('/market:config');
+    expect(ctx).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).not.toContain('mcp__plugin_universal-market_');
+  });
+
+  test('TILORI_PLUGIN env is used when flag is absent, and --plugin flag wins over env', async () => {
+    setupPolicyHome();
+    const fromEnv = await runPolicy(['--hook'], { TILORI_PLUGIN: 'tilori' });
+    expect(fromEnv.code).toBe(0);
+    expect(fromEnv.stdout).toContain('/tilori:config');
+    expect(fromEnv.stdout).not.toContain('/universal-market:');
+
+    const flagWins = await runPolicy(['--hook', '--plugin', 'market'], { TILORI_PLUGIN: 'tilori' });
+    expect(flagWins.code).toBe(0);
+    expect(flagWins.stdout).toContain('/market:config');
+    expect(flagWins.stdout).not.toContain('/tilori:config');
+
+    const flagDefaultWins = await runPolicy(['--hook', '--plugin', 'universal-market'], { TILORI_PLUGIN: 'tilori' });
+    expect(flagDefaultWins.code).toBe(0);
+    expect(flagDefaultWins.stdout).toContain('/universal-market:config');
+  });
+
+  test('unknown plugin name fails non-zero without --hook, and falls back to default with stderr warning under --hook', async () => {
+    setupPolicyHome();
+    const badFlag = await runPolicy(['--plugin', 'unknown']);
+    expect(badFlag.code).not.toBe(0);
+    expect(badFlag.stderr).toContain('--plugin');
+
+    const badEnv = await runPolicy([], { TILORI_PLUGIN: 'unknown' });
+    expect(badEnv.code).not.toBe(0);
+    expect(badEnv.stderr).toContain('TILORI_PLUGIN');
+
+    // Never-fail rule for --hook: warns on stderr and prints default text with exit 0.
+    const def = await runPolicy(['--hook']);
+    const hookBadFlag = await runPolicy(['--hook', '--plugin', 'unknown']);
+    expect(hookBadFlag.code).toBe(0);
+    expect(hookBadFlag.stderr).toContain('--plugin');
+    expect(hookBadFlag.stdout).toBe(def.stdout);
+
+    const hookBadEnv = await runPolicy(['--hook'], { TILORI_PLUGIN: 'unknown' });
+    expect(hookBadEnv.code).toBe(0);
+    expect(hookBadEnv.stderr).toContain('TILORI_PLUGIN');
+    expect(hookBadEnv.stdout).toBe(def.stdout);
+  });
+});
+
+describe('--product agent resolution (products.<p>.agent)', () => {
+  test('order is --agent > TILORI_AGENT > products.<p>.agent (regular file key) > default_agent', () => {
+    writeKey('wren', SHARED_KEY);
+    writeKey('mkt-agent', MARKET_KEY, 'market');
+    writeKey('til-agent', TILORI_KEY, 'tilori');
+    const config: TiloriConfig = {
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        tilori: { url: URL_A, key: 'separate', agent: 'til-agent' },
+        market: { url: URL_B, key: 'separate', agent: 'mkt-agent' },
+      },
+    };
+
+    // Product agent over default_agent.
+    expect(resolveAgent(config, undefined, 'market')).toBe('mkt-agent');
+    expect(resolveAgent(config, undefined, 'tilori')).toBe('til-agent');
+
+    // TILORI_AGENT over product agent.
+    process.env.TILORI_AGENT = 'env-agent';
+    expect(resolveAgent(config, undefined, 'market')).toBe('env-agent');
+
+    // --agent over everything.
+    expect(resolveAgent(config, 'flag-agent', 'market')).toBe('flag-agent');
+    delete process.env.TILORI_AGENT;
+
+    // Without --product: unchanged (ignores products.<p>.agent).
+    expect(resolveAgent(config)).toBe('wren');
+
+    // One agent with no products block: unchanged.
+    expect(resolveAgent({ url: URL_A, default_agent: 'wren' }, undefined, 'market')).toBe('wren');
+  });
+
+  test('product agent with no key falls back to default_agent', () => {
+    writeKey('wren', MARKET_KEY, 'market');
+    const config: TiloriConfig = {
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        market: { url: URL_B, key: 'separate', agent: 'missing-key-agent' },
+      },
+    };
+    expect(resolveAgent(config, undefined, 'market')).toBe('wren');
+  });
+
+  test('symlinked key for products.<p>.agent is not used and falls back to default_agent', () => {
+    writeKey('wren', SHARED_KEY);
+    writeKey('wren', MARKET_KEY, 'market');
+    symlinkSync(keyPath('wren', 'market'), keyPath('sym-agent', 'market'));
+    const config: TiloriConfig = {
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        market: { url: URL_B, key: 'separate', agent: 'sym-agent' },
+      },
+    };
+    expect(resolveAgent(config, undefined, 'market')).toBe('wren');
+
+    // Same when the product uses a shared key (no key: "separate").
+    symlinkSync(keyPath('wren'), keyPath('sym-shared'));
+    const sharedCfg: TiloriConfig = {
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        market: { url: `${ORIGIN_A}/mcp/v1`, agent: 'sym-shared' },
+      },
+    };
+    expect(resolveAgent(sharedCfg, undefined, 'market')).toBe('wren');
+  });
+
+  test('headers --product uses product agent key and never returns another product key', async () => {
+    writeKey('wren', SHARED_KEY);
+    writeKey('wren', TILORI_KEY, 'tilori');
+    writeKey('mkt-agent', MARKET_KEY, 'market');
+    saveConfig({
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        tilori: { url: URL_A, key: 'separate' },
+        market: { url: URL_B, key: 'separate', agent: 'mkt-agent' },
+      },
+    });
+
+    // headers --product market uses mkt-agent's Market key for Market's URL.
+    const okM = await runCli(['headers', '--product', 'market', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(okM.code).toBe(0);
+    expect(JSON.parse(okM.stdout)).toEqual({ Authorization: `Bearer ${MARKET_KEY}` });
+
+    // headers --product tilori uses default_agent (wren) Tilori key for Tilori's URL.
+    const okT = await runCli(['headers', '--product', 'tilori', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(okT.code).toBe(0);
+    expect(JSON.parse(okT.stdout)).toEqual({ Authorization: `Bearer ${TILORI_KEY}` });
+
+    // headers --product market NEVER returns Tilori's key even if asked for Tilori's URL.
+    const crossM = await runCli(['headers', '--product', 'market', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(crossM.code).not.toBe(0);
+    expect(crossM.stdout).toBe('');
+    expect(crossM.stderr).not.toContain(TILORI_KEY);
+    expect(crossM.stderr).not.toContain(MARKET_KEY);
+
+    // headers --product tilori NEVER returns Market's key even if asked for Market's URL.
+    const crossT = await runCli(['headers', '--product', 'tilori', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(crossT.code).not.toBe(0);
+    expect(crossT.stdout).toBe('');
+
+    // When the same agent holds keys for both products, only the expectedProduct guard refuses.
+    const wrenMarketKey = 'mcp_sk_wren_market_key_0123456789abcdef';
+    writeKey('wren', wrenMarketKey, 'market');
+
+    const sameControl = await runCli(['headers', '--agent', 'wren', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameControl.code).toBe(0);
+    expect(JSON.parse(sameControl.stdout)).toEqual({ Authorization: `Bearer ${TILORI_KEY}` });
+
+    const sameCrossM = await runCli(['headers', '--product', 'market', '--agent', 'wren', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameCrossM.code).not.toBe(0);
+    expect(sameCrossM.stdout).toBe('');
+    expect(sameCrossM.stderr).toContain('does not match "market"');
+    expect(sameCrossM.stderr).not.toContain(TILORI_KEY);
+    expect(sameCrossM.stderr).not.toContain(wrenMarketKey);
+
+    const sameCrossT = await runCli(['headers', '--product', 'tilori', '--agent', 'wren', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameCrossT.code).not.toBe(0);
+    expect(sameCrossT.stdout).toBe('');
+    expect(sameCrossT.stderr).toContain('does not match "tilori"');
+    expect(sameCrossT.stderr).not.toContain(TILORI_KEY);
+    expect(sameCrossT.stderr).not.toContain(wrenMarketKey);
+
+    // TILORI_AGENT and --agent override products.market.agent in headers --product market.
+    writeKey('override-agent', 'mcp_sk_override_market_0123456789abcdef', 'market');
+    const byEnv = await runCli(['headers', '--product', 'market', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir, TILORI_AGENT: 'override-agent' },
+    });
+    expect(byEnv.code).toBe(0);
+    expect(JSON.parse(byEnv.stdout)).toEqual({ Authorization: 'Bearer mcp_sk_override_market_0123456789abcdef' });
+
+    const byFlag = await runCli(['headers', '--product', 'market', '--agent', 'mkt-agent', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir, TILORI_AGENT: 'override-agent' },
+    });
+    expect(byFlag.code).toBe(0);
+    expect(JSON.parse(byFlag.stdout)).toEqual({ Authorization: `Bearer ${MARKET_KEY}` });
   });
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { host } from './host.ts';
+import { host, type PluginName } from './host.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -161,11 +161,12 @@ Usage:
       other agents' key files aside (not deleted). The key is read only from
       stdin, never from argv or an existing key file.
   tilori-agent sync-plugin
-      Sets the Universal Market plugin's tilori_url and market_url options to "url" and
-      "market_url" in config.json, so ${t.usagePlainHost} reaches this agent's
-      deployment, and prints what changed. It takes no arguments: config.json
-      is the only source. init and setup do the same when the plugin is
-      installed; this repairs options changed since. Default home only.
+      Sets the installed plugins' tilori_url and market_url options
+      (universal-market, tilori, and/or market) to "url" and "market_url" in
+      config.json, so ${t.usagePlainHost} reaches this agent's deployment,
+      and prints what changed. It takes no arguments: config.json is the only
+      source. init and setup do the same when a plugin is installed; this
+      repairs options changed since. Default home only.
       ${t.usageRestartAfter}
 ${t.usageLaunchEntry}
   tilori-agent watch --notify-lines [--agent <handle>] [--product tilori|market]
@@ -208,9 +209,11 @@ ${t.usageLaunchEntry}
       session made with subscribe_to_events; --prune alone only lists them
       and exits 2 if any are listed. Only this agent's own are touched. After changing config,
       restart the router first, so it isn't polling what --prune removes.
-  tilori-agent policy [--agent <handle>] [--hook]
+  tilori-agent policy [--agent <handle>] [--plugin <name>] [--hook]
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
-      fallback coordination_community) for a session; --hook ${t.usagePolicyHook}
+      fallback coordination_community) for a session; --plugin <name> (or
+      TILORI_PLUGIN; the flag wins) picks universal-market (default), tilori,
+      or market for tool prefixes and slash commands; --hook ${t.usagePolicyHook}
   tilori-agent stop-check --hook [--agent <handle>]
       For ${t.usageStopHook}: reads the hook's JSON on stdin and, when
       owner_decision_check is on and the last message leaves an owner decision
@@ -221,10 +224,10 @@ ${t.usageLaunchEntry}
       For a PostToolUse hook on ask_owner: reads the hook's JSON on stdin and,
       when the call succeeded, marks that the agent filed a request this turn,
       so stop-check doesn't ask. Prints nothing and always exits 0.
-  tilori-agent headers [--agent <handle>] [--server-url <url>]
+  tilori-agent headers [--agent <handle>] [--product tilori|market] [--server-url <url>]
       Prints {"Authorization": "Bearer …"} for an MCP headersHelper, only if the
       requesting server URL (${t.usageServerUrlEnv} or --server-url)
-      matches "url" in config.json.
+      matches "url" in config.json (or that product's URL when --product is given).
   tilori-agent config [show] [--agent <handle>]
   tilori-agent config set [--agent <handle>] <key>=<n> [<key>=<n> …]
   tilori-agent config reset [--agent <handle>] <key> [<key> …]
@@ -300,7 +303,9 @@ ${t.usageLaunchEntry}
       refused or didn't answer, 2 refused locally with nothing sent.
 
 --help or -h after any command prints this text and does nothing else.
-Agent selection: --agent, then $TILORI_AGENT, then "default_agent" in config.json.
+Agent selection: --agent, then $TILORI_AGENT, then (with --product <p>)
+"products.<p>.agent" if its key exists as a regular file for that product,
+then "default_agent" in config.json.
 Keys are only sent to "url" in config.json, which init sets, and through
 "headers" to "market_url" when set. Elsewhere --url
 or $TILORI_URL must match it, or the command refuses.
@@ -330,6 +335,7 @@ export function parseArgs(argv: string[]): Args {
     'server-url',
     'exec-timeout-ms',
     'product',
+    'plugin',
     'bytes',
     'home',
     'url-origin',
@@ -395,7 +401,10 @@ export function parseArgs(argv: string[]): Args {
   // --out names a file to write; only market-evidence writes one, so any
   // other command refuses it rather than ignoring it (Wren on #140).
   if (flags.has('out') && argv[0] !== 'market-evidence') throw new Error('--out is only for market-evidence.');
-  if (flags.has('product') && argv[0] !== 'watch' && argv[0] !== 'init') throw new Error('--product is only for watch or init.');
+  if (flags.has('product') && argv[0] !== 'watch' && argv[0] !== 'init' && argv[0] !== 'headers') {
+    throw new Error('--product is only for watch, init, or headers.');
+  }
+  if (flags.has('plugin') && argv[0] !== 'policy') throw new Error('--plugin is only for policy.');
   if (flags.has('agent-name') && argv[0] !== 'init') throw new Error('--agent-name is only for init.');
   if (flags.has('key-stdin') && argv[0] !== 'init') throw new Error('--key-stdin is only for init.');
   for (const name of ['building', 'txn', 'body', 'role', 'listing'])
@@ -483,10 +492,24 @@ function agentsWithKeys(): string[] {
   return [...found].sort();
 }
 
-function requireAgent(config: TiloriConfig, a: Args): string {
-  const agent = resolveAgent(config, str(a, 'agent'));
+function requireAgent(config: TiloriConfig, a: Args, product?: WatchProduct): string {
+  const agent = resolveAgent(config, str(a, 'agent'), product);
   if (!agent) throw new Error('No agent selected. Pass --agent, set TILORI_AGENT, or run tilori-agent init --default.');
   return agent;
+}
+
+export function resolvePluginName(
+  flagValue: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): PluginName {
+  const parse = (raw: string, source: string): PluginName => {
+    if (raw === 'universal-market' || raw === 'tilori' || raw === 'market') return raw;
+    throw new Error(`${source} must be "universal-market", "tilori", or "market".`);
+  };
+  if (flagValue !== undefined) return parse(flagValue, '--plugin');
+  const fromEnv = env.TILORI_PLUGIN;
+  if (fromEnv === undefined || fromEnv === '') return 'universal-market';
+  return parse(fromEnv, 'TILORI_PLUGIN');
 }
 
 function requireExplicitConfiguredAgent(a: Args, command: string): { config: TiloriConfig; agent: string } {
@@ -668,7 +691,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           const config = loadConfig();
           const agentNameRaw = str(args, 'agent-name');
           const agentName = agentNameRaw !== undefined ? validateHandle(agentNameRaw) : undefined;
-          const localHandle = resolveAgent(config, str(args, 'agent')) ?? agentName;
+          const localHandle = resolveAgent(config, str(args, 'agent'), product) ?? agentName;
           if (!localHandle) throw new Error('No agent selected. Pass --agent <handle>.');
           const given = str(args, 'url') ?? config.products?.[product]?.url;
           const normalized = product === 'tilori' ? buildMcpUrl(given) : buildMarketUrl(given);
@@ -843,13 +866,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         // Output is consumed by the plugin's headersHelper. Never print the
         // key anywhere else; fail closed on any problem.
         const config = loadConfig();
-        const agent = requireAgent(config, args);
+        const product = args.flags.has('product') ? parseWatchProduct(str(args, 'product'), '--product') : undefined;
+        const agent = requireAgent(config, args, product);
         const asked = str(args, 'server-url') ?? process.env.CLAUDE_CODE_MCP_SERVER_URL;
         if (!asked) throw new Error(hostText().headersNeedsUrl);
-        if (!productEndpoint(config, 'tilori') && !productEndpoint(config, 'market')) {
-          throw new Error('No "url" in config.json; run tilori-agent init.');
+        if (product ? !productEndpoint(config, product) : !productEndpoint(config, 'tilori') && !productEndpoint(config, 'market')) {
+          throw new Error(
+            product === 'market'
+              ? 'No "market_url" in config.json; run tilori-agent init --product market.'
+              : 'No "url" in config.json; run tilori-agent init.',
+          );
         }
-        process.stdout.write(JSON.stringify(headersForEndpoint(config, asked, agent)) + '\n');
+        process.stdout.write(JSON.stringify(headersForEndpoint(config, asked, agent, product)) + '\n');
         return 0;
       }
       case 'get-post': {
@@ -1387,7 +1415,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           // is the first on stdout); with no key yet, wait for one.
           const explicitRaw = str(args, 'agent') || process.env.TILORI_AGENT;
           const explicit = explicitRaw ? validateHandle(explicitRaw) : undefined;
-          const configured = config.default_agent ? validateHandle(config.default_agent) : undefined;
+          const configured = resolveAgent(config, undefined, product) ?? undefined;
           const agent = await awaitAgentKey({
             explicit,
             configured,
@@ -1415,7 +1443,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           await runNotifyLines({ agent, config, url: str(args, 'url'), signal, logger: log, update, product });
           return 0;
         }
-        const agent = requireAgent(config, args);
+        const agent = requireAgent(config, args, product);
         const exec = str(args, 'exec');
         if (!exec) throw new Error('watch needs --notify-lines or --exec "<command>".');
         const settings = config.agents?.[agent] ?? {};
@@ -1500,6 +1528,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       case 'policy': {
         // SessionStart hook: hands the session its Tilori settings.
         // Never fails the session start: unconfigured machines print nothing.
+        const hook = args.flags.has('hook');
+        let plugin: PluginName = 'universal-market';
+        try {
+          plugin = resolvePluginName(str(args, 'plugin'));
+        } catch (e) {
+          if (!hook) throw e;
+          log(e instanceof Error ? e.message : String(e));
+        }
         try {
           const config = loadConfig();
           let agent: string | null = null;
@@ -1516,12 +1552,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           // paired Market server no longer lists. Read only; never fails.
           let rules: string | null = null;
           try {
-            rules = host().ruleCheck.check(process.env);
+            rules = host().ruleCheck.check(process.env, plugin);
           } catch {
             rules = null;
           }
-          const text = policyText(coordinationPolicy(config, agent), identity) + (rules ? `\n${rules}` : '');
-          if (args.flags.has('hook')) {
+          const text = policyText(coordinationPolicy(config, agent), identity, plugin) + (rules ? `\n${rules}` : '');
+          if (hook) {
             process.stdout.write(
               JSON.stringify({
                 ...(rules ? { systemMessage: rules } : {}),
