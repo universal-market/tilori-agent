@@ -1,16 +1,25 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
-import type { PluginConfig, PluginIO, PluginValues } from '../../host.ts';
+import type { PluginConfig, PluginIO, PluginTarget, PluginValues } from '../../host.ts';
 import { claudeText } from './text.ts';
 
 // UNI-1178 S1b: the Claude Code side of the plugin-options mirror, moved here
 // unchanged from src/plugin-sync.ts. The policy (Bastion e7060719: values only
-// from config.json, `claude` from absolute PATH dirs, cwd `/`, only the two
+// from config.json, `claude` from absolute PATH dirs, cwd `/`, only the
 // URLs on stdin, never a key) is in src/plugin-sync.ts's header; the code that
 // enforces the process side is below.
 
 export const PLUGIN_ID = 'universal-market@tilori-claude';
+export const TILORI_PLUGIN_ID = 'tilori@tilori-claude';
+export const MARKET_PLUGIN_ID = 'market@tilori-claude';
+
+export const CLAUDE_PLUGINS: readonly PluginTarget[] = [
+  { id: PLUGIN_ID, name: 'Universal Market', options: ['tilori_url', 'market_url'] },
+  { id: TILORI_PLUGIN_ID, name: 'tilori', options: ['tilori_url'] },
+  { id: MARKET_PLUGIN_ID, name: 'market', options: ['market_url'] },
+];
+
 /** The plugin's stable launcher, written at session start (write-launcher.sh). */
 export const LAUNCHER = '~/.claude/plugins/data/universal-market-tilori-claude/tilori-agent';
 export const SYNC_COMMAND = `sh ${LAUNCHER} sync-plugin`;
@@ -43,12 +52,12 @@ export function claudeBinary(path = process.env.PATH ?? ''): string {
 /** Runs `claude plugin configure <plugin> …` from `/` with `input` on
  * stdin; resolves to its stdout, or null when it can't run or fails. Nothing
  * secret is ever passed. */
-function claudePlugin(args: string[], input?: string): Promise<string | null> {
+function claudePlugin(args: string[], input?: string, pluginId = PLUGIN_ID): Promise<string | null> {
   return new Promise((resolve) => {
     let out = '';
     let child;
     try {
-      child = spawn(claudeBinary(), ['plugin', 'configure', PLUGIN_ID, ...args], { stdio: ['pipe', 'pipe', 'ignore'], cwd: '/' });
+      child = spawn(claudeBinary(), ['plugin', 'configure', pluginId, ...args], { stdio: ['pipe', 'pipe', 'ignore'], cwd: '/' });
     } catch {
       return resolve(null);
     }
@@ -63,8 +72,8 @@ function claudePlugin(args: string[], input?: string): Promise<string | null> {
   });
 }
 
-export async function readPluginConfigFromClaude(): Promise<PluginConfig | null> {
-  const raw = await claudePlugin(['--json']);
+export async function readPluginConfigFromClaude(pluginId = PLUGIN_ID): Promise<PluginConfig | null> {
+  const raw = await claudePlugin(['--json'], undefined, pluginId);
   if (!raw) return null;
   try {
     const j = JSON.parse(raw);
@@ -82,13 +91,14 @@ export async function readPluginConfigFromClaude(): Promise<PluginConfig | null>
 
 /** Sets the given options; options left out keep their values. Resolves to
  * an error word, or null on success. */
-export async function configurePluginWithClaude(values: PluginValues): Promise<string | null> {
-  const ok = await claudePlugin(['--values-stdin'], JSON.stringify(values));
+export async function configurePluginWithClaude(values: PluginValues, pluginId = PLUGIN_ID): Promise<string | null> {
+  const ok = await claudePlugin(['--values-stdin'], JSON.stringify(values), pluginId);
   return ok === null ? 'failed' : null;
 }
 
 export const claudePluginIO: PluginIO = {
   pluginId: PLUGIN_ID,
+  plugins: CLAUDE_PLUGINS,
   launcher: LAUNCHER,
   read: readPluginConfigFromClaude,
   configure: configurePluginWithClaude,

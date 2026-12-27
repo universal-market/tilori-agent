@@ -681,7 +681,10 @@ describe('watch: polling the claim', () => {
     const saved = existsSync(cfg) ? readFileSync(cfg, 'utf8') : null;
     const calls: PluginValues[] = [];
     setPluginIO({
-      read: async () => ({ tilori_default: 'https://tilori.ai/mcp/tilori/v1', market_default: 'https://prod.example.test/mcp/v1' }),
+      read: async (id) =>
+        id === undefined || id === 'universal-market@tilori-claude'
+          ? { tilori_default: 'https://tilori.ai/mcp/tilori/v1', market_default: 'https://prod.example.test/mcp/v1' }
+          : null,
       configure: async (v) => {
         calls.push(v);
         return null;

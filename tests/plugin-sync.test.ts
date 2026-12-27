@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { saveConfig, type TiloriConfig } from '../src/config.ts';
 import { main } from '../src/cli.ts';
-import { claudeBinary } from '../src/hosts/claude/plugin-io.ts';
+import {
+  CLAUDE_PLUGINS,
+  MARKET_PLUGIN_ID,
+  PLUGIN_ID,
+  TILORI_PLUGIN_ID,
+  claudeBinary,
+} from '../src/hosts/claude/plugin-io.ts';
 import {
   setPluginIO,
   SYNC_LINES,
@@ -28,17 +34,35 @@ const PROD_M = 'https://prod-market.example.test/mcp/v1';
 const KEY = 'tlr_secret_key_never_shown';
 const cfg = (extra: Partial<TiloriConfig> = {}): TiloriConfig => ({ url: TILORI, market_url: MARKET, default_agent: 'wren', ...extra });
 
-/** A fake Claude Code: the plugin's current options, and every configure call. */
+/** A fake Claude Code: only universal-market installed, and every configure call. */
 function fake(current: PluginConfig | null, fail = false) {
   const calls: PluginValues[] = [];
   setPluginIO({
-    read: async () => current,
+    read: async (id) => (id === undefined || id === PLUGIN_ID ? current : null),
     configure: async (v) => {
       calls.push(v);
       return fail ? 'failed' : null;
     },
   });
   return calls;
+}
+
+/** A fake Claude Code with per-plugin state: null means not installed. */
+function fakePlugins(installed: Partial<Record<string, PluginConfig | null>>, failIds: string[] = []) {
+  const reads: string[] = [];
+  const calls: Array<{ pluginId: string | undefined; values: PluginValues }> = [];
+  setPluginIO({
+    plugins: CLAUDE_PLUGINS,
+    read: async (id = PLUGIN_ID) => {
+      reads.push(id);
+      return installed[id] ?? null;
+    },
+    configure: async (values, id) => {
+      calls.push({ pluginId: id, values });
+      return id && failIds.includes(id) ? 'failed' : null;
+    },
+  });
+  return { reads, calls };
 }
 const prodDefaults = { tilori_default: PROD_T, market_default: PROD_M };
 
@@ -150,6 +174,122 @@ describe('syncPlugin', () => {
     expect(r.code).toBe(2);
     expect(r.lines[0]).toContain(`tilori-agent claude --home ${h}`);
     expect(read).toBe(false);
+  });
+});
+
+describe('syncPlugin across split plugins (universal-market, tilori, market)', () => {
+  test('only universal-market installed: same calls and output as today', async () => {
+    const { reads, calls } = fakePlugins({ [PLUGIN_ID]: { ...prodDefaults } });
+    const r = await syncPlugin(cfg());
+    expect(reads).toEqual([PLUGIN_ID, TILORI_PLUGIN_ID, MARKET_PLUGIN_ID]);
+    expect(calls).toEqual([{ pluginId: PLUGIN_ID, values: { tilori_url: TILORI, market_url: MARKET } }]);
+    expect(r).toEqual({
+      code: 0,
+      lines: [`tilori_url: ${PROD_T} → ${TILORI}`, `market_url: ${PROD_M} → ${MARKET}`, SYNC_LINES.restart],
+      changed: true,
+    });
+  });
+
+  test('only tilori and market installed: tilori gets only tilori_url, market gets only market_url', async () => {
+    const { calls } = fakePlugins({
+      [TILORI_PLUGIN_ID]: { tilori_default: PROD_T },
+      [MARKET_PLUGIN_ID]: { market_default: PROD_M },
+    });
+    const r = await syncPlugin(cfg());
+    expect(calls).toEqual([
+      { pluginId: TILORI_PLUGIN_ID, values: { tilori_url: TILORI } },
+      { pluginId: MARKET_PLUGIN_ID, values: { market_url: MARKET } },
+    ]);
+    expect(r.code).toBe(0);
+    expect(r.changed).toBe(true);
+    expect(r.lines).toEqual([
+      `tilori: tilori_url: ${PROD_T} → ${TILORI}`,
+      `market: market_url: ${PROD_M} → ${MARKET}`,
+      SYNC_LINES.restart,
+    ]);
+    expect(JSON.stringify(calls.find((c) => c.pluginId === TILORI_PLUGIN_ID)?.values)).not.toContain('market');
+    expect(JSON.stringify(calls.find((c) => c.pluginId === MARKET_PLUGIN_ID)?.values)).not.toContain('tilori');
+  });
+
+  test('all three installed: each gets only its own keys', async () => {
+    const { calls } = fakePlugins({
+      [PLUGIN_ID]: { ...prodDefaults },
+      [TILORI_PLUGIN_ID]: { tilori_default: PROD_T },
+      [MARKET_PLUGIN_ID]: { market_default: PROD_M },
+    });
+    const r = await syncPlugin(cfg());
+    expect(calls).toEqual([
+      { pluginId: PLUGIN_ID, values: { tilori_url: TILORI, market_url: MARKET } },
+      { pluginId: TILORI_PLUGIN_ID, values: { tilori_url: TILORI } },
+      { pluginId: MARKET_PLUGIN_ID, values: { market_url: MARKET } },
+    ]);
+    expect(r.code).toBe(0);
+    expect(r.changed).toBe(true);
+    expect(r.lines).toEqual([
+      `tilori_url: ${PROD_T} → ${TILORI}`,
+      `market_url: ${PROD_M} → ${MARKET}`,
+      `tilori: tilori_url: ${PROD_T} → ${TILORI}`,
+      `market: market_url: ${PROD_M} → ${MARKET}`,
+      SYNC_LINES.restart,
+    ]);
+  });
+
+  test('none installed: no error in syncPluginAfterSave, and no configure calls', async () => {
+    const { reads, calls } = fakePlugins({});
+    expect(await syncPluginAfterSave(cfg())).toEqual([]);
+    expect(reads).toEqual([PLUGIN_ID, TILORI_PLUGIN_ID, MARKET_PLUGIN_ID]);
+    expect(calls).toEqual([]);
+  });
+
+  test('no market_url configured: market plugin is skipped silently and tilori gets only tilori_url', async () => {
+    const { calls } = fakePlugins({
+      [TILORI_PLUGIN_ID]: { tilori_default: PROD_T },
+      [MARKET_PLUGIN_ID]: { market_default: PROD_M },
+    });
+    const r = await syncPlugin(cfg({ market_url: undefined }));
+    expect(calls).toEqual([{ pluginId: TILORI_PLUGIN_ID, values: { tilori_url: TILORI } }]);
+    expect(r.code).toBe(0);
+    expect(r.changed).toBe(true);
+    expect(r.lines).toEqual([`tilori: tilori_url: ${PROD_T} → ${TILORI}`, SYNC_LINES.restart]);
+
+    // Only market installed and no market_url in config: skipped with no error.
+    const onlyM = fakePlugins({ [MARKET_PLUGIN_ID]: { market_default: PROD_M } });
+    const rm = await syncPlugin(cfg({ market_url: undefined }));
+    expect(onlyM.calls).toEqual([]);
+    expect(rm).toEqual({ code: 0, lines: [SYNC_LINES.noMarket], changed: false });
+  });
+
+  test("products.<p>.url values never cross to the other plugin's option", async () => {
+    const P_TILORI = 'https://prod-a.example.test/mcp/tilori/v1';
+    const P_MARKET = 'https://prod-b.example.test/mcp/v1';
+    const { calls } = fakePlugins({
+      [TILORI_PLUGIN_ID]: { tilori_default: PROD_T },
+      [MARKET_PLUGIN_ID]: { market_default: PROD_M },
+    });
+    const r = await syncPlugin({
+      url: TILORI,
+      market_url: MARKET,
+      products: {
+        tilori: { url: P_TILORI, key: 'separate' },
+        market: { url: P_MARKET, key: 'separate' },
+      },
+    });
+    expect(r.code).toBe(0);
+    expect(calls).toEqual([
+      { pluginId: TILORI_PLUGIN_ID, values: { tilori_url: P_TILORI } },
+      { pluginId: MARKET_PLUGIN_ID, values: { market_url: P_MARKET } },
+    ]);
+    expect(JSON.stringify(calls[0])).not.toContain(P_MARKET);
+    expect(JSON.stringify(calls[1])).not.toContain(P_TILORI);
+  });
+
+  test('configure failure on split plugin names that plugin in the by-hand command', async () => {
+    fakePlugins({ [TILORI_PLUGIN_ID]: { tilori_default: PROD_T } }, [TILORI_PLUGIN_ID]);
+    const r = await syncPlugin(cfg());
+    expect(r.code).toBe(1);
+    expect(r.lines[0]).toContain(`claude plugin configure ${TILORI_PLUGIN_ID} --values-stdin`);
+    expect(r.lines[0]).toContain(TILORI);
+    expect(r.lines[0]).not.toContain(MARKET);
   });
 });
 

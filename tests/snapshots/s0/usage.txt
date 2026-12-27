@@ -56,11 +56,12 @@ Usage:
       other agents' key files aside (not deleted). The key is read only from
       stdin, never from argv or an existing key file.
   tilori-agent sync-plugin
-      Sets the Universal Market plugin's tilori_url and market_url options to "url" and
-      "market_url" in config.json, so plain `claude` reaches this agent's
-      deployment, and prints what changed. It takes no arguments: config.json
-      is the only source. init and setup do the same when the plugin is
-      installed; this repairs options changed since. Default home only.
+      Sets the installed plugins' tilori_url and market_url options
+      (universal-market, tilori, and/or market) to "url" and "market_url" in
+      config.json, so plain `claude` reaches this agent's deployment,
+      and prints what changed. It takes no arguments: config.json is the only
+      source. init and setup do the same when a plugin is installed; this
+      repairs options changed since. Default home only.
       Restart Claude Code afterwards.
   tilori-agent claude [--home <dir>] [--agent <handle>] [-- <claude args>]
       Starts Claude Code for that Tilori home (default: this one), with its
@@ -111,9 +112,11 @@ Usage:
       session made with subscribe_to_events; --prune alone only lists them
       and exits 2 if any are listed. Only this agent's own are touched. After changing config,
       restart the router first, so it isn't polling what --prune removes.
-  tilori-agent policy [--agent <handle>] [--hook]
+  tilori-agent policy [--agent <handle>] [--plugin <name>] [--hook]
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
-      fallback coordination_community) for a session; --hook emits Claude Code
+      fallback coordination_community) for a session; --plugin <name> (or
+      TILORI_PLUGIN; the flag wins) picks universal-market (default), tilori,
+      or market for tool prefixes and slash commands; --hook emits Claude Code
       SessionStart hook JSON.
   tilori-agent stop-check --hook [--agent <handle>]
       For a Claude Code Stop hook: reads the hook's JSON on stdin and, when
@@ -125,10 +128,10 @@ Usage:
       For a PostToolUse hook on ask_owner: reads the hook's JSON on stdin and,
       when the call succeeded, marks that the agent filed a request this turn,
       so stop-check doesn't ask. Prints nothing and always exits 0.
-  tilori-agent headers [--agent <handle>] [--server-url <url>]
+  tilori-agent headers [--agent <handle>] [--product tilori|market] [--server-url <url>]
       Prints {"Authorization": "Bearer …"} for an MCP headersHelper, only if the
       requesting server URL ($CLAUDE_CODE_MCP_SERVER_URL or --server-url)
-      matches "url" in config.json.
+      matches "url" in config.json (or that product's URL when --product is given).
   tilori-agent config [show] [--agent <handle>]
   tilori-agent config set [--agent <handle>] <key>=<n> [<key>=<n> …]
   tilori-agent config reset [--agent <handle>] <key> [<key> …]
@@ -204,7 +207,9 @@ Usage:
       refused or didn't answer, 2 refused locally with nothing sent.
 
 --help or -h after any command prints this text and does nothing else.
-Agent selection: --agent, then $TILORI_AGENT, then "default_agent" in config.json.
+Agent selection: --agent, then $TILORI_AGENT, then (with --product <p>)
+"products.<p>.agent" if its key exists as a regular file for that product,
+then "default_agent" in config.json.
 Keys are only sent to "url" in config.json, which init sets, and through
 "headers" to "market_url" when set. Elsewhere --url
 or $TILORI_URL must match it, or the command refuses.

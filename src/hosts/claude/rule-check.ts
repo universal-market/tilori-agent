@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { RuleCheck } from '../../host.ts';
+import type { PluginName, RuleCheck } from '../../host.ts';
 import { claudeText } from './text.ts';
 
 /**
@@ -40,10 +40,15 @@ export interface PermissionRules {
   ask: string[];
 }
 
+function serverPrefix(server: 'market' | 'tilori', plugin: PluginName = 'universal-market'): string {
+  if (plugin === 'universal-market') return PREFIX + server;
+  return server === 'tilori' ? 'mcp__plugin_tilori_tilori' : 'mcp__plugin_market_market';
+}
+
 /** Whether a rule names this tool on this server: the tool itself, the whole
  * server, or the server's `__*` wildcard. */
-export function covers(rule: string, server: 'market' | 'tilori', tool: string): boolean {
-  const base = PREFIX + server;
+export function covers(rule: string, server: 'market' | 'tilori', tool: string, plugin: PluginName = 'universal-market'): boolean {
+  const base = serverPrefix(server, plugin);
   return rule === base || rule === `${base}__*` || rule === `${base}__${tool}`;
 }
 
@@ -123,25 +128,26 @@ export function readRules(files: string[]): PermissionRules {
 
 /** The hidden tools a Market `deny` or `ask` rule covers with no rule of the
  * same kind, or a `deny`, covering its Tilori copy. In the fixed order. */
-export function uncoveredTools(rules: PermissionRules): string[] {
+export function uncoveredTools(rules: PermissionRules, plugin: PluginName = 'universal-market'): string[] {
   return PAIRED_HIDDEN_TOOLS.filter((tool) =>
     (['deny', 'ask'] as const).some(
       (kind) =>
-        rules[kind].some((r) => covers(r, 'market', tool)) &&
-        !rules[kind].some((r) => covers(r, 'tilori', tool)) &&
-        !rules.deny.some((r) => covers(r, 'tilori', tool)),
+        rules[kind].some((r) => covers(r, 'market', tool, plugin)) &&
+        !rules[kind].some((r) => covers(r, 'tilori', tool, plugin)) &&
+        !rules.deny.some((r) => covers(r, 'tilori', tool, plugin)),
     ),
   );
 }
 
 /** One fixed line, or null. Only tool names from the fixed list appear. */
-export function ruleWarning(tools: readonly string[]): string | null {
+export function ruleWarning(tools: readonly string[], plugin: PluginName = 'universal-market'): string | null {
   if (!tools.length) return null;
-  return claudeText.ruleWarning(tools.join(', '), PREFIX);
+  const prefix = plugin === 'universal-market' ? PREFIX : 'mcp__plugin_tilori_';
+  return claudeText.ruleWarning(tools.join(', '), prefix);
 }
 
-export function checkRules(env: NodeJS.ProcessEnv): string | null {
-  return ruleWarning(uncoveredTools(readRules(settingsFiles(env))));
+export function checkRules(env: NodeJS.ProcessEnv, plugin: PluginName = 'universal-market'): string | null {
+  return ruleWarning(uncoveredTools(readRules(settingsFiles(env)), plugin), plugin);
 }
 
 export const claudeRuleCheck: RuleCheck = { check: checkRules };

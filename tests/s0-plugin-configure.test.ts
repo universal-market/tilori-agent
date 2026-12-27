@@ -34,7 +34,12 @@ const FAKE = `#!/bin/sh
 case "$FAKE_CLAUDE_MODE" in
   fail) exit 3 ;;
   garbage) echo 'not json'; exit 0 ;;
-  json) cat "$FAKE_CLAUDE_JSON"; exit 0 ;;
+  json)
+    case "$3" in
+      universal-market@tilori-claude) cat "$FAKE_CLAUDE_JSON"; exit 0 ;;
+      *) exit 3 ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 `;
@@ -108,13 +113,13 @@ describe('S0 claude plugin configure', () => {
       // read works (json), configure fails: switch the mode per call with a counting wrapper
       const real = { read: readPluginConfigFromClaude, configure: configurePluginWithClaude };
       setPluginIO({
-        read: async () => {
+        read: async (id) => {
           process.env.FAKE_CLAUDE_MODE = 'json';
-          return real.read();
+          return real.read(id);
         },
-        configure: async (v) => {
+        configure: async (v, id) => {
           process.env.FAKE_CLAUDE_MODE = 'fail';
-          return real.configure(v);
+          return real.configure(v, id);
         },
       });
       return syncPlugin({ url: URL_T, market_url: URL_M });

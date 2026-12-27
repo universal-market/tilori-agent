@@ -1,15 +1,15 @@
 import { buildMarketUrl, buildMcpUrl, sameEndpoint, validateProducts, type TiloriConfig } from './config.ts';
 import { isOtherHome, tiloriHome } from './keys.ts';
-import { host, type OptionName, type PluginConfig, type PluginIO, type PluginValues } from './host.ts';
+import { host, type OptionName, type PluginConfig, type PluginIO, type PluginTarget, type PluginValues } from './host.ts';
 import { hostText } from './host-text.ts';
 
 /**
- * The Universal Market plugin's two address options, `tilori_url` and `market_url`
- * (UNI-882, design fb13dbe9). Claude Code's `.mcp.json` can only take a server
- * URL from the environment or a plugin option, so a plain `claude` session
- * reaches whatever the options say. tilori-agent is their only writer: every
- * command that records `url` or `market_url` in config.json sets them too,
- * and `sync-plugin` repairs drift.
+ * The Tilori/Universal Market plugins' address options, `tilori_url` and
+ * `market_url` (UNI-882, design fb13dbe9). Claude Code's `.mcp.json` can only
+ * take a server URL from the environment or a plugin option, so a plain
+ * `claude` session reaches whatever the options say. tilori-agent is their
+ * only writer: every command that records `url` or `market_url` in config.json
+ * sets them too, and `sync-plugin` repairs drift.
  *
  * Bastion e7060719:
  * - One way, no input: the values come only from config.json. No argument,
@@ -19,16 +19,17 @@ import { hostText } from './host-text.ts';
  * - `claude` is resolved from absolute PATH directories only and run with
  *   cwd `/`, so a repo can't supply it (tilori-agent#98). That code moved to
  *   src/hosts/claude/plugin-io.ts (UNI-1178 S1b), unchanged.
- * - Only the two URLs go to `claude plugin configure`, never a key or a key
+ * - Only the URLs go to `claude plugin configure`, never a key or a key
  *   path, and nothing else from config.json is printed.
  * The key gate is unchanged: a key is released only on an exact match with
  * config.json (UNI-748), so a drifted option means a 401, never a leak.
  */
 
-export type { OptionName, PluginConfig, PluginValues };
+export type { OptionName, PluginConfig, PluginTarget, PluginValues };
 
-/** What tests swap: just the two operations. Defaults to the host's pluginIO. */
-type PluginAccess = Pick<PluginIO, 'read' | 'configure'>;
+/** What tests swap: read, configure, and optionally the target plugin list.
+ * Defaults to the host's pluginIO. */
+type PluginAccess = Pick<PluginIO, 'read' | 'configure'> & Partial<Pick<PluginIO, 'plugins'>>;
 let io: PluginAccess | null = null;
 
 /** Swaps the host's plugin access, for tests (tests/setup.ts sets a fake for
@@ -88,7 +89,8 @@ export const SYNC_LINES = {
   get unread() {
     return hostText().syncUnread;
   },
-  byHand: (values: PluginValues) => hostText().syncByHand(JSON.stringify(values).replaceAll("'", `'\\''`), host().pluginIO.pluginId),
+  byHand: (values: PluginValues, pluginId = host().pluginIO.pluginId) =>
+    hostText().syncByHand(JSON.stringify(values).replaceAll("'", `'\\''`), pluginId),
   same: 'The Universal Market plugin already uses the URLs in config.json; nothing to change.',
   changed: (name: OptionName, from: string, to: string) => `${name}: ${from} → ${to}`,
   unchanged: (name: OptionName) => `${name} unchanged`,
@@ -98,11 +100,41 @@ export const SYNC_LINES = {
   },
 };
 
+function diffPlugin(
+  options: readonly OptionName[],
+  current: PluginConfig,
+  wanted: PluginValues,
+): { change: PluginValues; lines: string[]; skippedNoMarket: boolean } {
+  const now: Record<OptionName, string | undefined> = {
+    tilori_url: current.tilori_url ?? current.tilori_default,
+    market_url: current.market_url ?? current.market_default,
+  };
+  const change: PluginValues = {};
+  const lines: string[] = [];
+  let skippedNoMarket = false;
+  for (const name of options) {
+    const want = wanted[name];
+    if (want === undefined) {
+      if (options.length === 1 && name === 'market_url') {
+        skippedNoMarket = true;
+      } else {
+        lines.push(SYNC_LINES.noMarket);
+      }
+    } else if (matches(now[name], want)) {
+      lines.push(SYNC_LINES.unchanged(name));
+    } else {
+      change[name] = want;
+      lines.push(SYNC_LINES.changed(name, shown(now[name]), want));
+    }
+  }
+  return { change, lines, skippedNoMarket };
+}
+
 /**
- * Sets the plugin's options to config.json's URLs. Returns the lines to show
- * and an exit code: 0 done or nothing to do, 1 Claude Code or the plugin
- * couldn't be read or written, 2 this isn't the default home or config.json
- * has no usable URL.
+ * Sets each installed plugin's options to config.json's URLs. Returns the
+ * lines to show and an exit code: 0 done or nothing to do, 1 Claude Code or
+ * the plugin couldn't be read or written, 2 this isn't the default home or
+ * config.json has no usable URL.
  */
 export async function syncPlugin(config: TiloriConfig): Promise<{ code: number; lines: string[]; changed: boolean }> {
   if (isOtherHome()) return { code: 2, lines: [SYNC_LINES.otherHome(tiloriHome())], changed: false };
@@ -112,25 +144,44 @@ export async function syncPlugin(config: TiloriConfig): Promise<{ code: number; 
   } catch (cause) {
     return { code: 2, lines: [cause instanceof Error ? cause.message : String(cause)], changed: false };
   }
-  const current = await (io ?? host().pluginIO).read();
-  if (!current) return { code: 1, lines: [SYNC_LINES.unread], changed: false };
-  const now: Record<OptionName, string | undefined> = {
-    tilori_url: current.tilori_url ?? current.tilori_default,
-    market_url: current.market_url ?? current.market_default,
-  };
-  const change: PluginValues = {};
-  const lines: string[] = [];
-  for (const name of ['tilori_url', 'market_url'] as const) {
-    const want = wanted[name];
-    if (want === undefined) lines.push(SYNC_LINES.noMarket);
-    else if (matches(now[name], want)) lines.push(SYNC_LINES.unchanged(name));
-    else {
-      change[name] = want;
-      lines.push(SYNC_LINES.changed(name, shown(now[name]), want));
-    }
+  const access = io ?? host().pluginIO;
+  const targets = access.plugins ?? host().pluginIO.plugins;
+  const installed: Array<{ plugin: PluginTarget; current: PluginConfig }> = [];
+  for (const plugin of targets) {
+    const current = await access.read(plugin.id);
+    if (current) installed.push({ plugin, current });
   }
-  if (!Object.keys(change).length) return { code: 0, lines: [SYNC_LINES.same], changed: false };
-  if (await (io ?? host().pluginIO).configure(change)) return { code: 1, lines: [SYNC_LINES.byHand(change)], changed: false };
+  if (!installed.length) return { code: 1, lines: [SYNC_LINES.unread], changed: false };
+
+  const defaultId = host().pluginIO.pluginId;
+  if (installed.length === 1 && installed[0]!.plugin.id === defaultId) {
+    const { plugin, current } = installed[0]!;
+    const { change, lines } = diffPlugin(plugin.options, current, wanted);
+    if (!Object.keys(change).length) return { code: 0, lines: [SYNC_LINES.same], changed: false };
+    if (await access.configure(change, plugin.id)) return { code: 1, lines: [SYNC_LINES.byHand(change, plugin.id)], changed: false };
+    return { code: 0, lines: [...lines, SYNC_LINES.restart], changed: true };
+  }
+
+  const lines: string[] = [];
+  let changed = false;
+  let sawNoMarket = false;
+  for (const { plugin, current } of installed) {
+    const { change, lines: pLines, skippedNoMarket } = diffPlugin(plugin.options, current, wanted);
+    if (skippedNoMarket) {
+      sawNoMarket = true;
+      continue;
+    }
+    if (!Object.keys(change).length) continue;
+    if (await access.configure(change, plugin.id)) {
+      return { code: 1, lines: [SYNC_LINES.byHand(change, plugin.id)], changed: false };
+    }
+    changed = true;
+    if (plugin.id === defaultId) lines.push(...pLines);
+    else for (const line of pLines) lines.push(`${plugin.name}: ${line}`);
+  }
+  if (!changed) {
+    return { code: 0, lines: [sawNoMarket && installed.length === 1 ? SYNC_LINES.noMarket : SYNC_LINES.same], changed: false };
+  }
   return { code: 0, lines: [...lines, SYNC_LINES.restart], changed: true };
 }
 

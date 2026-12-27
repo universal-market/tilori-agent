@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { TiloriAgentClient } from './client.ts';
@@ -8,6 +8,7 @@ import {
   buildMarketUrl,
   buildMcpUrl,
   loadConfig,
+  resolveAgent,
   sameEndpoint,
   saveConfig,
   type TiloriConfig,
@@ -806,18 +807,27 @@ export interface AwaitAgentOptions extends Omit<PollClaimOptions, 'handle'> {
   product?: WatchProduct;
 }
 
+function isRegularFile(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
 function keyPresentFor(agent: string, product?: WatchProduct): boolean {
   if (product) {
     try {
       const cfg = loadConfig();
       if (cfg.products?.[product]?.key === 'separate') {
-        return existsSync(keyPath(agent, product));
+        return isRegularFile(keyPath(agent, product));
       }
     } catch {
       // Invalid config; fall through or let caller fail after.
     }
   }
-  return existsSync(keyPath(agent));
+  return isRegularFile(keyPath(agent));
 }
 
 /**
@@ -832,10 +842,10 @@ export async function awaitAgentKey(o: AwaitAgentOptions): Promise<string | null
   let saidWaiting = false;
   let agent = o.explicit ?? o.configured ?? null;
   while (!o.signal?.aborted) {
-    if (!agent && o.waitForKeyOnly) {
+    if (!agent && (o.waitForKeyOnly || o.product)) {
       try {
         const cfg = loadConfig();
-        if (cfg.default_agent) agent = validateHandle(cfg.default_agent);
+        agent = resolveAgent(cfg, undefined, o.product);
       } catch {
         // Invalid or unreadable config: keep waiting.
       }
