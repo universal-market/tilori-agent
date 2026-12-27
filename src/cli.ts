@@ -195,7 +195,9 @@ ${t.usageLaunchEntry}
       it ("watched; last wake 12 min ago (00:40 UTC), acted since; polled directly"),
       or "not watched for …" / "never watched on this machine" with what to
       do, or "blocked on a prompt since HH:MM UTC" while its session waits on
-      a permission or elicitation prompt. Reads only file times in the run
+      a permission or elicitation prompt. When per-product watchers are running,
+      each product gets its own line and an old combined watcher is no longer
+      listed. Reads only file times in the run
       directory. With no keys yet, it says to run init. The router also logs a blocked session once, after
       stall_minutes (default 10, 0 = off) with wakes arriving, and tells the
       session once when its polls have failed that long.
@@ -1533,10 +1535,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       case 'status': {
+        let config: TiloriConfig | null = null;
         let agents: TiloriConfig['agents'] = {};
         let serverLine: string | null = null;
         try {
           const cfg = loadConfig();
+          config = cfg;
           agents = cfg.agents ?? {};
           // Where a key may go (the only two URLs `headers` releases it to), so
           // a mismatched pair, such as a prod Market URL on an Internal home,
@@ -1573,6 +1577,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         };
         const hasWatchFiles = (w: WatchSignal, p: (PushStatus & { at: number }) | null) =>
           w.attempting !== null || w.watching !== null || w.woke !== null || w.rejected != null || p !== null;
+        const isWatchedNow = (w: WatchSignal) => w.watching !== null && now - w.watching < WATCHED_MS;
+        const configuredProducts = config
+          ? (['tilori', 'market'] as const).filter((p) => {
+              try {
+                return productEndpoint(config, p) !== null;
+              } catch {
+                return false;
+              }
+            })
+          : [];
         for (const handle of handles) {
           let stall: number | undefined;
           try {
@@ -1590,7 +1604,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
               p: readPushSignal(handle, undefined, product),
             }))
             .filter((x) => hasWatchFiles(x.w, x.p));
-          if (combinedHasFiles || perProduct.length === 0) {
+          const productsCovered =
+            configuredProducts.length > 0 &&
+            configuredProducts.every((p) => {
+              const entry = perProduct.find((x) => x.product === p);
+              return entry !== undefined && isWatchedNow(entry.w);
+            });
+          const skipCombined = productsCovered && !isWatchedNow(combined.w);
+          if ((combinedHasFiles || perProduct.length === 0) && !skipCombined) {
             console.log(
               statusLine(handle, prompt, combined.w, {
                 now,

@@ -1,11 +1,12 @@
 import './setup.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { signalFile, touchSignal } from '../src/activity.ts';
 import { coordinationPolicy, policyText, saveConfig, sessionIdentityLines } from '../src/config.ts';
 import { socketPath } from '../src/ipc.ts';
 import { allowedHome, defaultTiloriHome, isOtherHome, writeKey } from '../src/keys.ts';
@@ -442,6 +443,62 @@ describe('the homes allow-list (Don, 11-07)', () => {
     expect(out).toContain('  subscription mentions: refused\n');
     expect(out).toContain('  subscription direct_messages: off by config\n');
     expect(out).not.toContain('Secret');
+  });
+
+  test('status omits stale combined watcher when all configured products have live per-product watchers', () => {
+    const home = makeHome('status-split-a', { market_url: 'https://market.example.test/mcp/v1' });
+    const run = join(dir, 'status-split-a-run');
+    mkdirSync(run, { recursive: true, mode: 0o700 });
+    const threeHoursAgo = (Date.now() - 3 * 3600_000) / 1000;
+    touchSignal(run, 'watching', 'wren');
+    utimesSync(join(run, signalFile('watching', 'wren')), threeHoursAgo, threeHoursAgo);
+    touchSignal(run, 'watching', 'wren', 'tilori');
+    touchSignal(run, 'watching', 'wren', 'market');
+    const p = Bun.spawnSync(['bun', cli, 'status'], {
+      env: envWith({ TILORI_HOME: home, TILORI_SOCKET: join(run, 'router.sock') }),
+      stdin: 'ignore',
+    });
+    const out = p.stdout.toString();
+    expect(p.exitCode).toBe(0);
+    expect(out).toContain('wren (tilori): watched;');
+    expect(out).toContain('wren (market): watched;');
+    expect(out).not.toMatch(/^wren: not watched/m);
+  });
+
+  test('status prints combined and both per-product watchers when all three are live', () => {
+    const home = makeHome('status-split-b', { market_url: 'https://market.example.test/mcp/v1' });
+    const run = join(dir, 'status-split-b-run');
+    mkdirSync(run, { recursive: true, mode: 0o700 });
+    touchSignal(run, 'watching', 'wren');
+    touchSignal(run, 'watching', 'wren', 'tilori');
+    touchSignal(run, 'watching', 'wren', 'market');
+    const p = Bun.spawnSync(['bun', cli, 'status'], {
+      env: envWith({ TILORI_HOME: home, TILORI_SOCKET: join(run, 'router.sock') }),
+      stdin: 'ignore',
+    });
+    const out = p.stdout.toString();
+    expect(p.exitCode).toBe(0);
+    expect(out).toContain('wren: watched;');
+    expect(out).toContain('wren (tilori): watched;');
+    expect(out).toContain('wren (market): watched;');
+  });
+
+  test('status keeps stale combined line when a configured product has no live per-product watcher', () => {
+    const home = makeHome('status-split-c', { market_url: 'https://market.example.test/mcp/v1' });
+    const run = join(dir, 'status-split-c-run');
+    mkdirSync(run, { recursive: true, mode: 0o700 });
+    const threeHoursAgo = (Date.now() - 3 * 3600_000) / 1000;
+    touchSignal(run, 'watching', 'wren');
+    utimesSync(join(run, signalFile('watching', 'wren')), threeHoursAgo, threeHoursAgo);
+    touchSignal(run, 'watching', 'wren', 'tilori');
+    const p = Bun.spawnSync(['bun', cli, 'status'], {
+      env: envWith({ TILORI_HOME: home, TILORI_SOCKET: join(run, 'router.sock') }),
+      stdin: 'ignore',
+    });
+    const out = p.stdout.toString();
+    expect(p.exitCode).toBe(0);
+    expect(out).toMatch(/^wren: not watched for 3 h/m);
+    expect(out).toContain('wren (tilori): watched;');
   });
 
   test('--help and -h print the usage from any command and read no home (UNI-762)', () => {

@@ -98,7 +98,9 @@ Usage:
       it ("watched; last wake 12 min ago (00:40 UTC), acted since; polled directly"),
       or "not watched for …" / "never watched on this machine" with what to
       do, or "blocked on a prompt since HH:MM UTC" while its session waits on
-      a permission or elicitation prompt. Reads only file times in the run
+      a permission or elicitation prompt. When per-product watchers are running,
+      each product gets its own line and an old combined watcher is no longer
+      listed. Reads only file times in the run
       directory. With no keys yet, it says to run init. The router also logs a blocked session once, after
       stall_minutes (default 10, 0 = off) with wakes arriving, and tells the
       session once when its polls have failed that long.
