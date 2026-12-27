@@ -2,7 +2,7 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
-## Unreleased
+## 0.7.1
 
 - **Silent push stream backstop and unplanned-reconnect check (`Router`, `PushStream`, `activity`):**
   - While a push stream is `live` with no received wake frames or agent activity for 60 min (`BACKSTOP_MS`), `Router` runs one peek-only `check_notifications` check across the agent's configured products (`Tilori` / `Market`).
