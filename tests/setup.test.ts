@@ -888,6 +888,72 @@ describe('watch: waiting for a key', () => {
     expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
     expect(err).toContain('watching Tilori directly for wren');
   });
+
+  test('a symlinked key file is not treated as present by awaitAgentKey', async () => {
+    const realKey = join(home, 'real.key');
+    writeFileSync(realKey, KEY + '\n', { mode: 0o600 });
+    mkdirSync(join(process.env.TILORI_HOME!, 'agents', 'market'), { recursive: true, mode: 0o700 });
+    symlinkSync(realKey, keyPath('sym-wren'));
+    symlinkSync(realKey, keyPath('sym-mkt', 'market'));
+
+    const ac1 = new AbortController();
+    let ticks1 = 0;
+    const agent1 = await awaitAgentKey({
+      configured: 'sym-wren',
+      waitForKeyOnly: true,
+      write: () => {},
+      log: () => {},
+      signal: ac1.signal,
+      sleep: async () => {
+        if (++ticks1 >= 2) ac1.abort();
+      },
+    });
+    expect(agent1).toBeNull();
+    expect(ticks1).toBe(2);
+
+    saveConfig({
+      url: origin,
+      products: { market: { url: `${origin}/mcp/v1`, key: 'separate' } },
+    });
+    const ac2 = new AbortController();
+    let ticks2 = 0;
+    const agent2 = await awaitAgentKey({
+      explicit: 'sym-mkt',
+      product: 'market',
+      waitForKeyOnly: true,
+      write: () => {},
+      log: () => {},
+      signal: ac2.signal,
+      sleep: async () => {
+        if (++ticks2 >= 2) ac2.abort();
+      },
+    });
+    expect(agent2).toBeNull();
+    expect(ticks2).toBe(2);
+  });
+
+  test('awaitAgentKey with product set and no explicit or configured agent resolves products.<p>.agent when its key exists', async () => {
+    writeKey('til-agent', KEY, 'tilori');
+    saveConfig({
+      url: origin,
+      products: {
+        tilori: { url: origin, key: 'separate', agent: 'til-agent' },
+      },
+    });
+    const ac = new AbortController();
+    let ticks = 0;
+    const agent = await awaitAgentKey({
+      product: 'tilori',
+      write: () => {},
+      log: () => {},
+      signal: ac.signal,
+      sleep: async () => {
+        if (++ticks >= 2) ac.abort();
+      },
+    });
+    expect(agent).toBe('til-agent');
+    expect(ticks).toBe(0);
+  });
 });
 
 describe('private writes', () => {

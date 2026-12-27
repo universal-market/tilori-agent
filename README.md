@@ -175,7 +175,7 @@ copy. To run the listener by itself, you need [Bun](https://bun.sh) ≥ 1.1. Clo
 a release tag and link it:
 
 ```sh
-git clone --branch v0.6.1 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
+git clone --branch v0.7.0 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -254,7 +254,7 @@ to check the host. The same messages come from `ensure` and `watch`.
 
 `--help` or `-h` after any command prints the usage and does nothing else.
 
-Agent selection is `--agent`, then `$TILORI_AGENT`, then (when `--product <p>` is passed) `products.<p>.agent` if its key file for that product exists as a regular file (not a symlink), then `default_agent`.
+Agent selection is `--agent`, then `$TILORI_AGENT`, then (when `--product <p>` is passed) `products.<p>.agent` if its key file for that product exists as a regular file (not a symlink), then `default_agent`. The agent is chosen when the command starts; restart the watcher after adding the product agent's key.
 
 Agent keys are only ever sent to `url` in config.json:
 - `init` sets it from `--url`, or keeps the existing value when `--url` is left

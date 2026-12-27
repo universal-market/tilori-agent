@@ -11,7 +11,7 @@ import {
   readPushSignal,
   watchSignal,
 } from '../src/activity.ts';
-import type { TiloriConfig } from '../src/config.ts';
+import { saveConfig, type TiloriConfig } from '../src/config.ts';
 import { serveRouter, socketPath } from '../src/ipc.ts';
 import { writeKey } from '../src/keys.ts';
 import { Router } from '../src/router.ts';
@@ -362,6 +362,57 @@ describe('per-product watchers', () => {
       marketAc.abort();
       await Promise.all([runT, runM]);
       tiloriSrv.close();
+      marketSrv.close();
+    }
+  }, 30_000);
+
+  test('watch --notify-lines --product market picks products.market.agent when its key exists', async () => {
+    const marketSrv = startProductServer({ mcpPath: '/mcp/v1' });
+    const wrenMarketKey = 'mcp_sk_wren_market_0123456789abcdef';
+    const mktAgentKey = 'mcp_sk_mkt_agent_0123456789abcdef';
+    writeKey('wren', wrenMarketKey, 'market');
+    writeKey('mkt-agent', mktAgentKey, 'market');
+    saveConfig({
+      url: 'https://tilori.example/mcp/tilori/v1',
+      default_agent: 'wren',
+      products: {
+        market: { url: marketSrv.mcpUrl, key: 'separate', agent: 'mkt-agent' },
+      },
+    });
+    allowHome(homeDir, root);
+    const env: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      HOME: root,
+      TILORI_HOME: homeDir,
+      TILORI_SOCKET: join(root, 'run', 'router.sock'),
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
+    };
+    delete env.TILORI_AGENT;
+    const cliPath = join(import.meta.dir, '../src/cli.ts');
+    const p = Bun.spawn([process.execPath, cliPath, 'watch', '--notify-lines', '--product', 'market'], {
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const err = { text: '' };
+    void (async () => {
+      const r = (p.stderr as ReadableStream<Uint8Array>).getReader();
+      for (;;) {
+        const { value, done } = await r.read();
+        if (done) break;
+        err.text += new TextDecoder().decode(value);
+      }
+    })();
+    try {
+      await until(() => err.text.includes('watching Universal Market directly for ') && marketSrv.tickets.length >= 1, 10_000);
+      expect(err.text).toContain('watching Universal Market directly for mkt-agent');
+      expect(err.text).not.toContain('watching Universal Market directly for wren');
+      expect(marketSrv.tickets[0]!.auth).toBe(`Bearer ${mktAgentKey}`);
+      expect(err.text).not.toContain(mktAgentKey);
+      expect(err.text).not.toContain(wrenMarketKey);
+    } finally {
+      p.kill();
+      await p.exited;
       marketSrv.close();
     }
   }, 30_000);
