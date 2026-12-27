@@ -291,6 +291,27 @@ describe('syncPlugin across split plugins (universal-market, tilori, market)', (
     expect(r.lines[0]).toContain(TILORI);
     expect(r.lines[0]).not.toContain(MARKET);
   });
+
+  test('partial configure failure keeps earlier changes, returns code 1 and changed true, and includes restart line', async () => {
+    fakePlugins(
+      {
+        [TILORI_PLUGIN_ID]: { tilori_default: PROD_T },
+        [MARKET_PLUGIN_ID]: { market_default: PROD_M },
+      },
+      [MARKET_PLUGIN_ID],
+    );
+    const r = await syncPlugin(cfg());
+    expect(r).toEqual({
+      code: 1,
+      changed: true,
+      lines: [
+        `tilori: tilori_url: ${PROD_T} → ${TILORI}`,
+        SYNC_LINES.byHand({ market_url: MARKET }, MARKET_PLUGIN_ID),
+        SYNC_LINES.restart,
+      ],
+    });
+    expect(await syncPluginAfterSave(cfg())).toEqual(r.lines);
+  });
 });
 
 describe('syncPluginAfterSave (init, setup)', () => {

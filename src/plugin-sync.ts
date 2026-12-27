@@ -173,7 +173,11 @@ export async function syncPlugin(config: TiloriConfig): Promise<{ code: number; 
     }
     if (!Object.keys(change).length) continue;
     if (await access.configure(change, plugin.id)) {
-      return { code: 1, lines: [SYNC_LINES.byHand(change, plugin.id)], changed: false };
+      return {
+        code: 1,
+        lines: [...lines, SYNC_LINES.byHand(change, plugin.id), ...(changed ? [SYNC_LINES.restart] : [])],
+        changed,
+      };
     }
     changed = true;
     if (plugin.id === defaultId) lines.push(...pLines);
@@ -194,7 +198,7 @@ export async function syncPlugin(config: TiloriConfig): Promise<{ code: number; 
 export async function syncPluginAfterSave(config: TiloriConfig): Promise<string[]> {
   if (isOtherHome()) return [];
   const r = await syncPlugin(config);
+  if (r.code === 1 && r.lines[0] !== SYNC_LINES.unread) return r.lines; // a plugin is there and refused (maybe after earlier ones succeeded)
   if (r.changed) return ['The Universal Market plugin now uses these URLs:', ...r.lines];
-  if (r.code === 1 && r.lines[0] !== SYNC_LINES.unread) return r.lines; // the plugin is there but refused
   return [];
 }

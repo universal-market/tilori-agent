@@ -2,11 +2,14 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
-## Unreleased
+## 0.7.0
 
 - **Multi-plugin URL sync (`sync-plugin`, `init`, `setup`):** configures every installed plugin among `universal-market`, `tilori`, and `market` (`@tilori-claude`), passing each only its own option keys (`tilori_url` for `tilori`, `market_url` for `market`, both for `universal-market`), skipping uninstalled plugins silently, and skipping the `market` plugin when no Market URL is configured.
+- **Multi-plugin sync partial-failure reporting (`sync-plugin`, `init`, `setup`):** when configuring a later plugin fails after an earlier plugin succeeded, `syncPlugin` now returns `code: 1`, `changed: true`, and `lines` containing the applied change lines, the failing plugin's by-hand command, and the restart line (instead of discarding earlier changes).
 - **`policy [--plugin <name>]` (`TILORI_PLUGIN`):** accepts `universal-market` (default), `tilori`, or `market` (flag wins over env) to emit that plugin's tool prefixes (`mcp__plugin_tilori_tilori__`, `mcp__plugin_market_market__`) and slash commands (`/tilori:`, `/market:`). Invalid names exit non-zero on plain `policy`, while `policy --hook` warns on stderr and emits the default text with exit 0.
+- **Plugin-named rule warning (`policy --hook`):** `ruleWarning` now names the active plugin (`Tilori plugin:`, `Market plugin:`, or `Universal Market plugin:`) instead of always starting with `Universal Market plugin:`.
 - **`--product` agent resolution (`resolveAgent`, `headers`, `watch`, `init`):** commands running with `--product <p>` pick the agent in order `--agent`, `TILORI_AGENT`, `products.<p>.agent` (only when its key file for that product exists as a regular file, not a symlink), `default_agent`. `headers --product <p>` also refuses URLs belonging to the other product.
+- **Agent-chosen-at-start documentation:** usage text and README now note that the agent is chosen when the command starts, so a watcher started on `default_agent` should be restarted after adding a product agent's key.
 
 ## 0.6.1
 

@@ -154,6 +154,22 @@ describe('the warning', () => {
     expect(line).toContain('Nothing was changed in your settings.');
   });
 
+  test('names the plugin in use while keeping universal-market default unchanged', () => {
+    const def = ruleWarning(['propose_contract'])!;
+    expect(def).toMatch(/^Universal Market plugin: /);
+    expect(ruleWarning(['propose_contract'], 'universal-market')).toBe(def);
+
+    const tilori = ruleWarning(['propose_contract'], 'tilori')!;
+    expect(tilori).toMatch(/^Tilori plugin: /);
+    expect(tilori).toContain('mcp__plugin_tilori_tilori__<tool>');
+    expect(tilori).not.toContain('Universal Market plugin:');
+
+    const market = ruleWarning(['propose_contract'], 'market')!;
+    expect(market).toMatch(/^Market plugin: /);
+    expect(market).toContain('mcp__plugin_tilori_tilori__<tool>');
+    expect(market).not.toContain('Universal Market plugin:');
+  });
+
   test('policy --hook shows it to the user and the session, and only when there is a hit', async () => {
     process.env.TILORI_HOME = join(dir, 'tilori');
     allowHome(process.env.TILORI_HOME);

@@ -305,7 +305,8 @@ ${t.usageLaunchEntry}
 --help or -h after any command prints this text and does nothing else.
 Agent selection: --agent, then $TILORI_AGENT, then (with --product <p>)
 "products.<p>.agent" if its key exists as a regular file for that product,
-then "default_agent" in config.json.
+then "default_agent" in config.json. The agent is chosen when the command
+starts; restart the watcher after adding the product agent's key.
 Keys are only sent to "url" in config.json, which init sets, and through
 "headers" to "market_url" when set. Elsewhere --url
 or $TILORI_URL must match it, or the command refuses.

@@ -143,7 +143,7 @@ export function uncoveredTools(rules: PermissionRules, plugin: PluginName = 'uni
 export function ruleWarning(tools: readonly string[], plugin: PluginName = 'universal-market'): string | null {
   if (!tools.length) return null;
   const prefix = plugin === 'universal-market' ? PREFIX : 'mcp__plugin_tilori_';
-  return claudeText.ruleWarning(tools.join(', '), prefix);
+  return claudeText.ruleWarning(tools.join(', '), prefix, plugin);
 }
 
 export function checkRules(env: NodeJS.ProcessEnv, plugin: PluginName = 'universal-market'): string | null {

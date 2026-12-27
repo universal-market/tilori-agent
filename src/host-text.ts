@@ -3,7 +3,7 @@
 // single accessor below. Core code never spells a restart line, a slash
 // command (/mcp, /tilori:..., /universal-market:...) or a tool name prefix
 // itself. tests/host-text-grep.test.ts enforces that.
-import { host } from './host.ts';
+import { host, type PluginName } from './host.ts';
 
 /**
  * The host's words. Every key is required in every table, so a missing key
@@ -67,7 +67,7 @@ export interface HostText {
   connectByHand: (quotedValues: string, pluginId: string) => string;
 
   // --- Rule check (rule-check.ts) ---
-  ruleWarning: (tools: string, prefix: string) => string;
+  ruleWarning: (tools: string, prefix: string, plugin?: PluginName) => string;
 
   // --- Launcher and headers errors (cli.ts) ---
   launchFlagsError: string;

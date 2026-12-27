@@ -1020,6 +1020,7 @@ describe('policy --plugin / TILORI_PLUGIN', () => {
     expect(ctx).not.toContain('/universal-market:');
     expect(ctx).toContain('/tilori:config');
     expect(ctx).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).toMatch(/^Tilori plugin: /);
     expect(parsed.systemMessage).toContain('mcp__plugin_tilori_tilori__');
     expect(parsed.systemMessage).not.toContain('mcp__plugin_universal-market_');
   });
@@ -1035,6 +1036,7 @@ describe('policy --plugin / TILORI_PLUGIN', () => {
     expect(ctx).not.toContain('/universal-market:');
     expect(ctx).toContain('/market:config');
     expect(ctx).toContain('mcp__plugin_tilori_tilori__');
+    expect(parsed.systemMessage).toMatch(/^Market plugin: /);
     expect(parsed.systemMessage).toContain('mcp__plugin_tilori_tilori__');
     expect(parsed.systemMessage).not.toContain('mcp__plugin_universal-market_');
   });
@@ -1120,6 +1122,19 @@ describe('--product agent resolution (products.<p>.agent)', () => {
       default_agent: 'wren',
       products: {
         market: { url: URL_B, key: 'separate', agent: 'missing-key-agent' },
+      },
+    };
+    expect(resolveAgent(config, undefined, 'market')).toBe('wren');
+  });
+
+  test('products.<p>.agent with only a shared key on an off-origin product falls back to default_agent', () => {
+    writeKey('wren', SHARED_KEY);
+    writeKey('mkt-shared', SHARED_KEY);
+    const config: TiloriConfig = {
+      url: URL_A,
+      default_agent: 'wren',
+      products: {
+        market: { url: URL_B, agent: 'mkt-shared' },
       },
     };
     expect(resolveAgent(config, undefined, 'market')).toBe('wren');
