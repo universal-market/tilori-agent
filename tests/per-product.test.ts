@@ -1197,6 +1197,37 @@ describe('--product agent resolution (products.<p>.agent)', () => {
     expect(crossT.code).not.toBe(0);
     expect(crossT.stdout).toBe('');
 
+    // When the same agent holds keys for both products, only the expectedProduct guard refuses.
+    const wrenMarketKey = 'mcp_sk_wren_market_key_0123456789abcdef';
+    writeKey('wren', wrenMarketKey, 'market');
+
+    const sameControl = await runCli(['headers', '--agent', 'wren', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameControl.code).toBe(0);
+    expect(JSON.parse(sameControl.stdout)).toEqual({ Authorization: `Bearer ${TILORI_KEY}` });
+
+    const sameCrossM = await runCli(['headers', '--product', 'market', '--agent', 'wren', '--server-url', URL_A], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameCrossM.code).not.toBe(0);
+    expect(sameCrossM.stdout).toBe('');
+    expect(sameCrossM.stderr).toContain('does not match "market"');
+    expect(sameCrossM.stderr).not.toContain(TILORI_KEY);
+    expect(sameCrossM.stderr).not.toContain(wrenMarketKey);
+
+    const sameCrossT = await runCli(['headers', '--product', 'tilori', '--agent', 'wren', '--server-url', URL_B], {
+      home: root,
+      env: { TILORI_HOME: homeDir },
+    });
+    expect(sameCrossT.code).not.toBe(0);
+    expect(sameCrossT.stdout).toBe('');
+    expect(sameCrossT.stderr).toContain('does not match "tilori"');
+    expect(sameCrossT.stderr).not.toContain(TILORI_KEY);
+    expect(sameCrossT.stderr).not.toContain(wrenMarketKey);
+
     // TILORI_AGENT and --agent override products.market.agent in headers --product market.
     writeKey('override-agent', 'mcp_sk_override_market_0123456789abcdef', 'market');
     const byEnv = await runCli(['headers', '--product', 'market', '--server-url', URL_B], {
