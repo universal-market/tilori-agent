@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  activityAt,
   clock,
   promptSignal,
   readLastEventSignal,
@@ -26,6 +27,11 @@ const POSTS_LOW = 100;
 export const POLL_FLOOR_MS = 60_000;
 /** Maximum backoff between failed or rate-limited poll-only polls. */
 export const POLL_BACKOFF_MAX_MS = 10 * 60_000;
+/** How long a live push stream may go with no wake frames or activity before
+ * running one peek-only checkNotifications backstop. */
+export const BACKSTOP_MS = 60 * 60_000;
+/** How long to stay in poll-only mode after a live push stream goes silent. */
+export const FALLBACK_MS = 30 * 60_000;
 
 function notificationItemKey(item: unknown): string {
   if (typeof item === 'string' || typeof item === 'number') return String(item);
@@ -76,6 +82,21 @@ export function mergeNotifications(...responses: Array<NotificationsResponse | n
 
 function notificationSetKey(items: unknown[]): string {
   return JSON.stringify([...new Set(items.map(notificationItemKey))].sort());
+}
+
+function parseWakeSignalKey(key: string | null): WakeSignal | null {
+  if (!key) return null;
+  const m = /^(\d+):(\d+):(\d+):(\d+):(\d+)$/.exec(key);
+  if (!m) return null;
+  const retracted = Number(m[5]);
+  return {
+    type: 'wake',
+    seq: Number(m[1]),
+    action_required: Number(m[2]),
+    new: Number(m[3]),
+    informational: Number(m[4]),
+    ...(retracted ? { retracted: 1 as const } : {}),
+  };
 }
 
 export interface RouterAgentConfig {
@@ -197,6 +218,21 @@ interface AgentState {
   /** Synthetic negative sequence numbers (-1, -2, ...) for poll-only wakes;
    * server push seqs are always non-negative integers so they cannot collide. */
   pollSeq: number;
+  /** Latest server push frame (seq >= 0), kept separate from synthetic poll frames
+   * so silent-stream checks can compare poll counts against announced push counts. */
+  lastPushFrame: WakeSignal | null;
+  /** Notification item keys already delivered/held/pending from a prior check. */
+  knownPollKeys: Set<string>;
+  /** When the next live backstop check is due (0 when not live). */
+  backstopAt: number;
+  /** Timestamp of the last frame/activity/check that reset backstopAt. */
+  backstopResetAt: number;
+  /** True after an unplanned reconnect until the one post-reconnect check finishes. */
+  reconnectCheckPending: boolean;
+  /** Earliest epoch ms to run/retry the post-reconnect check (for error backoff). */
+  reconnectCheckAt: number;
+  /** End of silent-stream poll-only fallback (epoch ms, 0 when not in fallback). */
+  fallbackUntil: number;
   stats: { wakes: number; reminders: number };
   profile: { at: number; value: ProfileNotes; reading?: Promise<void> };
   blocked: { since: number; wakes: number; logged: boolean };
@@ -251,6 +287,13 @@ export class Router {
         pollFailures: 0,
         lastPollKey: null,
         pollSeq: 0,
+        lastPushFrame: parseWakeSignalKey(seedKey),
+        knownPollKeys: new Set(),
+        backstopAt: 0,
+        backstopResetAt: 0,
+        reconnectCheckPending: false,
+        reconnectCheckAt: 0,
+        fallbackUntil: 0,
         stats: { wakes: 0, reminders: 0 },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null, askOwner: null } },
         blocked: { since: 0, wakes: 0, logged: false },
@@ -347,10 +390,27 @@ export class Router {
       },
       {
         frame: (signal, id) => this.#onFrame(st, signal, id),
-        connected: (back) => {
+        connected: (back, info) => {
           if (back && !st.pushBack) st.pushBack = true;
           this.#log(`[${handle}] push stream open${back ? ' again' : ''}`);
           st.aliveAt = Date.now();
+          const now = this.#now();
+          if (info?.unplanned) {
+            // Unplanned reconnect after a drop (failed/reconnecting/down/refused):
+            // run one immediate check (preserving backoff if one is already retrying).
+            if (!st.reconnectCheckPending) {
+              st.reconnectCheckPending = true;
+              st.reconnectCheckAt = 0;
+            }
+            this.#resetBackstop(st, now);
+            this.#wake(st);
+          } else if (st.backstopAt === 0) {
+            // Initial live open or returning from poll-only/fallback: start the 60-min timer.
+            // Planned 20-min reopens leave an existing backstopAt intact so prolonged silence
+            // across planned reopens still triggers the backstop at 60 min.
+            this.#resetBackstop(st, now);
+            this.#wake(st);
+          }
           this.#signal(handle, 'watching', product);
           this.#pushStatus(handle, st.stream.status, product);
         },
@@ -374,9 +434,11 @@ export class Router {
           if (s.state === 'refused') this.#signal(handle, 'rejected', product);
           if (s.state === 'poll-only') {
             st.pushBack = false;
+            st.backstopAt = 0;
             if (prev !== 'poll-only') this.#wake(st);
           } else if (prev === 'poll-only') {
             st.lastPollKey = null;
+            st.fallbackUntil = 0;
           }
         },
         log: (m) => this.#log(`[${handle}] ${m}`),
@@ -385,6 +447,14 @@ export class Router {
   }
 
   #onFrame(st: AgentState, signal: WakeSignal, id?: string): void {
+    if (signal.seq >= 0) {
+      // Any received server wake frame (not SSE `: ping` heartbeats or synthetic
+      // poll wakes) proves the push stream is delivering frames.
+      st.lastPushFrame = signal;
+      if (st.stream.status.state === 'live') {
+        this.#resetBackstop(st);
+      }
+    }
     const key = wakeSignalKey(signal);
     if (key === st.lastSignalKey) return;
     st.lastSignalKey = key;
@@ -463,6 +533,10 @@ export class Router {
       }
 
       if (!st.held) {
+        if (st.fallbackUntil > 0 && this.#now() >= st.fallbackUntil) {
+          st.fallbackUntil = 0;
+          st.stream.resumeFromFallback();
+        }
         const due = st.cfg.reminder ? st.reminderAt - this.#now() : Infinity;
         if (due <= 0) {
           await this.#remind(st, signal);
@@ -470,14 +544,35 @@ export class Router {
         }
         if (st.stream.status.state === 'poll-only') {
           this.#pushStatus(handle, st.stream.status, st.cfg.product);
-          if (this.#now() >= st.pollAt) {
+          if (this.#now() >= st.pollAt && (st.fallbackUntil === 0 || this.#now() < st.fallbackUntil)) {
             await this.#pollNotifications(st, signal);
             if (signal.aborted) return;
             if (st.held || st.pendingRetractSeq !== null) continue;
           }
+        } else if (st.stream.status.state === 'live') {
+          this.#refreshActivityBackstop(st);
+          if (st.reconnectCheckPending && this.#now() >= st.reconnectCheckAt) {
+            await this.#checkLiveNotifications(st, signal, 'reconnect');
+            if (signal.aborted) return;
+            if (st.held || st.pendingRetractSeq !== null || st.stream.status.state !== 'live') continue;
+          } else if (st.backstopAt > 0 && this.#now() >= st.backstopAt) {
+            await this.#checkLiveNotifications(st, signal, 'backstop');
+            if (signal.aborted) return;
+            if (st.held || st.pendingRetractSeq !== null || st.stream.status.state !== 'live') continue;
+          }
         }
-        const remDue = st.cfg.reminder ? st.reminderAt - this.#now() : Infinity;
-        await sleep(Math.min(60_000, remDue), signal, st.kick.promise);
+        const now = this.#now();
+        const remDue = st.cfg.reminder ? st.reminderAt - now : Infinity;
+        let stateDue = Infinity;
+        if (st.stream.status.state === 'poll-only') {
+          stateDue = Math.min(st.pollAt - now, st.fallbackUntil > 0 ? st.fallbackUntil - now : Infinity);
+        } else if (st.stream.status.state === 'live') {
+          stateDue = Math.min(
+            st.reconnectCheckPending ? st.reconnectCheckAt - now : Infinity,
+            st.backstopAt > 0 ? st.backstopAt - now : Infinity,
+          );
+        }
+        await sleep(Math.max(0, Math.min(60_000, remDue, stateDue)), signal, st.kick.promise);
         continue;
       }
 
@@ -590,6 +685,10 @@ export class Router {
       this.#saveLastEvent(handle, sent.id, sent.key, sent.signal.seq, st.cfg.product);
       this.#signal(handle, 'woke', st.cfg.product);
       if (st.cfg.reminder?.onlyWhenIdle) st.reminderAt = this.#now() + st.cfg.reminder.everyMs;
+      // Real activity resets the live backstop timer: an accepted actionable wake means
+      // the session is actively being woken to check/handle items (mirroring onlyWhenIdle).
+      // Local reminders (#remind) do not reset it.
+      if (st.stream.status.state === 'live') this.#resetBackstop(st);
       st.stats.wakes++;
       this.#noteBlocked(st);
       this.#log(`[${handle}] woke ${injector.kind} (${sent.signal.action_required} item${sent.signal.action_required === 1 ? '' : 's'})`);
@@ -613,11 +712,70 @@ export class Router {
     }
   }
 
-  /** Polls check_notifications once on an idle tick while the agent's stream
-   * is in poll-only mode. Never called in any other PushState. */
-  async #pollNotifications(st: AgentState, signal: AbortSignal): Promise<void> {
+  #resetBackstop(st: AgentState, at = this.#now()): void {
+    st.backstopResetAt = at;
+    st.backstopAt = at + BACKSTOP_MS;
+  }
+
+  /**
+   * Uses the host plugin's existing `activity-<agent>` mtime signal (touched on
+   * every tool call, e.g. handling notifications) alongside accepted actionable
+   * wakes in `#flushLoop` (for environments without signalDir/hooks). Newer
+   * activity shifts the 60-min silent-stream backstop window forward so an
+   * actively working session is not treated as idle/silent.
+   */
+  #refreshActivityBackstop(st: AgentState): void {
+    if (this.#signalDir === undefined || st.backstopAt === 0) return;
+    const act = activityAt(st.cfg.handle, this.#signalDir);
+    const now = this.#now();
+    if (act !== null && act > st.backstopResetAt && act <= now) {
+      this.#resetBackstop(st, act);
+    }
+  }
+
+  /**
+   * Silent-stream comparison rule:
+   * Push wake frames carry IDs-free counts (`seq`, `action_required`, `retracted`),
+   * whereas `check_notifications` returns items with IDs. Returned `action_required`
+   * items are ALREADY covered (not silent) if either:
+   *   1. The latest non-retracted server wake frame's `action_required` count covers
+   *      them (`items.length <= announcedCount`), OR
+   *   2. Every returned item ID was already seen and delivered/held/pending from a
+   *      prior check (`knownPollKeys`).
+   * Only when `items.length > announcedCount && unseen.length > 0` are there items
+   * that the stream never announced.
+   */
+  #hasUnannouncedItems(st: AgentState, items: unknown[]): boolean {
+    const announcedCount =
+      st.lastPushFrame && !st.lastPushFrame.retracted ? st.lastPushFrame.action_required : 0;
+    const unseen = items.filter((item) => !st.knownPollKeys.has(notificationItemKey(item)));
+    return items.length > announcedCount && unseen.length > 0;
+  }
+
+  #emitSyntheticWake(st: AgentState, items: unknown[]): void {
+    st.knownPollKeys = new Set(items.map(notificationItemKey));
+    st.lastPushFrame = null;
+    const key = notificationSetKey(items);
+    if (key === st.lastPollKey) return;
+    st.lastPollKey = key;
+    st.pollSeq--;
+    this.#onFrame(st, {
+      type: 'wake',
+      seq: st.pollSeq,
+      action_required: items.length,
+      new: items.length,
+      informational: 0,
+    });
+  }
+
+  /** Calls check_notifications (peek: true) across the agent's configured products,
+   * reusing `pollFailures` exponential backoff when every side fails. */
+  async #fetchNotifications(
+    st: AgentState,
+    signal: AbortSignal,
+    expectedState: PushState,
+  ): Promise<{ ok: true; items: unknown[] } | { ok: false; delay: number } | null> {
     const { handle, product } = st.cfg;
-    st.pollAt = this.#now() + POLL_FLOOR_MS;
     this.#signal(handle, 'attempting', product);
     const marketClient = st.cfg.market && typeof st.cfg.market === 'object' ? st.cfg.market.client : undefined;
     const calls: Array<{ label: string; promise: Promise<any> }> = [];
@@ -633,7 +791,7 @@ export class Router {
       }
     }
     const settled = await Promise.allSettled(calls.map((c) => c.promise));
-    if (signal.aborted || st.stream.status.state !== 'poll-only') return;
+    if (signal.aborted || st.stream.status.state !== expectedState) return null;
 
     const results: Array<NotificationsResponse | null> = [];
     const failures: Array<{ label: string; cause: unknown }> = [];
@@ -655,12 +813,11 @@ export class Router {
         0,
       );
       const delay = Math.max(backoff, retryAfterMs);
-      st.pollAt = this.#now() + delay;
       if (failures.some((f) => f.cause instanceof KeyRejected)) this.#signal(handle, 'rejected', product);
       for (let i = 0; i < failures.length; i++) {
         this.#logPollError(handle, calls.length === 1 ? '' : failures[i]!.label, failures[i]!.cause, i === 0 ? delay : undefined);
       }
-      return;
+      return { ok: false, delay };
     }
 
     for (const f of failures) {
@@ -673,10 +830,64 @@ export class Router {
       st.pollFailures = 0;
       this.#signal(handle, 'watching', product);
     }
+    return { ok: true, items: mergeNotifications(...results) };
+  }
+
+  /** Runs a peek-only check while `live`, either after an unplanned reconnect
+   * or when the 60-min silent-stream backstop timer expires. */
+  async #checkLiveNotifications(
+    st: AgentState,
+    signal: AbortSignal,
+    kind: 'reconnect' | 'backstop',
+  ): Promise<void> {
+    const res = await this.#fetchNotifications(st, signal, 'live');
+    if (!res) return;
+    if (!res.ok) {
+      if (kind === 'reconnect') st.reconnectCheckAt = this.#now() + res.delay;
+      else st.backstopAt = this.#now() + res.delay;
+      return;
+    }
+    if (kind === 'reconnect') {
+      st.reconnectCheckPending = false;
+      st.reconnectCheckAt = 0;
+    }
+    this.#resetBackstop(st);
+
+    const { items } = res;
+    if (items.length === 0) {
+      st.knownPollKeys.clear();
+      st.lastPushFrame = null;
+      return;
+    }
+    if (!this.#hasUnannouncedItems(st, items)) return;
+
+    this.#emitSyntheticWake(st, items);
+    if (kind === 'backstop') {
+      this.#log(`[${st.cfg.handle}] push stream silent, falling back`);
+      const until = this.#now() + FALLBACK_MS;
+      st.fallbackUntil = until;
+      st.pollAt = this.#now() + POLL_FLOOR_MS;
+      st.backstopAt = 0;
+      st.stream.enterFallback(until);
+    }
+  }
+
+  /** Polls check_notifications once on an idle tick while the agent's stream
+   * is in poll-only mode. Never called in any other PushState. */
+  async #pollNotifications(st: AgentState, signal: AbortSignal): Promise<void> {
+    st.pollAt = this.#now() + POLL_FLOOR_MS;
+    const res = await this.#fetchNotifications(st, signal, 'poll-only');
+    if (!res) return;
+    if (!res.ok) {
+      st.pollAt = this.#now() + res.delay;
+      return;
+    }
     st.pollAt = this.#now() + POLL_FLOOR_MS;
 
-    const items = mergeNotifications(...results);
+    const { items } = res;
     if (items.length === 0) {
+      st.knownPollKeys.clear();
+      st.lastPushFrame = null;
       if (st.lastPollKey !== null) {
         st.lastPollKey = null;
         this.#onFrame(st, {
@@ -691,17 +902,7 @@ export class Router {
       return;
     }
 
-    const key = notificationSetKey(items);
-    if (key === st.lastPollKey) return;
-    st.lastPollKey = key;
-    st.pollSeq--;
-    this.#onFrame(st, {
-      type: 'wake',
-      seq: st.pollSeq,
-      action_required: items.length,
-      new: items.length,
-      informational: 0,
-    });
+    this.#emitSyntheticWake(st, items);
   }
 
   async #deliverWithSlowLog(handle: string, injector: Injector, wake: Wake): Promise<DeliverResult> {

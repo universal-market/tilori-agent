@@ -73,6 +73,7 @@ function recorder() {
   const r = {
     frames: [] as Array<{ signal: WakeSignal; id?: string }>,
     connected: [] as boolean[],
+    unplanned: [] as boolean[],
     stable: 0,
     down: [] as number[],
     alive: 0,
@@ -81,7 +82,10 @@ function recorder() {
   };
   const hooks: PushHooks = {
     frame: (signal, id) => r.frames.push({ signal, id }),
-    connected: (back) => r.connected.push(back),
+    connected: (back, info) => {
+      r.connected.push(back);
+      r.unplanned.push(Boolean(info?.unplanned));
+    },
     stable: () => void r.stable++,
     down: (since) => r.down.push(since),
     alive: () => void r.alive++,
@@ -847,6 +851,13 @@ describe('push settings and status', () => {
     expect(pushChip({ state: 'poll-only', since: now, next: now + POLL_ONLY_REPROBE_MS, at: now }, now)).toBe(
       'polling · no push on this server',
     );
+    writePushSignal(dir, 'wren', { state: 'poll-only', since: now, next: now + 30 * 60_000, reason: 'silent' });
+    const silentSig = readPushSignal('wren', dir)!;
+    expect(silentSig.reason).toBe('silent');
+    expect(pushChip(silentSig, now)).toBe('push silent; polling');
+    writePushSignal(dir, 'wren', { state: 'live', since: now });
+    expect(readPushSignal('wren', dir)?.reason).toBeUndefined();
+    expect(pushChip(readPushSignal('wren', dir), now)).toBe('push live');
   });
 
   test('status says push is down instead of "not watched", and shows poll-only when watching', () => {
@@ -865,6 +876,70 @@ describe('push settings and status', () => {
       { now, push: { state: 'poll-only', since: now - 60_000, next: now + 3_540_000, at: now - 5_000 } },
     );
     expect(pollOnly).toBe('wren: watched; no wakes yet; polling · no push on this server');
+    const silentPoll = statusLine(
+      'wren',
+      signal,
+      { ...watch, watching: now - 5_000 },
+      { now, push: { state: 'poll-only', since: now - 60_000, next: now + 1_740_000, reason: 'silent', at: now - 5_000 } },
+    );
+    expect(silentPoll).toBe('wren: watched; no wakes yet; push silent; polling');
     expect(statusLine('wren', signal, { ...watch, watching: now - 5_000 }, { now })).toBe('wren: watched; no wakes yet; polled by the router');
+  });
+
+  test('connected hook distinguishes planned reconnects from unplanned drops while keeping back semantics', async () => {
+    const t = fakeTime();
+    const b1 = sseBody();
+    const b2 = sseBody();
+    const b3 = sseBody();
+    const b4 = sseBody();
+    const { f } = fakeFetch({ opens: [stream(b1), stream(b2), stream(b3), stream(b4)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const ps = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: t.sleep, random: () => 0.5 }, hooks);
+    const done = ps.run(ac.signal);
+
+    // 1. Initial open: unplanned = false, back = false.
+    await until(() => r.connected.length === 1);
+    // 2. Planned reopen after PLANNED_MS: unplanned = false, back = false.
+    t.advance(PLANNED_MS + 1_000);
+    b1.end();
+    await until(() => r.connected.length === 2);
+    // 3. Unplanned early close (< MIN_LIVED_MS) -> brief reconnecting (< DOWN_AFTER_MS): unplanned = true, back = false.
+    t.advance(10_000);
+    b2.end();
+    await until(() => r.connected.length === 3);
+    // 4. Another planned reopen after PLANNED_MS: unplanned = false, back = false.
+    t.advance(PLANNED_MS + 1_000);
+    b3.end();
+    await until(() => r.connected.length === 4);
+
+    ac.abort();
+    await done;
+    expect(r.connected).toEqual([false, false, false, false]);
+    expect(r.unplanned).toEqual([false, false, true, false]);
+  });
+
+  test('enterFallback closes live stream into silent poll-only without down hook and reconnects with unplanned=false', async () => {
+    const t = fakeTime();
+    const b1 = sseBody();
+    const b2 = sseBody();
+    const { f } = fakeFetch({ opens: [stream(b1), stream(b2)] });
+    const { r, hooks } = recorder();
+    const ac = new AbortController();
+    const ps = new PushStream({ endpoint: ENDPOINT, apiKey: KEY, fetch: f, now: t.now, sleep: t.sleep }, hooks);
+    const done = ps.run(ac.signal);
+
+    await until(() => r.connected.length === 1);
+    const untilMs = t.now() + 30 * 60_000;
+    ps.enterFallback(untilMs);
+    await until(() => r.connected.length === 2);
+
+    ac.abort();
+    await done;
+    expect(r.down).toHaveLength(0);
+    expect(r.unplanned).toEqual([false, false]);
+    expect(r.statuses.some((s) => s.state === 'poll-only' && s.reason === 'silent' && s.next === untilMs)).toBe(true);
+    expect(r.statuses.at(-1)).toMatchObject({ state: 'live' });
+    expect(r.statuses.at(-1)?.reason).toBeUndefined();
   });
 });

@@ -2,6 +2,13 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## Unreleased
+
+- **Silent push stream backstop and unplanned-reconnect check (`Router`, `PushStream`, `activity`):**
+  - While a push stream is `live` with no received wake frames or agent activity for 60 min (`BACKSTOP_MS`), `Router` runs one peek-only `check_notifications` check across the agent's configured products (`Tilori` / `Market`).
+  - Only `action_required` items not covered by the last non-retracted wake frame count or already delivered/held/pending checks trigger silent fallback: wakes the agent once, logs `push stream silent, falling back`, shows `push silent; polling` in `status`, and puts that agent into `poll-only` at `POLL_FLOOR_MS` cadence for 30 min (`FALLBACK_MS`) before reconnecting push and clearing the reason.
+  - Runs one peek-only `check_notifications` check right after an unplanned reconnect (following a failed, reconnecting, down, or refused stream) without entering silent fallback, while skipping checks on planned 20-min (`PLANNED_MS`) reopens; check errors reuse the existing `pollFailures` exponential backoff.
+
 ## 0.7.0
 
 - **Multi-plugin URL sync (`sync-plugin`, `init`, `setup`):** configures every installed plugin among `universal-market`, `tilori`, and `market` (`@tilori-claude`), passing each only its own option keys (`tilori_url` for `tilori`, `market_url` for `market`, both for `universal-market`), skipping uninstalled plugins silently, and skipping the `market` plugin when no Market URL is configured.
