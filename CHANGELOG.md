@@ -2,6 +2,10 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.6.1
+
+- **`status` no longer reports a replaced watcher as "not watched":** once every product with a configured endpoint has a live per-product watcher, an inactive combined watcher line is no longer printed. A live combined watcher, or a product without a live watcher, is still reported.
+
 ## 0.6.0
 
 - **Per-product server, key, agent, and trust (`products` block, `credentialFor`, `init --product`):**
