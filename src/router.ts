@@ -231,6 +231,8 @@ interface AgentState {
   reconnectCheckPending: boolean;
   /** Earliest epoch ms to run/retry the post-reconnect check (for error backoff). */
   reconnectCheckAt: number;
+  /** Timestamp when the last check_notifications call (any kind) finished. */
+  lastCheckAt: number;
   /** End of silent-stream poll-only fallback (epoch ms, 0 when not in fallback). */
   fallbackUntil: number;
   stats: { wakes: number; reminders: number };
@@ -293,6 +295,7 @@ export class Router {
         backstopResetAt: 0,
         reconnectCheckPending: false,
         reconnectCheckAt: 0,
+        lastCheckAt: -Infinity,
         fallbackUntil: 0,
         stats: { wakes: 0, reminders: 0 },
         profile: { at: -Infinity, value: { postsLeft: null, toolsHash: null, askOwner: null } },
@@ -397,8 +400,9 @@ export class Router {
           const now = this.#now();
           if (info?.unplanned) {
             // Unplanned reconnect after a drop (failed/reconnecting/down/refused):
-            // run one immediate check (preserving backoff if one is already retrying).
-            if (!st.reconnectCheckPending) {
+            // run one immediate check (preserving backoff if one is already retrying),
+            // unless any check_notifications finished less than POLL_FLOOR_MS ago.
+            if (!st.reconnectCheckPending && now - st.lastCheckAt >= POLL_FLOOR_MS) {
               st.reconnectCheckPending = true;
               st.reconnectCheckAt = 0;
             }
@@ -744,6 +748,17 @@ export class Router {
    *      prior check (`knownPollKeys`).
    * Only when `items.length > announcedCount && unseen.length > 0` are there items
    * that the stream never announced.
+   *
+   * Cross-repo assumption (universal_market `backend/convex/wakes.ts`):
+   * A wake frame's `action_required` is `digest.keys.length` from
+   * `collectCombinedWakeDigest` — owed action-required item keys, ids only, capped
+   * at 50 — and `check_notifications` is called with `limit: 50, peek: true`; so
+   * the two counts match for the same lanes up to the 50 cap, and beyond 50 the
+   * comparison is conservative.
+   *
+   * Known limit: if a stream goes silent right after announcing N items and the
+   * agent then reads them, up to N later items are covered by the stale count
+   * until more arrive.
    */
   #hasUnannouncedItems(st: AgentState, items: unknown[]): boolean {
     const announcedCount =
@@ -791,7 +806,9 @@ export class Router {
       }
     }
     const settled = await Promise.allSettled(calls.map((c) => c.promise));
-    if (signal.aborted || st.stream.status.state !== expectedState) return null;
+    if (signal.aborted) return null;
+    st.lastCheckAt = this.#now();
+    if (st.stream.status.state !== expectedState) return null;
 
     const results: Array<NotificationsResponse | null> = [];
     const failures: Array<{ label: string; cause: unknown }> = [];
@@ -840,6 +857,11 @@ export class Router {
     signal: AbortSignal,
     kind: 'reconnect' | 'backstop',
   ): Promise<void> {
+    if (kind === 'reconnect' && this.#now() - st.lastCheckAt < POLL_FLOOR_MS) {
+      st.reconnectCheckPending = false;
+      st.reconnectCheckAt = 0;
+      return;
+    }
     const res = await this.#fetchNotifications(st, signal, 'live');
     if (!res) return;
     if (!res.ok) {

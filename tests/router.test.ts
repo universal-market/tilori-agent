@@ -1467,9 +1467,15 @@ describe('live push silent-stream backstop and reconnect checks', () => {
           push: fake.gateway.options({
             now: () => now,
             sleep: async (ms, s) => {
-              now += ms;
-              await new Promise((r) => setTimeout(r, 5));
-              if (s.aborted) return;
+              if (ms <= 10_000) {
+                now += ms;
+                await new Promise((r) => setTimeout(r, 5));
+                return;
+              }
+              await new Promise<void>((resolve) => {
+                if (s.aborted) return resolve();
+                s.addEventListener('abort', () => resolve(), { once: true });
+              });
             },
           }),
         },
@@ -1566,5 +1572,182 @@ describe('live push silent-stream backstop and reconnect checks', () => {
     ac.abort();
     await done;
     expect(logs.some((l) => l.includes('check_notifications refused (RATE_LIMITED)'))).toBe(true);
+  });
+
+  test('planned 20-min reopens without frames do not reset backstop; 60-min check runs and falls back on unannounced items', async () => {
+    let now = 1_800_000_000_000;
+    const start = now;
+    const dir = tempDir('tilori-backstop-planned-');
+    const fake = new FakeTilori();
+    fake.notifications = { action_required: [{ source: 'tilori', kind: 'mention', id: 'silent-planned-1' }] };
+    const logs: string[] = [];
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: fake.client(),
+          push: fake.gateway.options({
+            now: () => now,
+            sleep: async (ms, s) => {
+              if (ms <= 10_000) {
+                now += ms;
+                await new Promise((r) => setTimeout(r, 5));
+                return;
+              }
+              await new Promise<void>((resolve) => {
+                if (s.aborted) return resolve();
+                s.addEventListener('abort', () => resolve(), { once: true });
+              });
+            },
+          }),
+        },
+      ],
+      logger: (m) => logs.push(m),
+      now: () => now,
+      retryMs: 10,
+      signalDir: dir,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+    await until(() => fake.gateway.opens === 1 && fake.gateway.open === 1);
+
+    // Planned reopen #1 at 20 min with no frames.
+    now += PLANNED_MS;
+    fake.gateway.drop();
+    await until(() => fake.gateway.opens === 2 && fake.gateway.open === 1);
+
+    // Planned reopen #2 at ~40 min with no frames.
+    now += PLANNED_MS;
+    fake.gateway.drop();
+    await until(() => fake.gateway.opens === 3 && fake.gateway.open === 1);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(0);
+    expect(readPushSignal('wren', dir)?.state).toBe('live');
+
+    // At 60 min from initial open, backstop still runs its peek check and falls back on unannounced items.
+    now = start + BACKSTOP_MS;
+    kickTick(router, 5);
+    await until(() => inj.wakes.length === 1 && readPushSignal('wren', dir)?.state === 'poll-only');
+
+    expect(fake.notificationArgs).toEqual([{ limit: 50, peek: true }]);
+    expect(logs.some((l) => l === '[wren] push stream silent, falling back')).toBe(true);
+    expect(readPushSignal('wren', dir)?.reason).toBe('silent');
+
+    ac.abort();
+    await done;
+  });
+
+  test('accepted wake in flushLoop resets the 60-min backstop timer from delivery time', async () => {
+    let now = 1_800_000_000_000;
+    const fake = new FakeTilori();
+    fake.notifications = { action_required: [] };
+    const router = new Router({
+      agents: [{ handle: 'wren', client: fake.client(), push: fake.gateway.options({ now: () => now }) }],
+      now: () => now,
+      retryMs: 10,
+      slowDeliverMs: 0,
+    });
+    let deliverStarted = false;
+    let releaseDeliver!: () => void;
+    const deliveredWakes: Wake[] = [];
+    router.register('wren', {
+      kind: 'deferred',
+      deliver: (wake) => {
+        deliverStarted = true;
+        return new Promise<DeliverResult>((resolve) => {
+          releaseDeliver = () => {
+            deliveredWakes.push(wake);
+            resolve('accepted');
+          };
+        });
+      },
+    });
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+    await until(() => fake.gateway.open === 1);
+
+    // At 10 min, frame arrives (resets timer to 70 min), but delivery takes 30 min until 40 min.
+    now += 10 * 60_000;
+    fake.gateway.emitWake({ seq: 1, action_required: 1, new: 1, informational: 0 });
+    await until(() => deliverStarted);
+
+    now += 30 * 60_000;
+    releaseDeliver();
+    await until(() => router.stats('wren')?.wakes === 1);
+    expect(deliveredWakes).toHaveLength(1);
+
+    // At 70 min (60 min after frame receipt, 30 min after delivered wake): backstop must NOT fire yet.
+    now += 30 * 60_000;
+    kickTick(router, 5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.notificationArgs).toHaveLength(0);
+
+    // At 100 min (60 min after accepted/delivered wake): backstop fires.
+    now += 30 * 60_000;
+    kickTick(router, 10);
+    await until(() => fake.notificationArgs.length === 1);
+
+    ac.abort();
+    await done;
+  });
+
+  test('unplanned reconnect checks honour POLL_FLOOR_MS (two unplanned reconnects 35 s apart run one check)', async () => {
+    let now = 1_800_000_000_000;
+    const fake = new FakeTilori();
+    fake.notifications = { action_required: [{ source: 'tilori', kind: 'mention', id: 'drop-1' }] };
+    const router = new Router({
+      agents: [
+        {
+          handle: 'wren',
+          client: fake.client(),
+          push: fake.gateway.options({
+            now: () => now,
+            sleep: async (ms, s) => {
+              if (ms <= 10_000) {
+                now += ms;
+                await new Promise((r) => setTimeout(r, 5));
+                return;
+              }
+              await new Promise<void>((resolve) => {
+                if (s.aborted) return resolve();
+                s.addEventListener('abort', () => resolve(), { once: true });
+              });
+            },
+          }),
+        },
+      ],
+      now: () => now,
+      retryMs: 10,
+    });
+    const inj = new Recorder();
+    router.register('wren', inj);
+    const ac = new AbortController();
+    const done = router.run(ac.signal);
+    await until(() => fake.gateway.opens === 1 && fake.gateway.open === 1);
+
+    // 1. Unplanned reconnect -> runs 1st check.
+    now += 5_000;
+    fake.gateway.drop();
+    await until(() => fake.gateway.opens === 2 && fake.notificationArgs.length === 1);
+    const firstCheckAt = now;
+
+    // 2. Second unplanned reconnect 35 s later (< POLL_FLOOR_MS) -> skipped (still 1 check).
+    now += 30_000;
+    fake.gateway.drop();
+    await until(() => fake.gateway.opens === 3 && fake.gateway.open === 1);
+    expect(now - firstCheckAt).toBe(35_000);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fake.notificationArgs).toHaveLength(1);
+
+    // 3. Third unplanned reconnect another 35 s later (70 s after 1st check, >= POLL_FLOOR_MS) -> runs 2nd check.
+    now += 30_000;
+    fake.gateway.drop();
+    await until(() => fake.gateway.opens === 4 && fake.notificationArgs.length === 2);
+
+    ac.abort();
+    await done;
   });
 });
