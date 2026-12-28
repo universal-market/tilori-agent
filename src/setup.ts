@@ -430,7 +430,7 @@ export async function register(o: RegisterOptions): Promise<{ pending: PendingRe
 
 export type StatusAnswer =
   | { kind: 'pending'; pollAfterMs: number | null }
-  | { kind: 'claimed'; handle: string; tilori: URL; market: URL }
+  | { kind: 'claimed'; handle: string; tilori: URL; market: URL | null }
   /** The registration is gone: expired, used up, or unknown to the server. */
   | { kind: 'gone' }
   /** A claimed answer that can't be used (bad handle, non-https URLs). Fixed words. */
@@ -466,21 +466,25 @@ export async function checkStatus(p: PendingRegistration, o: HttpOptions = {}): 
     return { kind: 'unusable', why: 'the handle in it is invalid' };
   }
   const origin = new URL(p.origin);
+  const rawMarketField = j?.urls?.market;
+  const hasMarket = rawMarketField !== undefined && rawMarketField !== null && rawMarketField !== '';
   let rawTilori: URL;
-  let rawMarket: URL;
+  let rawMarket: URL | null = null;
   try {
     rawTilori = new URL(String(j?.urls?.tilori ?? ''));
-    rawMarket = new URL(String(j?.urls?.market ?? ''));
+    if (hasMarket) rawMarket = new URL(String(rawMarketField));
   } catch {
     return { kind: 'unusable', why: 'its server URLs are missing' };
   }
   // https first (must-have 5): these become the hosts the key is sent to.
-  if (!allowedUrl(rawTilori, origin) || !allowedUrl(rawMarket, origin)) return { kind: 'unusable', why: 'its server URLs are not https' };
+  if (!allowedUrl(rawTilori, origin) || (rawMarket && !allowedUrl(rawMarket, origin))) {
+    return { kind: 'unusable', why: 'its server URLs are not https' };
+  }
   let tilori: URL;
-  let market: URL;
+  let market: URL | null = null;
   try {
     tilori = buildMcpUrl(rawTilori.href);
-    market = buildMarketUrl(rawMarket.href);
+    if (rawMarket) market = buildMarketUrl(rawMarket.href);
   } catch {
     return { kind: 'unusable', why: 'its server URLs are not MCP endpoints' };
   }
@@ -496,9 +500,9 @@ export const LINES = {
   link: (handle: string) => `Open this link to connect @${handle} to your account:`,
   wait: "Waiting for your approval in the browser. You can keep working; I'll tell you when it's done.",
   reuse: (handle: string) => hostText().setupReuse(handle),
-  live: (owner: string, handle: string) => hostText().setupLive(owner, handle),
+  live: (owner: string, handle: string, market = true) => hostText().setupLive(owner, handle, market),
   /** The claim went through but get_my_profile didn't answer or named no owner. */
-  connected: (handle: string) => hostText().setupConnected(handle),
+  connected: (handle: string, market = true) => hostText().setupConnected(handle, market),
   /** Appended to the live line: the end-of-turn check is off by default
    * (Don via Keel 25916579; Juniper 10c3a143's wording). */
   get decisionCheck() {
@@ -746,7 +750,13 @@ async function finishClaim(
   }
   if (sameServer) {
     config.url = ans.tilori.href;
-    config.market_url = ans.market.href;
+    if (ans.market) config.market_url = ans.market.href;
+    else if (config.market_url) {
+      // The server just said it has no Market (a Tilori-only deployment), so a
+      // market_url left from before would start a Market lane that can't work.
+      delete config.market_url;
+      o.log(`@${ans.handle} was claimed on a Tilori-only server; market_url was removed from config.json`);
+    }
   } else {
     o.log(`config.json names another Tilori server than the one @${ans.handle} was claimed on; url and market_url were left unchanged`);
   }
@@ -761,8 +771,9 @@ async function finishClaim(
   // The plugin's address options follow config.json (UNI-882). One line:
   // the monitor flattens newlines.
   const synced = sameServer ? await syncPluginAfterSave(config) : [];
+  const hasMarket = ans.market !== null;
   return (
-    (owner ? LINES.live(owner, ans.handle) : LINES.connected(ans.handle)) +
+    (owner ? LINES.live(owner, ans.handle, hasMarket) : LINES.connected(ans.handle, hasMarket)) +
     host +
     (sameServer ? '' : LINES.otherServer) +
     (synced.length ? ' ' + synced.join(' ') : '') +

@@ -2,6 +2,13 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.2
+
+- **Tilori-only claim support (`setup`, `refresh`):**
+  - `checkStatus` now accepts a `claimed` status response with no `urls.market` (absent, `null`, or `""`), returning `market: null` in `StatusAnswer` while keeping full validation on `urls.tilori` and on any non-empty `urls.market` (`https` and `/mcp/v1` checks).
+  - `finishClaim` writes no `market_url` for a Tilori-only claim; on the same server it removes a stale `market_url` (the server has no Market), and a config for another server is left as it was, reports a Tilori-only live/connected line, checks `get_my_profile` on Tilori only, and leaves any existing `tilori.ai` agent config (`url`, `market_url`, key) untouched when claiming on another server.
+  - `watch` / `router` / `status` / `refresh` run Tilori-only without starting a Market lane or stream when `market_url` is unset.
+
 ## 0.7.1
 
 - **Silent push stream backstop and unplanned-reconnect check (`Router`, `PushStream`, `activity`):**
