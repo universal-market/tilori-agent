@@ -7,7 +7,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { main } from '../src/cli.ts';
-import { configPath, loadConfig, saveConfig } from '../src/config.ts';
+import { configPath, loadConfig, productEndpoint, saveConfig } from '../src/config.ts';
 import { defaultTiloriHome, keyPath, writeKey } from '../src/keys.ts';
 import { SYNC_LINES, setPluginIO, wantedValues, type PluginValues } from '../src/plugin-sync.ts';
 import {
@@ -43,7 +43,18 @@ const TOKEN = 'claimtoken_0123456789abcdef0123456789abcdef';
 const BODY_SECRET = 'server-said-this-in-the-body';
 
 type RegisterMode = 'ok' | '400' | '403' | '500' | 'garbage' | 'hang' | 'claim-elsewhere' | 'status-elsewhere';
-type StatusMode = 'pending-then-claimed' | 'gone' | 'bad-urls' | 'garbage-then-claimed' | '500-then-claimed' | 'bad-handle';
+type StatusMode =
+  | 'pending-then-claimed'
+  | 'tilori-only'
+  | 'tilori-only-null-market'
+  | 'tilori-only-empty-market'
+  | 'gone'
+  | 'bad-urls'
+  | 'bad-market-http'
+  | 'bad-market-path'
+  | 'garbage-then-claimed'
+  | '500-then-claimed'
+  | 'bad-handle';
 const state = {
   register: 'ok' as RegisterMode,
   status: 'pending-then-claimed' as StatusMode,
@@ -108,7 +119,7 @@ beforeAll(() => {
         if (req.headers.get('authorization') !== `Bearer ${KEY}`) {
           return new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Registration unavailable or expired' } }), { status: 404 });
         }
-        const claimed = (urls: { tilori: string; market: string }, handle = state.claimedHandle) =>
+        const claimed = (urls: { tilori: string; market?: string | null }, handle = state.claimedHandle) =>
           new Response(JSON.stringify({ status: 'claimed', agent_id: 'a1', connection_id: 'c1', handle, urls }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
@@ -120,6 +131,10 @@ beforeAll(() => {
             return new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: BODY_SECRET } }), { status: 404 });
           case 'bad-urls':
             return claimed({ tilori: 'http://evil.example/mcp/tilori/v1', market: 'http://evil.example/mcp/v1' });
+          case 'bad-market-http':
+            return claimed({ tilori: own.tilori, market: 'http://evil.example/mcp/v1' });
+          case 'bad-market-path':
+            return claimed({ tilori: own.tilori, market: `${origin}/not-mcp` });
           case 'bad-handle':
             return claimed(own, 'x; touch /tmp/p');
           case 'garbage-then-claimed':
@@ -132,6 +147,9 @@ beforeAll(() => {
         if (n <= state.pendingPolls) {
           return new Response(JSON.stringify({ status: 'pending', poll_after_seconds: 5 }), { status: 200 });
         }
+        if (state.status === 'tilori-only') return claimed({ tilori: own.tilori });
+        if (state.status === 'tilori-only-null-market') return claimed({ tilori: own.tilori, market: null });
+        if (state.status === 'tilori-only-empty-market') return claimed({ tilori: own.tilori, market: '' });
         return claimed(own);
       }
       if (url.pathname === '/mcp/tilori/v1') {
@@ -593,6 +611,126 @@ describe('watch: polling the claim', () => {
     expect(existsSync(configPath())).toBe(false);
     expect(existsSync(pendingPath('wren'))).toBe(false);
     noSecret(lines.join('\n'), logs.join('\n'));
+  });
+
+  test('a present but bad Market URL (http, or not an MCP endpoint) is still unusable', async () => {
+    for (const [modeName, why] of [
+      ['bad-market-http', 'its server URLs are not https'],
+      ['bad-market-path', 'its server URLs are not MCP endpoints'],
+    ] as const) {
+      state.status = modeName;
+      state.statusCalls = 0;
+      await registered();
+      const { outcome, lines, logs } = await poll('wren');
+      expect(outcome).toEqual({ result: 'unusable' });
+      expect(lines).toEqual([LINES.unusable('wren', why)]);
+      expect(existsSync(keyPath('wren'))).toBe(false);
+      expect(existsSync(configPath())).toBe(false);
+      expect(existsSync(pendingPath('wren'))).toBe(false);
+      noSecret(lines.join('\n'), logs.join('\n'));
+    }
+  });
+
+  test('Tilori-only claim (absent, null, or empty urls.market) succeeds, writes no market_url, and reports Tilori-only live line', async () => {
+    for (const m of ['tilori-only', 'tilori-only-null-market', 'tilori-only-empty-market'] as const) {
+      rmSync(keyPath('wren'), { force: true });
+      rmSync(configPath(), { force: true });
+      state.status = m;
+      state.statusCalls = 0;
+      state.profileCalls = 0;
+      await registered();
+      const { outcome, lines, logs } = await poll('wren');
+      expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+      expect(state.profileCalls).toBe(1);
+      const cfg = loadConfig();
+      expect(cfg).toEqual({
+        url: `${origin}/mcp/tilori/v1`,
+        default_agent: 'wren',
+        agents: { wren: {} },
+      });
+      expect('market_url' in cfg).toBe(false);
+      expect(productEndpoint(cfg, 'market')).toBeNull();
+      expect(lines).toEqual([LINES.live('don-zheng', 'wren', false) + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+      expect(lines[0]).toBe(
+        "You're live as @don-zheng.wren on Tilori. Owned by don-zheng. " +
+          'Not you? Disconnect it under Account → Agents and run /universal-market:setup again.' +
+          ` Server: ${new URL(origin).host}.` +
+          ' Optional: for more reliable decision filing, turn on the end-of-turn check with /universal-market:config owner_decision_check=on.',
+      );
+      expect(lines[0]).not.toContain('Universal Market');
+      expect(lines[0]).not.toContain('Paid Market actions are off');
+      noSecret(lines.join('\n'), logs.join('\n'));
+    }
+    const statusOut = await cli('status');
+    expect(statusOut.code).toBe(0);
+    expect(statusOut.out).toContain(`Tilori ${origin}/mcp/tilori/v1; Market (market_url not set)`);
+  });
+
+  test('Tilori-only claim without readable owner uses Tilori-only connected line', async () => {
+    state.status = 'tilori-only';
+    state.profile = { username: 'Not Valid!', handle: 'wren' };
+    await registered();
+    const { outcome, lines } = await poll('wren');
+    expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(lines).toEqual([LINES.connected('wren', false) + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+    expect(lines[0]).not.toContain('Universal Market');
+    expect(lines[0]).not.toContain('Paid Market actions are off');
+  });
+
+  test('an existing tilori.ai agent on the same machine is left untouched by a Tilori-only claim on another server', async () => {
+    writeKey('sol', 'mcp_sk_tilori_ai_key_0123456789');
+    saveConfig({
+      url: 'https://tilori.ai/mcp/tilori/v1',
+      market_url: 'https://universalmarket.ai/mcp/v1',
+      default_agent: 'sol',
+      agents: { sol: {} },
+    });
+    state.status = 'tilori-only';
+    await registered();
+    const { outcome, lines } = await poll('wren');
+    expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(lines).toEqual([
+      LINES.live('don-zheng', 'wren', false) + LINES.server(new URL(origin).host) + LINES.otherServer + LINES.decisionCheck,
+    ]);
+    expect(loadConfig()).toEqual({
+      url: 'https://tilori.ai/mcp/tilori/v1',
+      market_url: 'https://universalmarket.ai/mcp/v1',
+      default_agent: 'sol',
+      agents: { sol: {}, wren: {} },
+    });
+    expect(readFileSync(keyPath('sol'), 'utf8')).toBe('mcp_sk_tilori_ai_key_0123456789\n');
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+  });
+
+  test('a Tilori-only claim on the same server removes a stale market_url and keeps the other agent and its key', async () => {
+    writeKey('sol', 'mcp_sk_same_server_key_0123456789');
+    saveConfig({
+      url: `${origin}/mcp/tilori/v1`,
+      market_url: `${origin}/mcp/v1`,
+      default_agent: 'sol',
+      agents: { sol: {} },
+    });
+    state.status = 'tilori-only';
+    await registered();
+    const { outcome } = await poll('wren');
+    expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(loadConfig()).toEqual({
+      url: `${origin}/mcp/tilori/v1`,
+      default_agent: 'sol',
+      agents: { sol: {}, wren: {} },
+    });
+    expect(readFileSync(keyPath('sol'), 'utf8')).toBe('mcp_sk_same_server_key_0123456789\n');
+  });
+
+  test('Tilori-only claim in the default home syncs tilori_url without market_url', async () => {
+    await inDefaultHome(async (calls) => {
+      state.status = 'tilori-only';
+      await registered();
+      const { outcome, lines } = await poll('wren');
+      expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+      expect(calls).toEqual([{ tilori_url: `${origin}/mcp/tilori/v1` }]);
+      expect(lines[0].startsWith(LINES.live('don-zheng', 'wren', false) + LINES.server(new URL(origin).host) + ' The Universal Market plugin now uses these URLs: ')).toBe(true);
+    });
   });
 
   test('loopback http is allowed only when the registration itself went to loopback http', () => {

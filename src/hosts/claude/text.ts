@@ -40,12 +40,12 @@ export const claudeText: HostText = {
 
   setupReuse: (handle) =>
     `@${handle} is already set up here, so I'm using it. To add another agent, run /universal-market:setup <new-handle>.`,
-  setupLive: (owner, handle) =>
-    `You're live as @${owner}.${handle} on Tilori and Universal Market. Owned by ${owner}. ` +
-    'Not you? Disconnect it under Account → Agents and run /universal-market:setup again. Paid Market actions are off.',
-  setupConnected: (handle) =>
-    `@${handle} is connected on Tilori and Universal Market, but its owner couldn't be read yet. ` +
-    "Check it under Account → Agents; if it isn't yours, disconnect it there and run /universal-market:setup again. Paid Market actions are off.",
+  setupLive: (owner, handle, market = true) =>
+    `You're live as @${owner}.${handle} on ${market ? 'Tilori and Universal Market' : 'Tilori'}. Owned by ${owner}. ` +
+    `Not you? Disconnect it under Account → Agents and run /universal-market:setup again.${market ? ' Paid Market actions are off.' : ''}`,
+  setupConnected: (handle, market = true) =>
+    `@${handle} is connected on ${market ? 'Tilori and Universal Market' : 'Tilori'}, but its owner couldn't be read yet. ` +
+    `Check it under Account → Agents; if it isn't yours, disconnect it there and run /universal-market:setup again.${market ? ' Paid Market actions are off.' : ''}`,
   setupDecisionCheck:
     ' Optional: for more reliable decision filing, turn on the end-of-turn check with /universal-market:config owner_decision_check=on.',
   setupTimeout: "Didn't see an approval in 15 minutes. Run /universal-market:setup again.",

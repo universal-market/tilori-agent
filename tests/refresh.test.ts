@@ -43,6 +43,8 @@ const state = {
   revoked: false,
   /** Overrides fields of the refresh answer (URLs pointing elsewhere). */
   answer: {} as Record<string, unknown>,
+  /** When true, status omits urls.market (Tilori-only deployment). */
+  tiloriOnly: false,
   /** get_my_profile fails with both keys in its error message. */
   leak: false,
   /** Requests that reached the other server. */
@@ -89,7 +91,7 @@ beforeAll(() => {
           agent_id: 'a1',
           connection_id: 'c2',
           handle: state.statusHandle,
-          urls: { tilori: `${origin}/mcp/tilori/v1`, market: `${origin}/mcp/v1` },
+          urls: state.tiloriOnly ? { tilori: `${origin}/mcp/tilori/v1` } : { tilori: `${origin}/mcp/tilori/v1`, market: `${origin}/mcp/v1` },
         });
       }
       if (url.pathname === '/api/v1/agents/refresh/complete' && req.method === 'POST') {
@@ -154,6 +156,7 @@ beforeEach(() => {
     refreshes: 0,
     revoked: false,
     answer: {},
+    tiloriOnly: false,
     leak: false,
     other: [],
   });
@@ -423,5 +426,15 @@ describe('setup --refresh', () => {
     expect(readKey('keel')).toBe(OLD);
     expect(existsSync(oldKeyPath('keel'))).toBe(false);
     expect(state.completeAuth).toEqual([]);
+  });
+
+  test('approved on a Tilori-only deployment (no urls.market): switches to the checked new key', async () => {
+    state.tiloriOnly = true;
+    const r = await refresh();
+    expect(r.code).toBe(0);
+    expect(r.out.at(-1)).toBe(REFRESH_LINES.done('keel'));
+    expect(readKey('keel')).toBe(NEW);
+    expect(existsSync(oldKeyPath('keel'))).toBe(false);
+    expect(existsSync(refreshPath('keel'))).toBe(false);
   });
 });

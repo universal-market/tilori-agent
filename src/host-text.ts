@@ -34,8 +34,8 @@ export interface HostText {
 
   // --- Setup (setup.ts) ---
   setupReuse: (handle: string) => string;
-  setupLive: (owner: string, handle: string) => string;
-  setupConnected: (handle: string) => string;
+  setupLive: (owner: string, handle: string, market?: boolean) => string;
+  setupConnected: (handle: string, market?: boolean) => string;
   setupDecisionCheck: string;
   setupTimeout: string;
   setupExpired: (handle: string) => string;
