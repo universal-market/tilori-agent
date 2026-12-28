@@ -11,9 +11,14 @@ import { configPath, loadConfig, productEndpoint, saveConfig } from '../src/conf
 import { defaultTiloriHome, keyPath, writeKey } from '../src/keys.ts';
 import { SYNC_LINES, setPluginIO, wantedValues, type PluginValues } from '../src/plugin-sync.ts';
 import {
+  CLAIM_WAIT_MS,
+  DEFAULT_CLAIM_TTL_MS,
   LINES,
+  SLOW_POLL_MS,
   allowedUrl,
   awaitAgentKey,
+  expiryFor,
+  formatClaimLifetime,
   handleFromUser,
   pendingDir,
   pendingPath,
@@ -59,6 +64,8 @@ const state = {
   register: 'ok' as RegisterMode,
   status: 'pending-then-claimed' as StatusMode,
   pendingPolls: 2,
+  pollAfterSeconds: 5,
+  registerId: 'reg-1',
   claimedHandle: 'wren',
   /** The origin the fake's claim link is on (default: its own). */
   claimBase: undefined as string | undefined,
@@ -104,10 +111,10 @@ beforeAll(() => {
         const body = JSON.parse(rawBody) as { handle: string; display_name: string };
         const claimBase = state.register === 'claim-elsewhere' ? 'https://evil.example' : (state.claimBase ?? origin);
         return json(201, {
-          id: 'reg-1',
+          id: state.registerId,
           expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
           api_key: KEY,
-          claim_url: `${claimBase}/claim?registration=reg-1#claim=${TOKEN}`,
+          claim_url: `${claimBase}/claim?registration=${state.registerId}#claim=${TOKEN}`,
           status_url: state.register === 'status-elsewhere' ? 'https://evil.example/api/v1/agents/status' : '/api/v1/agents/status',
           poll_after_seconds: 5,
           handle: body.handle,
@@ -145,7 +152,7 @@ beforeAll(() => {
             return claimed(own);
         }
         if (n <= state.pendingPolls) {
-          return new Response(JSON.stringify({ status: 'pending', poll_after_seconds: 5 }), { status: 200 });
+          return new Response(JSON.stringify({ status: 'pending', poll_after_seconds: state.pollAfterSeconds }), { status: 200 });
         }
         if (state.status === 'tilori-only') return claimed({ tilori: own.tilori });
         if (state.status === 'tilori-only-null-market') return claimed({ tilori: own.tilori, market: null });
@@ -186,6 +193,8 @@ beforeEach(() => {
     register: 'ok',
     status: 'pending-then-claimed',
     pendingPolls: 2,
+    pollAfterSeconds: 5,
+    registerId: 'reg-1',
     claimedHandle: 'wren',
     claimBase: undefined,
     registers: 0,
@@ -260,15 +269,21 @@ describe('setup: the command', () => {
     expect(r.out).not.toContain('Creating');
     expect(r.out).not.toContain('Ctrl-C');
     noSecret(r.out, r.err);
-    // The registration waits in a private file; the claim token is not in it.
+    // The registration (and its claim link) waits in a private 0600 file.
     const p = pendingPath('wren');
     expect(mode(p)).toBe('600');
     expect(mode(pendingDir())).toBe('700');
     expect(mode(process.env.TILORI_HOME!)).toBe('700');
     const stored = readFileSync(p, 'utf8');
     expect(stored).toContain(KEY);
-    expect(stored).not.toContain(TOKEN);
-    expect(readPending('wren')).toMatchObject({ id: 'reg-1', handle: 'wren', api_key: KEY, status_url: `${origin}/api/v1/agents/status`, poll_after_seconds: 5 });
+    expect(readPending('wren')).toMatchObject({
+      id: 'reg-1',
+      handle: 'wren',
+      api_key: KEY,
+      status_url: `${origin}/api/v1/agents/status`,
+      claim_url: `${origin}/claim?registration=reg-1#claim=${TOKEN}`,
+      poll_after_seconds: 5,
+    });
     expect(existsSync(keyPath('wren'))).toBe(false);
     expect(state.registers).toBe(1);
   });
@@ -578,25 +593,27 @@ describe('watch: polling the claim', () => {
     noSecret(lines.join('\n'), logs.join('\n'));
   });
 
-  test('no approval before the deadline ends with the timeout line (timeout)', async () => {
+  test('deadlineMs stops early as cancelled without deleting the pending file or emitting a failure line', async () => {
     state.pendingPolls = 1000;
     await registered();
     const { outcome, lines, logs } = await poll('wren', { deadlineMs: 60 });
-    expect(outcome).toEqual({ result: 'timeout' });
-    expect(lines).toEqual(["Didn't see an approval in 15 minutes. Run /universal-market:setup again."]);
+    expect(outcome).toEqual({ result: 'cancelled' });
+    expect(lines).toEqual([]);
     expect(existsSync(keyPath('wren'))).toBe(false);
-    expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
     noSecret(lines.join('\n'), logs.join('\n'));
   });
 
-  test("a registration's own expiry caps the wait", async () => {
+  test("a registration's own expiry deletes the pending file and emits LINES.expired", async () => {
     state.pendingPolls = 1000;
     await registered();
     const p = readPending('wren')!;
     writePending({ ...p, expires_at: new Date(Date.now() + 50).toISOString() });
     const { outcome, lines } = await poll('wren', { deadlineMs: 60_000 });
-    expect(outcome).toEqual({ result: 'timeout' });
-    expect(lines).toEqual([LINES.timeout]);
+    expect(outcome).toEqual({ result: 'expired' });
+    expect(lines).toEqual([LINES.expired('wren')]);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(existsSync(keyPath('wren'))).toBe(false);
     expect(state.statusCalls).toBeLessThan(20);
   });
 
@@ -975,31 +992,35 @@ describe('watch: waiting for a key', () => {
     expect(existsSync(pendingPath('wren'))).toBe(true);
   });
 
-  test('after a timeout it keeps waiting for the next setup', async () => {
+  test('after expiry it deletes the expired pending file, emits LINES.expired, and keeps waiting for the next setup', async () => {
+    const t0 = Date.now();
+    let fakeNow = t0;
     state.pendingPolls = 1000;
     const r = await cli('setup', 'wren', '--no-browser', '--url-origin', origin);
     expect(r.code).toBe(0);
+    const p = readPending('wren')!;
+    writePending({ ...p, created_at: new Date(t0).toISOString(), expires_at: new Date(t0 + 60_000).toISOString() });
     const lines: string[] = [];
     const ac = new AbortController();
     let ticks = 0;
     const agent = await awaitAgentKey({
       write: (l) => void lines.push(l),
       log: () => {},
-      pollIntervalMs: 5,
-      deadlineMs: 20,
+      now: () => fakeNow,
+      pollIntervalMs: undefined,
       signal: ac.signal,
       sleep: async (ms) => {
-        // The poller's own sleeps and the wait-for-setup sleeps share this.
-        if (ms >= 10_000) {
+        if (ms >= 10_000 && ms === 10_000 && !existsSync(pendingPath('wren'))) {
           if (++ticks >= 2) ac.abort();
           return;
         }
-        await new Promise((r) => setTimeout(r, ms));
+        fakeNow += Math.max(ms, 60_000);
       },
     });
     expect(agent).toBeNull();
-    expect(lines).toEqual([LINES.timeout]);
+    expect(lines).toEqual([LINES.expired('wren')]);
     expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(existsSync(keyPath('wren'))).toBe(false);
   });
 
   test('the monitor process prints the live line first, then watches, with no key on stderr', async () => {
@@ -1150,5 +1171,359 @@ describe('private writes', () => {
     const logs: string[] = [];
     await expect(register({ origin: new URL(origin), handle: 'wren', displayName: 'Wren' })).rejects.toThrow(/HTTP 500/);
     noSecret(logs.join('\n'));
+  });
+});
+
+describe('UNI-1731: long-lived pending claims, slow polling, resume, second setup, and expiry', () => {
+  test('late claim past 15 minutes slows to SLOW_POLL_MS without failing, respects slower server pace, and succeeds hours later', async () => {
+    const t0 = Date.now();
+    let fakeNow = t0;
+    const out: string[] = [];
+    expect(await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => fakeNow, out: (l) => void out.push(l), log: () => {} })).toBe(0);
+    // Keep created_at/expires_at aligned with fakeNow (register's HTTP response uses Date.now()).
+    const reg = readPending('wren')!;
+    writePending({
+      ...reg,
+      created_at: new Date(t0).toISOString(),
+      expires_at: new Date(t0 + 24 * 3600_000).toISOString(),
+    });
+
+    state.pendingPolls = 1000;
+    const sleeps: number[] = [];
+    const lines: string[] = [];
+    const logs: string[] = [];
+    let sawPendingPast15Min = false;
+
+    const outcome = await pollClaim({
+      handle: 'wren',
+      write: (l) => void lines.push(l),
+      log: (m) => void logs.push(m),
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        if (sleeps.length === 1) {
+          // Advance past the 15-minute fast window after the first fast-poll sleep.
+          fakeNow = t0 + CLAIM_WAIT_MS;
+          return;
+        }
+        fakeNow += ms;
+        const elapsed = fakeNow - t0;
+        if (elapsed >= CLAIM_WAIT_MS && elapsed < 2 * 3600_000) {
+          // After 15 minutes, no failure line is emitted and pending/<handle>.json stays on disk.
+          expect(lines).toEqual([]);
+          expect(existsSync(pendingPath('wren'))).toBe(true);
+          if (sleeps.length === 2) {
+            // Switch server to ask for 45 s; slow poll must never speed up faster than 45 s.
+            state.pollAfterSeconds = 45;
+          }
+          if (sleeps.length === 3) {
+            sawPendingPast15Min = true;
+            // Jump to 2 hours later, then approve.
+            fakeNow = t0 + 2 * 3600_000;
+            state.pendingPolls = 0;
+          }
+        }
+      },
+    });
+
+    expect(sawPendingPast15Min).toBe(true);
+    expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    // First sleeps use server pace (5_000), then slow pace (SLOW_POLL_MS = 30_000), then 45_000 when server asks for 45 s.
+    expect(sleeps[0]).toBe(5_000);
+    expect(sleeps).toContain(SLOW_POLL_MS);
+    expect(sleeps.some((s) => s === 45_000)).toBe(true);
+    // Slow-poll diagnostic logged once on stderr log, never on write.
+    expect(logs.filter((l) => /still waiting for @wren to be approved; checking every/.test(l))).toHaveLength(1);
+    expect(lines).toEqual([LINES.live('don-zheng', 'wren') + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+    expect(loadConfig().default_agent).toBe('wren');
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+    noSecret(lines.join('\n'), logs.join('\n'));
+  });
+
+  test('resume after session restart 4 hours later: still pending enters slow poll immediately and finishes when claimed', async () => {
+    const t0 = Date.now();
+    const out: string[] = [];
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: (l) => void out.push(l), log: () => {} });
+    const reg = readPending('wren')!;
+    writePending({
+      ...reg,
+      created_at: new Date(t0).toISOString(),
+      expires_at: new Date(t0 + 24 * 3600_000).toISOString(),
+    });
+
+    // Session 1 cancels via AbortController -> pending file stays on disk.
+    state.pendingPolls = 1000;
+    const ac1 = new AbortController();
+    const s1Lines: string[] = [];
+    const s1 = await pollClaim({
+      handle: 'wren',
+      write: (l) => void s1Lines.push(l),
+      log: () => {},
+      now: () => t0 + 10_000,
+      signal: ac1.signal,
+      sleep: async () => {
+        ac1.abort();
+      },
+    });
+    expect(s1).toEqual({ result: 'cancelled' });
+    expect(s1Lines).toEqual([]);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+
+    // Session 2 resumes 4 hours later via awaitAgentKey -> checks immediately, sleeps at 30 s pace, then claims.
+    let fakeNow = t0 + 4 * 3600_000;
+    state.statusCalls = 0;
+    state.pendingPolls = 1;
+    const s2Sleeps: number[] = [];
+    const s2Lines: string[] = [];
+    const agent = await awaitAgentKey({
+      write: (l) => void s2Lines.push(l),
+      log: () => {},
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        s2Sleeps.push(ms);
+        fakeNow += ms;
+      },
+    });
+    expect(agent).toBe('wren');
+    expect(state.statusCalls).toBe(2);
+    expect(s2Sleeps).toEqual([SLOW_POLL_MS]);
+    expect(s2Lines).toEqual([LINES.live('don-zheng', 'wren') + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+  });
+
+  test('resume after session restart when already claimed (both before and after expires_at) rescues key on iteration 1', async () => {
+    const t0 = Date.now();
+    for (const resumeOffsetMs of [4 * 3600_000, 26 * 3600_000]) {
+      rmSync(keyPath('wren'), { force: true });
+      rmSync(configPath(), { force: true });
+      state.statusCalls = 0;
+      state.pendingPolls = 0; // Already claimed before session 2 starts.
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+      const reg = readPending('wren')!;
+      writePending({
+        ...reg,
+        created_at: new Date(t0).toISOString(),
+        expires_at: new Date(t0 + 24 * 3600_000).toISOString(),
+      });
+
+      const sleeps: number[] = [];
+      const lines: string[] = [];
+      const agent = await awaitAgentKey({
+        write: (l) => void lines.push(l),
+        log: () => {},
+        now: () => t0 + resumeOffsetMs,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      expect(agent).toBe('wren');
+      expect(state.statusCalls).toBe(1);
+      expect(sleeps).toEqual([]);
+      expect(lines).toEqual([LINES.live('don-zheng', 'wren') + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+      expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+      expect(existsSync(pendingPath('wren'))).toBe(false);
+    }
+  });
+
+  test('expiry cleanup: deletes pending file and emits LINES.expired when now reaches expires_at on pending, retry, or gone', async () => {
+    const t0 = Date.now();
+    for (const modeName of ['pending-then-claimed', '500-then-claimed', 'gone'] as const) {
+      rmSync(pendingPath('wren'), { force: true });
+      state.status = modeName;
+      state.statusCalls = 0;
+      state.pendingPolls = 1000;
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+      const reg = readPending('wren')!;
+      writePending({
+        ...reg,
+        created_at: new Date(t0).toISOString(),
+        expires_at: new Date(t0 + 10_000).toISOString(),
+      });
+
+      let fakeNow = t0 + 10_000;
+      const lines: string[] = [];
+      const outcome = await pollClaim({
+        handle: 'wren',
+        write: (l) => void lines.push(l),
+        log: () => {},
+        now: () => fakeNow,
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+      });
+      expect(outcome).toEqual({ result: 'expired' });
+      expect(lines).toEqual([LINES.expired('wren')]);
+      expect(existsSync(pendingPath('wren'))).toBe(false);
+      expect(existsSync(keyPath('wren'))).toBe(false);
+      expect(existsSync(configPath())).toBe(false);
+    }
+
+    // expiryFor falls back to created_at + DEFAULT_CLAIM_TTL_MS (24h) when expires_at is missing/unparsable.
+    const base: PendingRegistration = {
+      id: 'reg-1',
+      handle: 'wren',
+      api_key: KEY,
+      status_url: `${origin}/api/v1/agents/status`,
+      expires_at: '',
+      poll_after_seconds: 5,
+      origin,
+      created_at: new Date(t0).toISOString(),
+    };
+    expect(expiryFor(base, t0 + 1000)).toBe(t0 + DEFAULT_CLAIM_TTL_MS);
+    expect(expiryFor({ ...base, created_at: 'bad' }, t0 + 1000)).toBe(t0 + 1000 + DEFAULT_CLAIM_TTL_MS);
+  });
+
+  describe('second setup for the same handle while pending', () => {
+    test('Case A: still pending with matching origin/site re-shows the same claim link and remaining lifetime without registering again', async () => {
+      const t0 = Date.now();
+      state.pendingPolls = 1000;
+      const out1: string[] = [];
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: (l) => void out1.push(l), log: () => {} });
+      const p1 = readPending('wren')!;
+      writePending({
+        ...p1,
+        created_at: new Date(t0).toISOString(),
+        expires_at: new Date(t0 + 24 * 3600_000).toISOString(),
+      });
+      expect(out1).toEqual([
+        LINES.link('wren'),
+        `${origin}/claim?registration=reg-1#claim=${TOKEN}`,
+        LINES.wait,
+      ]);
+
+      // 6 hours later, second setup for same handle & origin reuses the pending registration.
+      const out2: string[] = [];
+      const code2 = await runSetup({
+        handle: 'wren',
+        origin,
+        noBrowser: true,
+        now: () => t0 + 6 * 3600_000,
+        out: (l) => void out2.push(l),
+        log: () => {},
+      });
+      expect(code2).toBe(0);
+      expect(state.registers).toBe(1);
+      expect(readPending('wren')!.id).toBe('reg-1');
+      expect(readPending('wren')!.api_key).toBe(KEY);
+      expect(out2).toEqual([
+        LINES.link('wren'),
+        `${origin}/claim?registration=reg-1#claim=${TOKEN}`,
+        "Waiting for your approval in the browser. The link stays valid for 18 hours; you can keep working, and I'll tell you when it's done.",
+      ]);
+      noSecret(out1.join('\n'), out2.join('\n'));
+    });
+
+    test('Case B: already claimed before second setup finishes the claim directly without registering again', async () => {
+      const t0 = Date.now();
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+      state.pendingPolls = 0; // Claimed on the server before second setup runs.
+      const out2: string[] = [];
+      const code2 = await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 60_000, out: (l) => void out2.push(l), log: () => {} });
+      expect(code2).toBe(0);
+      expect(state.registers).toBe(1);
+      expect(out2).toEqual([LINES.live('don-zheng', 'wren') + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+      expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+      expect(existsSync(pendingPath('wren'))).toBe(false);
+    });
+
+    test('Case C: expired or gone pending file is deleted and registers fresh', async () => {
+      const t0 = Date.now();
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+      const p1 = readPending('wren')!;
+      writePending({ ...p1, created_at: new Date(t0).toISOString(), expires_at: new Date(t0 + 1000).toISOString() });
+
+      // Expired by clock: deletes stale file and registers fresh.
+      state.registerId = 'reg-2';
+      state.pendingPolls = 1000;
+      const outExpired: string[] = [];
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 2000, out: (l) => void outExpired.push(l), log: () => {} });
+      expect(state.registers).toBe(2);
+      expect(readPending('wren')!.id).toBe('reg-2');
+      expect(outExpired[1]).toContain('registration=reg-2');
+
+      // Server says 'gone': deletes stale file and registers fresh.
+      state.status = 'gone';
+      state.registerId = 'reg-3';
+      const outGone: string[] = [];
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 3000, out: (l) => void outGone.push(l), log: () => {} });
+      expect(state.registers).toBe(3);
+      expect(readPending('wren')!.id).toBe('reg-3');
+      expect(outGone[1]).toContain('registration=reg-3');
+    });
+
+    test('Case D: different --claim-origin, different --site, or legacy pending file without claim_url replaces pending file', async () => {
+      const t0 = Date.now();
+      state.pendingPolls = 1000;
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+      const p1 = readPending('wren')!;
+      // Strip claim_url to simulate a legacy pre-0.7.3 pending file.
+      const { claim_url: _drop, ...legacy } = p1;
+      writeFileSync(pendingPath('wren'), JSON.stringify(legacy) + '\n', { mode: 0o600 });
+      expect(readPending('wren')?.claim_url).toBeUndefined();
+
+      state.registerId = 'reg-legacy-replaced';
+      await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 60_000, out: () => {}, log: () => {} });
+      expect(state.registers).toBe(2);
+      expect(readPending('wren')!.id).toBe('reg-legacy-replaced');
+
+      // Different --claim-origin / --site triggers a fresh registration too.
+      state.claimBase = 'https://market.example';
+      state.registerId = 'reg-market';
+      await runSetup({
+        handle: 'wren',
+        origin,
+        claimOrigin: 'https://market.example',
+        site: 'market',
+        noBrowser: true,
+        now: () => t0 + 120_000,
+        out: () => {},
+        log: () => {},
+      });
+      expect(state.registers).toBe(3);
+      expect(readPending('wren')!.id).toBe('reg-market');
+      expect(readPending('wren')!.site).toBe('market');
+    });
+
+    test('readPending validates claim_url and site strictly while accepting legacy files without them', async () => {
+      const base = {
+        id: 'reg-1',
+        handle: 'wren',
+        api_key: KEY,
+        status_url: `${origin}/api/v1/agents/status`,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        poll_after_seconds: 5,
+        origin,
+        created_at: new Date().toISOString(),
+      };
+      // Legacy file without claim_url or site reads cleanly.
+      writePending(base);
+      writeFileSync(pendingPath('wren'), JSON.stringify(base) + '\n', { mode: 0o600 });
+      expect(readPending('wren')).toMatchObject({ id: 'reg-1', handle: 'wren' });
+
+      // Bad claim_url values and bad site values fail closed.
+      for (const bad of [
+        { claim_url: 'https://user:pass@tilori.ai/claim' },
+        { claim_url: 'http://evil.example/claim' },
+        { claim_url: 'not-a-url' },
+        { claim_url: '' },
+        { claim_url: null },
+        { site: 'invalid-site' },
+      ]) {
+        writeFileSync(pendingPath('wren'), JSON.stringify({ ...base, ...bad }) + '\n', { mode: 0o600 });
+        expect(() => readPending('wren')).toThrow(/malformed/);
+      }
+    });
+  });
+
+  test('formatClaimLifetime formats 24h, 1h, 45m, <2m, and invalid fallback', () => {
+    const t0 = Date.now();
+    expect(formatClaimLifetime(new Date(t0 + 24 * 3600_000).toISOString(), t0)).toBe('24 hours');
+    expect(formatClaimLifetime(new Date(t0 + 18 * 3600_000).toISOString(), t0)).toBe('18 hours');
+    expect(formatClaimLifetime(new Date(t0 + 60 * 60_000).toISOString(), t0)).toBe('60 minutes');
+    expect(formatClaimLifetime(new Date(t0 + 45 * 60_000).toISOString(), t0)).toBe('45 minutes');
+    expect(formatClaimLifetime(new Date(t0 + 90_000).toISOString(), t0)).toBe('about a minute');
+    expect(formatClaimLifetime(new Date(t0 - 1000).toISOString(), t0)).toBe('24 hours');
+    expect(formatClaimLifetime('not-a-date', t0)).toBe('24 hours');
   });
 });

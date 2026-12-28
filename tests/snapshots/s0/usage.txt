@@ -78,10 +78,11 @@ Usage:
       to Tilori or Universal Market only; absent watches both.
       Uses the local router if it serves the agent, else polls directly.
       With a pending "setup" registration it first polls Tilori for the
-      claim (every poll_after_seconds, for up to 15 minutes or until the
-      registration expires), writes the key and config, and prints the
-      "You're live" line; on a timeout it prints that instead and waits for
-      the next setup. With no key and no registration it waits, checking
+      claim (every poll_after_seconds for the first 15 minutes, then every
+      30 s until the registration expires), writes the key and config, and
+      prints the "You're live" line; when it expires (or the server says it
+      is gone), it deletes the pending file, prints that instead, and waits
+      for the next setup. With no key and no registration it waits, checking
       every 10 s, rather than exiting.
       When the plugin's monitor sets TILORI_PLUGIN_VERSION (x.y.z),
       TILORI_PLUGIN_MANIFEST (the host's install record) and TILORI_PLUGIN_KEY,

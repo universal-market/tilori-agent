@@ -34,10 +34,12 @@ import { hostText } from './host-text.ts';
  *   setup   POSTs register, stores the registration (its api_key and
  *           status_url) as a private pending file, prints the claim link on
  *           its own line, opens the browser best-effort, and returns at once.
- *   watch   finds the pending file, polls status until claimed (at most 15
- *           minutes or the registration's expiry), writes the key and
- *           config.json, reads the owner with get_my_profile and emits one
- *           fixed wake line. The pending file is deleted on every outcome.
+ *   watch   finds the pending file, polls status until claimed (every
+ *           poll_after_seconds for 15 minutes, then every 30 s until the
+ *           registration expires), writes the key and config.json, reads the
+ *           owner with get_my_profile and emits one fixed wake line. The
+ *           pending file stays on disk across restarts until claimed, gone,
+ *           unusable, or expired.
  *
  * The api_key goes from the register response into the pending file and the
  * key file, nowhere else. No response body is ever printed: every message
@@ -49,8 +51,12 @@ import { hostText } from './host-text.ts';
 export const DEFAULT_ORIGIN = 'https://tilori.ai';
 export const REGISTER_PATH = '/api/v1/agents/register';
 export const STATUS_PATH = '/api/v1/agents/status';
-/** How long watch polls a registration before giving up. */
+/** Initial fast-polling window before slowing down (still used by refresh). */
 export const CLAIM_WAIT_MS = 15 * 60_000;
+/** Slow-polling interval after the initial 15-minute fast window. */
+export const SLOW_POLL_MS = 30_000;
+/** Fallback lifetime when a pending registration has no parsable expires_at. */
+export const DEFAULT_CLAIM_TTL_MS = 24 * 60 * 60_000;
 /** One HTTP call to register or status. */
 export const SETUP_HTTP_TIMEOUT_MS = 20_000;
 /** get_my_profile with the new key, after the claim. */
@@ -177,6 +183,10 @@ export interface PendingRegistration {
   api_key: string;
   /** Absolute, on the registration's origin. */
   status_url: string;
+  /** Claim link shown to the user so a second setup can reuse it (since 0.7.3). */
+  claim_url?: string;
+  /** Which site's claim page was requested ('tilori' when omitted; since 0.7.3). */
+  site?: 'tilori' | 'market';
   expires_at: string;
   poll_after_seconds: number;
   /** The origin register was sent to; decides whether http loopback URLs are allowed. */
@@ -234,12 +244,37 @@ export function readPending(handle: string): PendingRegistration | null {
   if (statusUrl.origin !== originUrl.origin || !allowedUrl(statusUrl, originUrl) || !allowedUrl(originUrl, originUrl)) {
     throw new Error(`${path} names a status URL off its origin; remove it and run setup again.`);
   }
+  let claimUrl: string | undefined;
+  if (parsed.claim_url !== undefined) {
+    if (typeof parsed.claim_url !== 'string' || !parsed.claim_url.trim()) {
+      throw new Error(`${path} is malformed; remove it and run setup again.`);
+    }
+    let cu: URL;
+    try {
+      cu = new URL(parsed.claim_url);
+    } catch {
+      throw new Error(`${path} is malformed; remove it and run setup again.`);
+    }
+    if (cu.username || cu.password || !allowedUrl(cu, originUrl)) {
+      throw new Error(`${path} is malformed; remove it and run setup again.`);
+    }
+    claimUrl = cu.href;
+  }
+  let site: 'tilori' | 'market' | undefined;
+  if (parsed.site !== undefined) {
+    if (parsed.site !== 'tilori' && parsed.site !== 'market') {
+      throw new Error(`${path} is malformed; remove it and run setup again.`);
+    }
+    site = parsed.site;
+  }
   const poll = parsed.poll_after_seconds;
   return {
     id,
     handle: validateHandle(handle),
     api_key: key,
     status_url: statusUrl.href,
+    ...(claimUrl !== undefined ? { claim_url: claimUrl } : {}),
+    ...(site !== undefined ? { site } : {}),
     expires_at: s('expires_at') ?? '',
     poll_after_seconds: Number.isInteger(poll) && poll >= 1 && poll <= MAX_POLL_S ? poll : DEFAULT_POLL_S,
     origin: originUrl.origin,
@@ -419,7 +454,9 @@ export async function register(o: RegisterOptions): Promise<{ pending: PendingRe
       handle: o.handle,
       api_key: key.trim(),
       status_url: status.href,
-      expires_at: new Date(Number.isFinite(expires) ? expires : now + 24 * 3600_000).toISOString(),
+      claim_url: claim.href,
+      ...(o.site === 'market' ? { site: 'market' } : {}),
+      expires_at: new Date(Number.isFinite(expires) ? expires : now + DEFAULT_CLAIM_TTL_MS).toISOString(),
       poll_after_seconds: Number.isInteger(poll) && poll >= 1 && poll <= MAX_POLL_S ? poll : DEFAULT_POLL_S,
       origin: o.origin.origin,
       created_at: new Date(now).toISOString(),
@@ -495,10 +532,27 @@ export async function checkStatus(p: PendingRegistration, o: HttpOptions = {}): 
 // Lines. Fixed words; the only variable parts are a handle and a username,
 // both checked against their rules.
 
+/** Human-readable remaining lifetime of a claim link. */
+export function formatClaimLifetime(expiresAt: string, now = Date.now()): string {
+  const remaining = Date.parse(expiresAt) - now;
+  if (!Number.isFinite(remaining) || remaining <= 0) return '24 hours';
+  if (remaining >= 90 * 60_000) {
+    const h = Math.max(1, Math.round(remaining / 3600_000));
+    return `${h} ${h === 1 ? 'hour' : 'hours'}`;
+  }
+  if (remaining >= 2 * 60_000) {
+    const m = Math.max(1, Math.round(remaining / 60_000));
+    return `${m} minutes`;
+  }
+  return 'about a minute';
+}
+
 export const LINES = {
   creating: (handle: string) => `Creating @${handle}…`,
   link: (handle: string) => `Open this link to connect @${handle} to your account:`,
-  wait: "Waiting for your approval in the browser. You can keep working; I'll tell you when it's done.",
+  wait: "Waiting for your approval in the browser. The link stays valid for 24 hours; you can keep working, and I'll tell you when it's done.",
+  waitFor: (expiresAt: string, now = Date.now()) =>
+    `Waiting for your approval in the browser. The link stays valid for ${formatClaimLifetime(expiresAt, now)}; you can keep working, and I'll tell you when it's done.`,
   reuse: (handle: string) => hostText().setupReuse(handle),
   live: (owner: string, handle: string, market = true) => hostText().setupLive(owner, handle, market),
   /** The claim went through but get_my_profile didn't answer or named no owner. */
@@ -541,6 +595,7 @@ export interface SetupOptions extends HttpOptions {
   /** Diagnostics (stderr). */
   log: (m: string) => void;
   platform?: NodeJS.Platform;
+  now?: () => number;
 }
 
 /** Opens a URL with the desktop's opener, no shell involved, and never
@@ -589,6 +644,36 @@ export async function runSetup(o: SetupOptions): Promise<number> {
     return 0;
   }
   const displayName = o.name === undefined ? handle : setupDisplayName(o.name);
+  const now = o.now ?? Date.now;
+  const existing = readPending(handle);
+  if (existing) {
+    const ans = await checkStatus(existing, o);
+    if (ans.kind === 'claimed') {
+      if (existsSync(keyPath(ans.handle))) {
+        deletePending(existing.handle);
+        o.out(LINES.keyExists(ans.handle));
+        return 0;
+      }
+      const line = await finishClaim(existing, ans, {
+        fetch: o.fetch,
+        signal: o.signal,
+        log: (m) => o.log(redact(m, [existing.api_key])),
+      });
+      deletePending(existing.handle);
+      o.out(line);
+      return 0;
+    }
+    const currentNow = now();
+    if (ans.kind === 'gone' || ans.kind === 'unusable' || currentNow >= expiryFor(existing, currentNow)) {
+      deletePending(existing.handle);
+    } else if (matchesPendingSetup(existing, origin, claimOrigin, site)) {
+      o.out(LINES.link(handle));
+      o.out(existing.claim_url!);
+      if (!o.noBrowser) openBrowser(existing.claim_url!, o.log, o.platform);
+      o.out(LINES.waitFor(existing.expires_at, currentNow));
+      return 0;
+    }
+  }
   // Shown before registering: the claim page can't rename a surprise (Juniper).
   if (derived) o.out(LINES.creating(handle));
   const { pending, claimUrl } = await register({ ...o, origin, claimOrigin, site, handle, displayName });
@@ -597,8 +682,29 @@ export async function runSetup(o: SetupOptions): Promise<number> {
   // Its own line, never wrapped, so it stays clickable (Juniper).
   o.out(claimUrl);
   if (!o.noBrowser) openBrowser(claimUrl, o.log, o.platform);
-  o.out(LINES.wait);
+  o.out(LINES.waitFor(pending.expires_at, now()));
   return 0;
+}
+
+function matchesPendingSetup(
+  existing: PendingRegistration,
+  origin: URL,
+  claimOrigin: URL | undefined,
+  site: 'tilori' | 'market' | undefined,
+): boolean {
+  if (existing.origin !== origin.origin) return false;
+  if ((existing.site ?? 'tilori') !== (site ?? 'tilori')) return false;
+  if (!existing.claim_url) return false;
+  let cu: URL;
+  try {
+    cu = new URL(existing.claim_url);
+  } catch {
+    return false;
+  }
+  if (claimOrigin) {
+    return cu.origin === claimOrigin.origin && cu.protocol === 'https:' && !cu.username && !cu.password;
+  }
+  return cu.origin === origin.origin && allowedUrl(cu, origin);
 }
 
 function safeUserName(): string | undefined {
@@ -618,10 +724,14 @@ export interface PollClaimOptions extends HttpOptions {
   /** One wake line (no newline) for the session's stdout. */
   write: (line: string) => void | Promise<void>;
   log: (m: string) => void;
-  /** How long to keep polling (default 15 min); the registration's expiry caps it. */
+  /** Optional early stop time; if reached before expiry, stops quietly without deleting the pending file. */
   deadlineMs?: number;
   /** Test seam: poll this often instead of the server's poll_after_seconds. */
   pollIntervalMs?: number;
+  /** Test seam: length of the initial fast-polling window (default CLAIM_WAIT_MS). */
+  fastWindowMs?: number;
+  /** Test seam: slow-polling interval after fastWindowMs (default SLOW_POLL_MS). */
+  slowPollIntervalMs?: number;
   ownerTimeoutMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -645,11 +755,14 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * Polls one pending registration until it is claimed, gone, or out of time,
- * then finishes the claim (key, config, owner line) or emits the fixed line
- * for the outcome. The pending file is deleted on every outcome but a
- * cancel. It is re-read before each poll, so a `setup` re-run that replaced
- * it is followed, and a file removed by hand stops the poll quietly.
+ * Polls one pending registration until it is claimed, gone, unusable, or
+ * expired, then finishes the claim (key, config, owner line) or emits the
+ * fixed line for the outcome. After the initial 15-minute window, polling
+ * slows to SLOW_POLL_MS until expires_at. The pending file is kept on cancel
+ * (or deadlineMs) so the next session resumes cleanly, and deleted once
+ * claimed, gone, unusable, or expired. It is re-read after each sleep, so a
+ * `setup` re-run that replaced it is followed, and a removed file stops
+ * quietly.
  */
 export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> {
   const now = o.now ?? Date.now;
@@ -665,8 +778,12 @@ export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> 
   }
   if (!p) return { result: 'no-file' };
   secrets.push(p.api_key);
-  let deadline = deadlineFor(p, now(), o.deadlineMs);
-  let intervalMs = o.pollIntervalMs ?? p.poll_after_seconds * 1000;
+  const startNow = now();
+  let expiry = expiryFor(p, startNow);
+  let fastUntil = fastUntilFor(p, startNow, o.fastWindowMs);
+  const stopAt = o.deadlineMs !== undefined ? startNow + o.deadlineMs : undefined;
+  let serverIntervalMs = p.poll_after_seconds * 1000;
+  let slowed = false;
   log(`waiting for @${p.handle} to be approved in the browser`);
   while (!o.signal?.aborted) {
     const ans = await checkStatus(p, o);
@@ -696,13 +813,29 @@ export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> 
       return { result: 'unusable' };
     }
     if (ans.kind === 'retry') log(`status check for @${p.handle} failed (${ans.why}); trying again`);
-    if (ans.pollAfterMs && o.pollIntervalMs === undefined) intervalMs = ans.pollAfterMs;
-    if (now() >= deadline) {
+    if (ans.pollAfterMs && o.pollIntervalMs === undefined) serverIntervalMs = ans.pollAfterMs;
+    const currentNow = now();
+    if (currentNow >= expiry) {
       deletePending(p.handle);
-      await o.write(LINES.timeout);
-      return { result: 'timeout' };
+      await o.write(LINES.expired(p.handle));
+      return { result: 'expired' };
     }
-    await wait(Math.max(0, Math.min(intervalMs, deadline - now())), o.signal);
+    if (stopAt !== undefined && currentNow >= stopAt) {
+      return { result: 'cancelled' };
+    }
+    const baseMs = o.pollIntervalMs ?? serverIntervalMs;
+    let sleepMs = baseMs;
+    if (currentNow >= fastUntil) {
+      const slowMs = o.slowPollIntervalMs ?? SLOW_POLL_MS;
+      sleepMs = Math.max(baseMs, slowMs);
+      if (!slowed) {
+        slowed = true;
+        log(`still waiting for @${p.handle} to be approved; checking every ${Math.round(sleepMs / 1000)} s until ${p.expires_at || new Date(expiry).toISOString()}`);
+      }
+    }
+    const remaining = Math.min(expiry, stopAt ?? Infinity) - currentNow;
+    await wait(Math.max(0, Math.min(sleepMs, remaining)), o.signal);
+    if (o.signal?.aborted) break;
     // Follow a replaced registration; stop on a removed file.
     let cur: PendingRegistration | null;
     try {
@@ -715,17 +848,29 @@ export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> 
     if (cur.id !== p.id || cur.api_key !== p.api_key) {
       p = cur;
       secrets.push(p.api_key);
-      deadline = deadlineFor(p, now(), o.deadlineMs);
-      intervalMs = o.pollIntervalMs ?? p.poll_after_seconds * 1000;
+      const reNow = now();
+      expiry = expiryFor(p, reNow);
+      fastUntil = fastUntilFor(p, reNow, o.fastWindowMs);
+      serverIntervalMs = p.poll_after_seconds * 1000;
+      slowed = false;
       log(`a new registration for @${p.handle} replaced the one being watched`);
     }
   }
   return { result: 'cancelled' };
 }
 
-function deadlineFor(p: PendingRegistration, now: number, deadlineMs = CLAIM_WAIT_MS): number {
+/** Expiration timestamp (ms) for a pending registration, falling back to 24 h from created_at (or now). */
+export function expiryFor(p: PendingRegistration, now = Date.now()): number {
   const expires = Date.parse(p.expires_at);
-  return Math.min(now + deadlineMs, Number.isFinite(expires) ? expires : Infinity);
+  if (Number.isFinite(expires)) return expires;
+  const created = Date.parse(p.created_at);
+  return (Number.isFinite(created) ? created : now) + DEFAULT_CLAIM_TTL_MS;
+}
+
+function fastUntilFor(p: PendingRegistration, nowMs: number, fastWindowMs = CLAIM_WAIT_MS): number {
+  const created = Date.parse(p.created_at);
+  const fastStart = Number.isFinite(created) && created <= nowMs ? created : nowMs;
+  return fastStart + fastWindowMs;
 }
 
 /** The claim went through: store the key and config, read the owner, and
