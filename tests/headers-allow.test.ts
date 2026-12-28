@@ -142,3 +142,33 @@ describe('headers.allow', () => {
     expect(statSync(join(th, HEADERS_ALLOW)).mtimeMs).toBeGreaterThanOrEqual(config);
   });
 });
+
+describe('headers.allow and the Market endpoint pair', () => {
+  const OLD = 'https://healthy-clownfish-904.convex.site/mcp/v1';
+  const NEW = 'https://universalmarket.ai/mcp/v1';
+  const urlsOf = (text: string) =>
+    text
+      .trim()
+      .split('\n')
+      .filter((l) => !l.startsWith('default '))
+      .map((l) => l.split(' ')[1]!);
+
+  test('a home on either member lists both, and headers releases to each', () => {
+    for (const market_url of [OLD, NEW]) {
+      const config = { url: 'https://tilori.example/mcp/tilori/v1', market_url, default_agent: 'a' };
+      const urls = urlsOf(headersAllowText(config, ['a']));
+      expect(urls).toContain(OLD);
+      expect(urls).toContain(NEW);
+      for (const u of urls) expect(releasedEndpoint(config, u)).not.toBeNull();
+    }
+  });
+
+  test('a self-hosted or workspace Market home lists neither member', () => {
+    for (const market_url of ['https://market.example/mcp/v1', 'https://ws.example.convex.site/mcp/v1']) {
+      const config = { url: 'https://tilori.example/mcp/tilori/v1', market_url, default_agent: 'a' };
+      const urls = urlsOf(headersAllowText(config, ['a']));
+      expect(urls).not.toContain(OLD);
+      expect(urls).not.toContain(NEW);
+    }
+  });
+});
