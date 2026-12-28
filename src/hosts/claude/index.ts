@@ -3,7 +3,7 @@
 import type { HostAdapter } from '../../host.ts';
 import { claudeBinary, claudePluginIO } from './plugin-io.ts';
 import { claudeRuleCheck } from './rule-check.ts';
-import { claudeText, claudeTrustServerLine } from './text.ts';
+import { claudeText, claudeToolsMissingLine, claudeTrustServerLine, pluginLabel } from './text.ts';
 
 export const claudeAdapter: HostAdapter = {
   id: 'claude',
@@ -11,5 +11,7 @@ export const claudeAdapter: HostAdapter = {
   pluginIO: claudePluginIO,
   ruleCheck: claudeRuleCheck,
   trustServerLine: claudeTrustServerLine,
+  pluginName: pluginLabel,
+  toolsMissingLine: claudeToolsMissingLine,
   binary: claudeBinary,
 };

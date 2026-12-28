@@ -28,10 +28,11 @@ refused / "$PWD/tests/core.test.ts"
 echo "== bundle (builds src/cli.ts, runs the S0 CLI snapshots against it)"; BUN="$BUN" sh scripts/bundle-check.sh
 echo "== hostile cwd"; PATH="$(dirname "$BUN"):$PATH" sh tests/hostile-cwd.sh
 echo "== old plugin names"
-# Both universal-market and the split tilori/market plugins are valid, while
-# the old combined-in-tilori Market prefix and data path stay disallowed.
+# Both universal-market and the split tilori/market plugins are valid (and
+# tilori-tilori-claude is the split tilori plugin's real data dir), while
+# the old combined-in-tilori Market prefix stays disallowed.
 # Brackets keep this line from matching itself.
-if git ls-files -z | xargs -0 grep -nE 'mcp__plugin_tilori[_]market|tilori-tilori[-]claude' -- 2>/dev/null; then
+if git ls-files -z | xargs -0 grep -nE 'mcp__plugin_tilori[_]market' -- 2>/dev/null; then
   echo "old plugin name in tracked files" >&2; exit 1
 fi
 echo "== secret scan"

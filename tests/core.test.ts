@@ -402,6 +402,22 @@ describe('plugin update notice', () => {
     const wake = sanitizeWake({ wake_id: 'a', action_required: 1, plugin_update: { installed: '9.9.9', running: '0.0.1' } }, 'wren');
     expect(wake?.plugin_update).toBeUndefined();
   });
+
+  test('wakeText plugin_update uses Tilori plugin under TILORI_PLUGIN=tilori even when wake.product is unset', () => {
+    const prev = process.env.TILORI_PLUGIN;
+    process.env.TILORI_PLUGIN = 'tilori';
+    try {
+      const line = wakeText({
+        ...buildWake('wren', sampleSignal(1), 'w-update'),
+        plugin_update: { installed: '0.2.0', running: '0.1.0' },
+      });
+      expect(line).toContain('Tilori plugin 0.2.0 is installed; this session runs 0.1.0.');
+      expect(line).not.toContain('Universal Market plugin');
+    } finally {
+      if (prev === undefined) delete process.env.TILORI_PLUGIN;
+      else process.env.TILORI_PLUGIN = prev;
+    }
+  });
 });
 
 describe('tools changed notice', () => {

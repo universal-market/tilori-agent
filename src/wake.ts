@@ -2,6 +2,7 @@ import { validReminderPrompt } from './config.ts';
 import type { WakeSignal } from './push.ts';
 import { GATE_FAILURES, GATE_QUIET_CEILING, MAX_GATE_FINDINGS, validFinding } from './reminder-gate.ts';
 import type { Wake, WatchProduct } from './types.ts';
+import { host } from './host.ts';
 import { hostText } from './host-text.ts';
 
 /** get_my_profile's `tools_hash`: anything else is ignored. */
@@ -37,7 +38,12 @@ function updateText(wake: Wake): string {
   const u = wake.plugin_update;
   const ok = (v: unknown) => typeof v === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
   if (!u || !ok(u.installed) || !ok(u.running)) return '';
-  const pluginName = wake.product === 'tilori' ? 'Tilori plugin' : 'Universal Market plugin';
+  const pluginName =
+    wake.product === 'tilori'
+      ? 'Tilori plugin'
+      : wake.product === 'market'
+        ? 'Market plugin'
+        : `${host().pluginName?.() ?? 'Universal Market'} plugin`;
   return (
     ` ${pluginName} ${u.installed} is installed; this session runs ${u.running}.` +
     ` ${hostText().pluginUpdateAdvice}`

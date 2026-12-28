@@ -7,6 +7,7 @@ import { main } from '../src/cli.ts';
 import { configPath } from '../src/config.ts';
 import {
   PAIRED_HIDDEN_TOOLS,
+  checkRules,
   covers,
   readCapped,
   readRules,
@@ -26,7 +27,7 @@ let dir: string;
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'tilori-agent-rules-'));
-  for (const k of ['TILORI_HOME', 'TILORI_SOCKET', 'TILORI_AGENT', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'])
+  for (const k of ['TILORI_HOME', 'TILORI_SOCKET', 'TILORI_AGENT', 'TILORI_PLUGIN', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'])
     saved[k] = process.env[k];
 });
 afterEach(() => {
@@ -213,5 +214,30 @@ describe('the warning', () => {
     const hostile = await run();
     expect(hostile.systemMessage).toBeUndefined();
     expect(hostile.hookSpecificOutput.additionalContext).toBe(quiet.hookSpecificOutput.additionalContext);
+  });
+
+  test('checkRules(env) reads TILORI_PLUGIN from env without an explicit plugin argument', () => {
+    const claudeDir = join(dir, 'claude-env');
+    settings(join(claudeDir, 'settings.json'), {
+      ask: ['mcp__plugin_market_market__propose_contract', 'mcp__plugin_universal-market_market__create_key'],
+    });
+    const baseEnv = { CLAUDE_CONFIG_DIR: claudeDir };
+
+    // TILORI_PLUGIN=tilori checks mcp__plugin_market_market vs mcp__plugin_tilori_tilori and ignores universal-market rules.
+    const tiloriWarn = checkRules({ ...baseEnv, TILORI_PLUGIN: 'tilori' });
+    expect(tiloriWarn).not.toBeNull();
+    expect(tiloriWarn).toStartWith('Tilori plugin: ');
+    expect(tiloriWarn).toContain('propose_contract');
+    expect(tiloriWarn).not.toContain('create_key');
+    expect(tiloriWarn).toContain('mcp__plugin_tilori_tilori__<tool>');
+    expect(tiloriWarn).not.toMatch(/universal[- ]market/i);
+
+    // TILORI_PLUGIN=universal-market or unset checks mcp__plugin_universal-market_market vs mcp__plugin_universal-market_tilori.
+    const combinedWarn = checkRules({ ...baseEnv, TILORI_PLUGIN: 'universal-market' });
+    expect(combinedWarn).toStartWith('Universal Market plugin: ');
+    expect(combinedWarn).toContain('create_key');
+    expect(combinedWarn).not.toContain('propose_contract');
+    expect(combinedWarn).toContain('mcp__plugin_universal-market_tilori__<tool>');
+    expect(checkRules(baseEnv)).toBe(combinedWarn);
   });
 });

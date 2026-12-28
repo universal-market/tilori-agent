@@ -61,6 +61,10 @@ export interface HostAdapter {
   ruleCheck: RuleCheck;
   /** Plugin-specific trust_server policy line (when a host supports multiple plugins). */
   trustServerLine?: (plugin?: PluginName) => string;
+  /** Short display name of the active plugin (when a host supports multiple plugins). */
+  pluginName?: (plugin?: PluginName) => string;
+  /** Plugin-specific tools-missing line (when a host supports multiple plugins). */
+  toolsMissingLine?: (plugin?: PluginName) => string;
   /** Absolute path of the host's CLI binary, resolved from absolute PATH dirs only (S1c: moves with the launcher). */
   binary: (path?: string) => string;
 }

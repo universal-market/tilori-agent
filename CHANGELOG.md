@@ -2,6 +2,18 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.3
+
+- **Derive Claude plugin launcher path, tool prefix, plugin id, and plugin text from `TILORI_PLUGIN` (`activePlugin`):**
+  - `src/hosts/claude/text.ts` now exports `pluginLabel`, `toolPrefixFor`, `launcherFor`, `pluginIdFor`, and `claudeToolsMissingLine`, and updates `claudeText` (`toolPrefix`, `optionFixOtherHome`, `optionFixSync`, `trustServerOnLine`, `toolsMissingLine`, `setupLive`, `setupConnected`, `syncOtherHome`, `syncUnread`, `syncByHand`, `ruleWarning`) and `claudeTrustServerLine` so `TILORI_PLUGIN=tilori` or `market` never emits combined `universal-market` launcher paths, prefixes, or plugin names (with strict allowlist fallback to `universal-market`).
+  - `src/hosts/claude/plugin-io.ts` adds `syncCommandFor` and `pluginsFor`, dynamically resolves `claudePluginIO` (`pluginId`, `plugins`, `launcher`), and defaults `readPluginConfigFromClaude` / `configurePluginWithClaude` to `pluginIdFor(activePlugin())`.
+- **`sync-plugin` and `rule-check` scoped to the running plugin:**
+  - `syncPlugin` scopes `claudePluginIO.plugins` when `TILORI_PLUGIN` is set, checks `skippedNoMarket` before `!Object.keys(change).length` on the single-plugin fast path so `TILORI_PLUGIN=market` without `market_url` returns `SYNC_LINES.noMarket`, and uses `host().pluginName?.()` in `SYNC_LINES.same` and `syncPluginAfterSave`.
+  - `checkRules` and helpers in `src/hosts/claude/rule-check.ts` drop the import-time `PREFIX` snapshot and default `plugin` to `activePlugin(env)` / `activePlugin()`.
+- **Session policy, option mismatch, and update wake lines:**
+  - Threads `plugin` into `sessionIdentityLines` and `optionLines` (skipping `market_url` / `missingMarketLine` checks when `tilori` is active, and naming the active plugin and its launcher), makes `policyText` omit Market-only orientation/spare-capacity lines for `tilori` while keeping `--plugin` overrides ahead of `TILORI_PLUGIN`, and updates `updateText` in `src/wake.ts` to use `host().pluginName?.()`.
+  - Narrows `scripts/check.sh`'s old-plugin-name check to `mcp__plugin_tilori[_]market` now that `tilori-tilori-claude` is the split `tilori` plugin's real data directory.
+
 ## 0.7.2
 
 - **Plugin-aware slash commands in `setup`, `refresh`, and `usageOwnerConfig` (`TILORI_PLUGIN`):** `claudeText` now reads `TILORI_PLUGIN` (`tilori`, `market`, or fallback `universal-market`) at call time via `activePlugin()` so setup, refresh, and config lines name `/tilori:*`, `/market:*`, or `/universal-market:*` instead of always `/universal-market:*`.
