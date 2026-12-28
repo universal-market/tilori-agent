@@ -370,14 +370,16 @@ export function trustServerState(
   if (product !== undefined) {
     const u = safeProductEndpoint(config, product);
     if (!u) return { on: false, origin, inert: `no valid ${product} url in config.json` };
-    if (u.origin !== origin) return { on: false, origin, inert: `trust_server.origin is not ${product} url's origin` };
+    if (!originMatchesProduct(u, product, origin)) return { on: false, origin, inert: `trust_server.origin is not ${product} url's origin` };
     return { on: true, origin, ...(set_at ? { set_at } : {}) };
   }
   if (hasProductsConfig(config)) {
     const tUrl = safeProductEndpoint(config, 'tilori');
     const mUrl = safeProductEndpoint(config, 'market');
     if (!tUrl && !mUrl) return { on: false, origin, inert: 'no valid url in config.json' };
-    if (tUrl?.origin === origin || mUrl?.origin === origin) return { on: true, origin, ...(set_at ? { set_at } : {}) };
+    if ((tUrl && originMatchesProduct(tUrl, 'tilori', origin)) || (mUrl && originMatchesProduct(mUrl, 'market', origin))) {
+      return { on: true, origin, ...(set_at ? { set_at } : {}) };
+    }
     return { on: false, origin, inert: "trust_server.origin does not match any configured product's origin" };
   }
   let url: URL;
@@ -721,7 +723,13 @@ export function headersAllowText(config: TiloriConfig, agents: string[]): string
   const tiloriRaw = config.products?.tilori?.url ?? config.url;
   const marketRaw = config.products?.market?.url ?? config.market_url;
   if (usesSharedKey('tilori', buildMcpUrl, tiloriRaw)) add(tiloriRaw, buildMcpUrl);
-  if (usesSharedKey('market', buildMarketUrl, marketRaw)) add(marketRaw, buildMarketUrl);
+  if (usesSharedKey('market', buildMarketUrl, marketRaw)) {
+    add(marketRaw, buildMarketUrl);
+    // Only a home on one of the pair also allows the other one.
+    if (isMarketPairMember(marketRaw)) {
+      for (const pairUrl of Object.values(MARKET_ENDPOINT_PAIR)) add(pairUrl, buildMarketUrl);
+    }
+  }
   const lines: string[] = [];
   const def = config.default_agent?.trim().toLowerCase();
   if (def && HANDLE_RE.test(def)) lines.push(`default ${def}`);
@@ -808,6 +816,47 @@ export function buildMcpUrl(rawUrl: string | undefined): URL {
 
 /** The Market MCP path. A Market URL must name it exactly. */
 export const MARKET_MCP_PATH = '/mcp/v1';
+
+/** The fixed pair of Universal Market MCP endpoints: the legacy Convex host
+ * and the `universalmarket.ai` proxy (the same agent key works at both). */
+export const MARKET_ENDPOINT_PAIR = {
+  old: 'https://healthy-clownfish-904.convex.site/mcp/v1',
+  new: 'https://universalmarket.ai/mcp/v1',
+} as const;
+
+const MARKET_PAIR_URLS = [new URL(MARKET_ENDPOINT_PAIR.old), new URL(MARKET_ENDPOINT_PAIR.new)] as const;
+
+/** Compares two normalized Market MCP URLs the same way `sameEndpoint` does,
+ * treating `MARKET_ENDPOINT_PAIR` as equivalent. */
+export function sameMarketEndpoint(a: URL, b: URL): boolean {
+  if (a.username || a.password || b.username || b.password) return false;
+  if (sameEndpoint(a, b)) return true;
+  const member = (u: URL) =>
+    sameEndpoint(u, MARKET_PAIR_URLS[0]) ? 0 : sameEndpoint(u, MARKET_PAIR_URLS[1]) ? 1 : -1;
+  const ai = member(a);
+  const bi = member(b);
+  return ai !== -1 && bi !== -1 && ai !== bi;
+}
+
+/** Whether a configured Market URL is one of `MARKET_ENDPOINT_PAIR`. */
+function isMarketPairMember(raw: string | undefined): boolean {
+  if (!raw) return false;
+  let u: URL;
+  try {
+    u = buildMarketUrl(raw);
+  } catch {
+    return false;
+  }
+  return MARKET_PAIR_URLS.some((p) => sameEndpoint(u, p));
+}
+
+function originMatchesProduct(endpoint: URL, product: ProductName, origin: string): boolean {
+  if (endpoint.origin === origin) return true;
+  if (product === 'market') {
+    return sameMarketEndpoint(endpoint, new URL(`${origin}${MARKET_MCP_PATH}`));
+  }
+  return false;
+}
 
 /** Validates and normalizes the Universal Market MCP endpoint with the same
  * checks as `buildMcpUrl` (HTTPS, no credentials, URL parsing), and requires
@@ -929,7 +978,8 @@ export function credentialFor(config: TiloriConfig, product: ProductName, handle
 /** The configured endpoint a key may be released to for `asked`: tilori's
  * configured URL or market's configured URL. Both sides go through the same
  * normalisers as `init`, so release and storage compare alike (Pax 60de5a8b).
- * Null when `asked` is neither. */
+ * For Market, `MARKET_ENDPOINT_PAIR` matches either member when config names
+ * the other. Null when `asked` is neither. */
 export function releasedEndpoint(config: TiloriConfig, asked: string): 'tilori' | 'market' | null {
   validateProducts(config);
   let wanted: URL;
@@ -941,7 +991,7 @@ export function releasedEndpoint(config: TiloriConfig, asked: string): 'tilori' 
   const tilori = safeProductEndpoint(config, 'tilori');
   if (tilori && sameEndpoint(wanted, tilori)) return 'tilori';
   const market = safeProductEndpoint(config, 'market');
-  if (market && sameEndpoint(wanted, market)) return 'market';
+  if (market && sameMarketEndpoint(wanted, market)) return 'market';
   return null;
 }
 

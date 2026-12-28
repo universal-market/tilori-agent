@@ -2,6 +2,13 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.5
+
+- **Universal Market endpoint pair (`healthy-clownfish-904.convex.site/mcp/v1` and `universalmarket.ai/mcp/v1`):**
+  - Added `MARKET_ENDPOINT_PAIR` and `sameMarketEndpoint` in `src/config.ts`: when `config.json` holds either endpoint as its Market URL (after existing URL normalisation), the other endpoint is accepted for key release across `releasedEndpoint`, `headersForEndpoint` / `headers`, `headers.allow`, `optionLines`, `sessionIdentityLines`, `trustServerState` for Market, and `runConnect`.
+  - Preserves existing URL normalisation (upper-case hosts, explicit `:443` default port, trailing slash, and `?agent=<handle>`) while continuing to refuse HTTP, other paths, non-default ports, userinfo, and lookalike or subdomain hosts. Tilori, workspace, and self-hosted Market URLs keep their exact matching rules.
+  - `config.json` is not changed and no probe request is sent; moving the stored Market address waits for a later release.
+
 ## 0.7.4
 
 - **Pending-key verification and retry preservation in `setup` (UNI-1737):**
