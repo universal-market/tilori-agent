@@ -116,7 +116,8 @@ Usage:
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
       fallback coordination_community) for a session; --plugin <name> (or
       TILORI_PLUGIN; the flag wins) picks universal-market (default), tilori,
-      or market for tool prefixes and slash commands; --hook emits Claude Code
+      or market for tool prefixes and slash commands (TILORI_PLUGIN also picks
+      the slash commands named in setup and refresh lines); --hook emits Claude Code
       SessionStart hook JSON.
   tilori-agent stop-check --hook [--agent <handle>]
       For a Claude Code Stop hook: reads the hook's JSON on stdin and, when
