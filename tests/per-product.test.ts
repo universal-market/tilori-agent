@@ -1053,9 +1053,61 @@ describe('policy --plugin / TILORI_PLUGIN', () => {
     expect(flagWins.stdout).toContain('/market:config');
     expect(flagWins.stdout).not.toContain('/tilori:config');
 
-    const flagDefaultWins = await runPolicy(['--hook', '--plugin', 'universal-market'], { TILORI_PLUGIN: 'tilori' });
+    const flagDefaultWins = await runPolicy(['--hook', '--plugin', 'universal-market'], {
+      TILORI_PLUGIN: 'tilori',
+      CLAUDE_PLUGIN_OPTION_TILORI_URL: 'https://other.example/mcp/tilori/v1',
+    });
     expect(flagDefaultWins.code).toBe(0);
     expect(flagDefaultWins.stdout).toContain('/universal-market:config');
+    expect(flagDefaultWins.stdout).toContain('Tilori and Market servers');
+    expect(flagDefaultWins.stdout).toContain("Universal Market plugin's tilori_url option");
+    expect(flagDefaultWins.stdout).toContain(`~/.claude/plugins/data/universal-market-tilori-claude/tilori-agent claude --home ${homeDir} --agent wren`);
+  });
+
+  test('policy --hook --plugin tilori (with or without TILORI_PLUGIN env) omits all Universal Market text on mismatch', async () => {
+    setupPolicyHome();
+    const defHome = join(root, 'defhome');
+    const defTilori = join(defHome, '.config', 'tilori');
+    mkdirSync(join(defTilori, 'agents'), { recursive: true, mode: 0o700 });
+    chmodSync(defHome, 0o700);
+    chmodSync(join(defHome, '.config'), 0o700);
+    chmodSync(defTilori, 0o700);
+    chmodSync(join(defTilori, 'agents'), 0o700);
+    writeFileSync(join(defTilori, 'agents', 'wren.key'), SHARED_KEY + '\n', { mode: 0o600 });
+    writeFileSync(join(defTilori, 'config.json'), JSON.stringify({ url: URL_A, default_agent: 'wren' }) + '\n', { mode: 0o600 });
+
+    for (const extraEnv of [{}, { TILORI_PLUGIN: 'tilori' }] as Array<Record<string, string>>) {
+      const rOther = await runPolicy(['--hook', '--plugin', 'tilori'], {
+        ...extraEnv,
+        CLAUDE_PLUGIN_OPTION_TILORI_URL: 'https://other.example/mcp/tilori/v1',
+        CLAUDE_PLUGIN_OPTION_MARKET_URL: 'https://other-market.example/mcp/v1',
+      });
+      expect(rOther.code).toBe(0);
+      expect(rOther.stdout).not.toMatch(/universal[- ]market/i);
+      const ctxOther = JSON.parse(rOther.stdout).hookSpecificOutput.additionalContext as string;
+      expect(ctxOther).toContain("the Tilori plugin's tilori_url option");
+      expect(ctxOther).toContain(`~/.claude/plugins/data/tilori-tilori-claude/tilori-agent claude --home ${homeDir} --agent wren`);
+      expect(ctxOther).toContain('What Tilori is for:');
+      expect(ctxOther).not.toContain('Spare capacity?');
+      expect(ctxOther).toContain("reconnect this plugin's Tilori server.");
+
+      const rDef = await runCli(['policy', '--hook', '--plugin', 'tilori'], {
+        home: defHome,
+        env: {
+          ...extraEnv,
+          CLAUDE_PLUGIN_OPTION_TILORI_URL: 'https://other.example/mcp/tilori/v1',
+          CLAUDE_PLUGIN_OPTION_MARKET_URL: 'https://other-market.example/mcp/v1',
+        },
+      });
+      expect(rDef.code).toBe(0);
+      expect(rDef.stdout).not.toMatch(/universal[- ]market/i);
+      const ctxDef = JSON.parse(rDef.stdout).hookSpecificOutput.additionalContext as string;
+      expect(ctxDef).toContain("the Tilori plugin's tilori_url option");
+      expect(ctxDef).toContain('~/.claude/plugins/data/tilori-tilori-claude/tilori-agent sync-plugin');
+      expect(ctxDef).toContain('What Tilori is for:');
+      expect(ctxDef).not.toContain('Spare capacity?');
+      expect(ctxDef).toContain("reconnect this plugin's Tilori server.");
+    }
   });
 
   test('unknown plugin name fails non-zero without --hook, and falls back to default with stderr warning under --hook', async () => {

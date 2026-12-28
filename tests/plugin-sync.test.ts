@@ -11,6 +11,11 @@ import {
   PLUGIN_ID,
   TILORI_PLUGIN_ID,
   claudeBinary,
+  claudePluginIO,
+  configurePluginWithClaude,
+  pluginsFor,
+  readPluginConfigFromClaude,
+  syncCommandFor,
 } from '../src/hosts/claude/plugin-io.ts';
 import {
   setPluginIO,
@@ -71,6 +76,7 @@ afterAll(removeTempDirs);
 afterEach(() => {
   setPluginIO({ read: async () => null, configure: async () => 'not in tests' });
   delete process.env.TILORI_HOME;
+  delete process.env.TILORI_PLUGIN;
 });
 
 describe('wantedValues: config.json only', () => {
@@ -311,6 +317,164 @@ describe('syncPlugin across split plugins (universal-market, tilori, market)', (
       ],
     });
     expect(await syncPluginAfterSave(cfg())).toEqual(r.lines);
+  });
+
+  test('TILORI_PLUGIN=tilori scopes syncPlugin and all lines to tilori@tilori-claude only', async () => {
+    process.env.TILORI_PLUGIN = 'tilori';
+    expect(claudePluginIO.pluginId).toBe(TILORI_PLUGIN_ID);
+    expect(claudePluginIO.launcher).toBe('~/.claude/plugins/data/tilori-tilori-claude/tilori-agent');
+    expect(syncCommandFor()).toBe('sh ~/.claude/plugins/data/tilori-tilori-claude/tilori-agent sync-plugin');
+    expect(claudePluginIO.plugins.map((p) => p.id)).toEqual([TILORI_PLUGIN_ID]);
+
+    const reads: string[] = [];
+    const calls: Array<{ pluginId: string | undefined; values: PluginValues }> = [];
+    const install = (mode: 'drift' | 'same' | 'none' | 'fail') =>
+      setPluginIO({
+        // Do not override plugins, so host().pluginIO.plugins (pluginsFor()) is used.
+        read: async (id = claudePluginIO.pluginId) => {
+          reads.push(id);
+          if (mode === 'none') return null;
+          if (id === PLUGIN_ID) return { ...prodDefaults };
+          if (id === MARKET_PLUGIN_ID) return { market_default: PROD_M };
+          if (id === TILORI_PLUGIN_ID) return mode === 'same' ? { tilori_url: TILORI, tilori_default: PROD_T } : { tilori_default: PROD_T };
+          return null;
+        },
+        configure: async (values, id) => {
+          calls.push({ pluginId: id, values });
+          return mode === 'fail' ? 'failed' : null;
+        },
+      });
+
+    // Changed (even though universal-market and market are also installed): only tilori is read & written.
+    install('drift');
+    const changed = await syncPlugin(cfg());
+    expect(reads).toEqual([TILORI_PLUGIN_ID]);
+    expect(calls).toEqual([{ pluginId: TILORI_PLUGIN_ID, values: { tilori_url: TILORI } }]);
+    expect(changed.code).toBe(0);
+    expect(changed.changed).toBe(true);
+    expect(changed.lines.join('\n')).not.toMatch(/universal[- ]market/i);
+
+    // Same: says Tilori plugin.
+    reads.length = 0;
+    calls.length = 0;
+    install('same');
+    const same = await syncPlugin(cfg());
+    expect(reads).toEqual([TILORI_PLUGIN_ID]);
+    expect(calls).toEqual([]);
+    expect(same).toEqual({
+      code: 0,
+      lines: ['The Tilori plugin already uses the URLs in config.json; nothing to change.'],
+      changed: false,
+    });
+    expect(same.lines.join('\n')).not.toMatch(/universal[- ]market/i);
+
+    // Unread: says Tilori plugin.
+    install('none');
+    const unread = await syncPlugin(cfg());
+    expect(unread.code).toBe(1);
+    expect(unread.lines[0]).toContain('Tilori plugin');
+    expect(unread.lines[0]).not.toMatch(/universal[- ]market/i);
+
+    // By-hand failure: names tilori@tilori-claude and Tilori plugin.
+    install('fail');
+    const byHand = await syncPlugin(cfg());
+    expect(byHand.code).toBe(1);
+    expect(byHand.lines[0]).toContain('Tilori plugin');
+    expect(byHand.lines[0]).toContain(`claude plugin configure ${TILORI_PLUGIN_ID} --values-stdin`);
+    expect(byHand.lines[0]).not.toMatch(/universal[- ]market/i);
+
+    // otherHome: names tilori-tilori-claude launcher and Tilori plugin.
+    const h = tempDir('sync-tilori-other-');
+    chmodSync(h, 0o700);
+    allowHome(h);
+    process.env.TILORI_HOME = h;
+    const other = await syncPlugin(cfg());
+    expect(other.code).toBe(2);
+    expect(other.lines[0]).toContain('Tilori plugin');
+    expect(other.lines[0]).toContain(`sh ~/.claude/plugins/data/tilori-tilori-claude/tilori-agent claude --home ${h}`);
+    expect(other.lines[0]).not.toMatch(/universal[- ]market/i);
+    delete process.env.TILORI_HOME;
+
+    // syncPluginAfterSave and init under TILORI_PLUGIN=tilori.
+    install('drift');
+    const afterSave = await syncPluginAfterSave(cfg());
+    expect(afterSave[0]).toBe('The Tilori plugin now uses these URLs:');
+    expect(afterSave.join('\n')).not.toMatch(/universal[- ]market/i);
+
+    const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+    Object.defineProperty(process, 'stdin', { value: Readable.from([KEY + '\n']), configurable: true });
+    const errs: string[] = [];
+    const w = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((c: string) => (errs.push(String(c)), true)) as typeof process.stderr.write;
+    try {
+      const code = await main(['init', '--agent', 'wren', '--url', TILORI, '--no-verify']);
+      expect(code).toBe(0);
+    } finally {
+      process.stderr.write = w;
+      Object.defineProperty(process, 'stdin', stdin);
+    }
+    expect(errs.join('')).toContain('The Tilori plugin now uses these URLs:');
+    expect(errs.join('')).not.toMatch(/universal[- ]market/i);
+  });
+
+  test('TILORI_PLUGIN=market returns noMarket when market_url is absent and configures market@tilori-claude when set', async () => {
+    process.env.TILORI_PLUGIN = 'market';
+    expect(claudePluginIO.pluginId).toBe(MARKET_PLUGIN_ID);
+    expect(claudePluginIO.launcher).toBe('~/.claude/plugins/data/market-tilori-claude/tilori-agent');
+    expect(claudePluginIO.plugins.map((p) => p.id)).toEqual([MARKET_PLUGIN_ID]);
+
+    const calls: Array<{ pluginId: string | undefined; values: PluginValues }> = [];
+    setPluginIO({
+      read: async (id) => (id === MARKET_PLUGIN_ID ? { market_default: PROD_M } : null),
+      configure: async (values, id) => {
+        calls.push({ pluginId: id, values });
+        return null;
+      },
+    });
+
+    const noMarket = await syncPlugin(cfg({ market_url: undefined }));
+    expect(noMarket).toEqual({ code: 0, lines: [SYNC_LINES.noMarket], changed: false });
+    expect(calls).toEqual([]);
+
+    const withMarket = await syncPlugin(cfg());
+    expect(withMarket.code).toBe(0);
+    expect(withMarket.changed).toBe(true);
+    expect(calls).toEqual([{ pluginId: MARKET_PLUGIN_ID, values: { market_url: MARKET } }]);
+  });
+
+  test('readPluginConfigFromClaude and configurePluginWithClaude default to active plugin id', async () => {
+    const bin = tempDir('fake-claude-plugin-io-');
+    const logFile = join(bin, 'calls.log');
+    writeFileSync(
+      join(bin, 'claude'),
+      `#!/bin/sh\necho "$*" >> ${JSON.stringify(logFile)}\nif [ "$4" = "--json" ]; then\n  echo '{"inputs":{"tilori_url":"${TILORI}","market_url":"${MARKET}"}}'\nfi\n`,
+    );
+    chmodSync(join(bin, 'claude'), 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath ?? ''}`;
+    try {
+      for (const [envVal, expectedId] of [
+        ['tilori', TILORI_PLUGIN_ID],
+        ['market', MARKET_PLUGIN_ID],
+        [undefined, PLUGIN_ID],
+      ] as const) {
+        if (envVal === undefined) delete process.env.TILORI_PLUGIN;
+        else process.env.TILORI_PLUGIN = envVal;
+        writeFileSync(logFile, '');
+        expect(claudePluginIO.pluginId).toBe(expectedId);
+        expect(await readPluginConfigFromClaude()).not.toBeNull();
+        expect(await configurePluginWithClaude({ tilori_url: TILORI })).toBeNull();
+        const lines = (await Bun.file(logFile).text()).trim().split('\n');
+        expect(lines).toEqual([
+          `plugin configure ${expectedId} --json`,
+          `plugin configure ${expectedId} --values-stdin`,
+        ]);
+      }
+      expect(pluginsFor({ TILORI_PLUGIN: 'universal-market' }).map((p) => p.id)).toEqual([PLUGIN_ID]);
+      expect(pluginsFor({}).map((p) => p.id)).toEqual(CLAUDE_PLUGINS.map((p) => p.id));
+    } finally {
+      process.env.PATH = prevPath;
+    }
   });
 });
 

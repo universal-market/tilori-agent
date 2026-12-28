@@ -16,9 +16,9 @@ export interface HostText {
 
   // --- Session start note (config.ts) ---
   /** Fix for a plugin option that names another deployment, in another home. */
-  optionFixOtherHome: (home: string, agent: string) => string;
+  optionFixOtherHome: (home: string, agent: string, plugin?: PluginName) => string;
   /** Same, in the default home: the command that syncs the options. */
-  optionFixSync: (configPath: string) => string;
+  optionFixSync: (configPath: string, plugin?: PluginName) => string;
   /** The trust_server=on line of the session note. */
   trustServerOnLine: string;
   /** The session note's fallback when Tilori or Market tools are missing. */

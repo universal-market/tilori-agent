@@ -318,6 +318,35 @@ describe('session-start identity lines', () => {
       const lines = sessionIdentityLines(config(), 'wren', { TILORI_MARKET_URL: own, CLAUDE_PLUGIN_OPTION_MARKET_URL: 'https://prod-market.example.test/mcp/v1' });
       expect(lines.join('\n')).not.toContain('Universal Market tools are off');
     });
+
+    test('TILORI_PLUGIN=tilori mismatch names Tilori plugin, tilori-tilori-claude launcher, and skips market option checks', () => {
+      const mismatch = {
+        TILORI_PLUGIN: 'tilori',
+        CLAUDE_PLUGIN_OPTION_TILORI_URL: 'https://tilori.prod.example.test/mcp/tilori/v1',
+        CLAUDE_PLUGIN_OPTION_MARKET_URL: 'https://prod-market.example.test/mcp/v1',
+      };
+      const lines = sessionIdentityLines(config(), 'wren', mismatch);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("the Tilori plugin's tilori_url option");
+      expect(lines[0]).toContain('sh ~/.claude/plugins/data/tilori-tilori-claude/tilori-agent sync-plugin');
+      expect(lines[0]).not.toMatch(/universal[- ]market/i);
+
+      // Even without TILORI_MARKET_URL / market_url in config, tilori plugin never emits missingMarketLine.
+      expect(
+        sessionIdentityLines({ url, default_agent: 'wren' }, 'wren', {
+          TILORI_PLUGIN: 'tilori',
+          CLAUDE_PLUGIN_OPTION_MARKET_URL: 'https://prod-market.example.test/mcp/v1',
+        }),
+      ).toEqual([]);
+
+      // Another home under tilori plugin names tilori-tilori-claude launcher with claude --home.
+      const h = makeHome('home-tilori-option');
+      withEnv({ TILORI_HOME: h }, () => {
+        const otherLines = sessionIdentityLines(config(), 'wren', mismatch);
+        expect(otherLines.at(-1)).toContain('sh ~/.claude/plugins/data/tilori-tilori-claude/tilori-agent claude --home');
+        expect(otherLines.at(-1)).not.toMatch(/universal[- ]market/i);
+      });
+    });
   });
 
   test('the lines never carry the key', () => {

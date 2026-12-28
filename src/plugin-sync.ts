@@ -91,7 +91,10 @@ export const SYNC_LINES = {
   },
   byHand: (values: PluginValues, pluginId = host().pluginIO.pluginId) =>
     hostText().syncByHand(JSON.stringify(values).replaceAll("'", `'\\''`), pluginId),
-  same: 'The Universal Market plugin already uses the URLs in config.json; nothing to change.',
+  get same() {
+    const name = host().pluginName?.() ?? 'Universal Market';
+    return `The ${name} plugin already uses the URLs in config.json; nothing to change.`;
+  },
   changed: (name: OptionName, from: string, to: string) => `${name}: ${from} → ${to}`,
   unchanged: (name: OptionName) => `${name} unchanged`,
   noMarket: 'market_url: config.json has none, so the option was left as it is.',
@@ -156,7 +159,8 @@ export async function syncPlugin(config: TiloriConfig): Promise<{ code: number; 
   const defaultId = host().pluginIO.pluginId;
   if (installed.length === 1 && installed[0]!.plugin.id === defaultId) {
     const { plugin, current } = installed[0]!;
-    const { change, lines } = diffPlugin(plugin.options, current, wanted);
+    const { change, lines, skippedNoMarket } = diffPlugin(plugin.options, current, wanted);
+    if (skippedNoMarket) return { code: 0, lines: [SYNC_LINES.noMarket], changed: false };
     if (!Object.keys(change).length) return { code: 0, lines: [SYNC_LINES.same], changed: false };
     if (await access.configure(change, plugin.id)) return { code: 1, lines: [SYNC_LINES.byHand(change, plugin.id)], changed: false };
     return { code: 0, lines: [...lines, SYNC_LINES.restart], changed: true };
@@ -199,6 +203,9 @@ export async function syncPluginAfterSave(config: TiloriConfig): Promise<string[
   if (isOtherHome()) return [];
   const r = await syncPlugin(config);
   if (r.code === 1 && r.lines[0] !== SYNC_LINES.unread) return r.lines; // a plugin is there and refused (maybe after earlier ones succeeded)
-  if (r.changed) return ['The Universal Market plugin now uses these URLs:', ...r.lines];
+  if (r.changed) {
+    const name = host().pluginName?.() ?? 'Universal Market';
+    return [`The ${name} plugin now uses these URLs:`, ...r.lines];
+  }
   return [];
 }

@@ -1549,7 +1549,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           if (!agent) return 0;
           const trust = trustServerState(config);
           if (trust.inert) log(`trust_server is set but not applied: ${trust.inert}.`);
-          const identity = sessionIdentityLines(config, agent, process.env, Boolean(str(args, 'agent')));
+          const identity = sessionIdentityLines(config, agent, process.env, Boolean(str(args, 'agent')), plugin);
           // UNI-865 phase 0: a deny/ask rule left behind on a Market tool the
           // paired Market server no longer lists. Read only; never fails.
           let rules: string | null = null;

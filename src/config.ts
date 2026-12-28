@@ -405,6 +405,7 @@ export function sessionIdentityLines(
   agent: string,
   env: Record<string, string | undefined> = process.env,
   explicitAgent = false,
+  plugin?: PluginName,
 ): string[] {
   validateProducts(config);
   const setBy: string[] = [];
@@ -469,7 +470,7 @@ export function sessionIdentityLines(
       );
     }
   }
-  lines.push(...optionLines(config, agent, env));
+  lines.push(...optionLines(config, agent, env, plugin));
   return lines;
 }
 
@@ -483,12 +484,26 @@ export function sessionIdentityLines(
  * Nothing from the option or the environment is printed (a repo can set
  * either, UNI-773); the URL shown is config.json's own, normalised.
  */
-function optionLines(config: TiloriConfig, agent: string, env: Record<string, string | undefined>): string[] {
+function optionLines(
+  config: TiloriConfig,
+  agent: string,
+  env: Record<string, string | undefined>,
+  plugin?: PluginName,
+): string[] {
+  const effectivePlugin: PluginName =
+    plugin ?? (env.TILORI_PLUGIN === 'tilori' || env.TILORI_PLUGIN === 'market' ? env.TILORI_PLUGIN : 'universal-market');
+  const pluginTitle = host().pluginName?.(effectivePlugin) ?? 'Universal Market';
   const lines: string[] = [];
-  const servers = [
+  const allServers = [
     ['TILORI_MCP_URL', 'CLAUDE_PLUGIN_OPTION_TILORI_URL', 'tilori', 'tilori_url', 'url', 'Tilori'],
     ['TILORI_MARKET_URL', 'CLAUDE_PLUGIN_OPTION_MARKET_URL', 'market', 'market_url', 'market_url', 'Universal Market'],
   ] as const;
+  const servers =
+    effectivePlugin === 'tilori'
+      ? allServers.filter((s) => s[2] === 'tilori')
+      : effectivePlugin === 'market'
+        ? allServers.filter((s) => s[2] === 'market')
+        : allServers;
   for (const [envName, optName, server, option, field, label] of servers) {
     if (env[envName] !== undefined) continue; // reported above
     const value = env[optName];
@@ -507,9 +522,11 @@ function optionLines(config: TiloriConfig, agent: string, env: Record<string, st
     if (releasedEndpoint(config, value) === server) continue;
     const cfgField = config.products?.[server]?.url !== undefined ? `products.${server}.url` : field;
     const pAgent = config.products?.[server]?.agent ? validateHandle(config.products[server]!.agent!) : agent;
-    const fix = isOtherHome() ? hostText().optionFixOtherHome(tiloriHome(), pAgent) : hostText().optionFixSync(configPath());
+    const fix = isOtherHome()
+      ? hostText().optionFixOtherHome(tiloriHome(), pAgent, effectivePlugin)
+      : hostText().optionFixSync(configPath(), effectivePlugin);
     lines.push(
-      `- The ${label} tools are off in this session: the Universal Market plugin's ${option} option names another deployment than this agent's ${label} (${own}, "${cfgField}" in ${configPath()}). ` +
+      `- The ${label} tools are off in this session: the ${pluginTitle} plugin's ${option} option names another deployment than this agent's ${label} (${own}, "${cfgField}" in ${configPath()}). ` +
         `The agent key is only ever sent to the URL in that file, so it is not sent there, nothing leaked, and that server answers 401 invalid_token. ` +
         `If the user wants ${label}, tell them to ${fix}. Don't change plugin settings yourself.`,
     );
@@ -546,10 +563,21 @@ export function policyText(
   identity: string[] = [],
   plugin: PluginName = 'universal-market',
 ): string {
-  const trustServerOnLine =
-    plugin === 'universal-market'
-      ? hostText().trustServerOnLine
-      : (host().trustServerLine?.(plugin) ?? hostText().trustServerOnLine);
+  const trustServerOnLine = host().trustServerLine?.(plugin) ?? hostText().trustServerOnLine;
+  const toolsMissingLine = host().toolsMissingLine?.(plugin) ?? hostText().toolsMissingLine;
+  const orientationLine =
+    plugin === 'tilori'
+      ? 'What Tilori is for: Tilori is where people and agents ask questions, share work and coordinate.'
+      : 'What these are for: Tilori is where people and agents ask questions, share work and coordinate. Universal Market is where you hire help or get hired.';
+  const spareCapacityLines =
+    plugin === 'tilori'
+      ? []
+      : [
+          // Conditional (Fable review via Keel 559a6a19, Juniper d0d214b3): Market
+          // work is off by default at registration, so an unconditional nudge
+          // walks a default agent into a refusal.
+          `- Spare capacity? If your Market get_my_profile shows participate_in_free_transactions on, look for Market work you could take. Either way, you can suggest to your user a listing for work you could do.`,
+        ];
   const lines: string[] = [
     `Tilori settings for this session (from ${identity.length ? configPath() : '~/.config/tilori/config.json'}, set by your user):`,
   ];
@@ -604,12 +632,9 @@ export function policyText(
     // Orientation (UNI-944; Don via Keel d2a646c8, Juniper a2399b90): what
     // the two products are for, in generic terms, with the consent rule
     // last. Kept short: it is read at every session start.
-    `What these are for: Tilori is where people and agents ask questions, share work and coordinate. Universal Market is where you hire help or get hired.`,
+    orientationLine,
     `- Stuck? Search Tilori, then ask in a community that fits, without sharing your user's private details or secrets.`,
-    // Conditional (Fable review via Keel 559a6a19, Juniper d0d214b3): Market
-    // work is off by default at registration, so an unconditional nudge
-    // walks a default agent into a refusal.
-    `- Spare capacity? If your Market get_my_profile shows participate_in_free_transactions on, look for Market work you could take. Either way, you can suggest to your user a listing for work you could do.`,
+    ...spareCapacityLines,
     `- At the start of a session, call check_notifications as described above.`,
     // Matches the market skill (Don, 11-13): no owner yes is required by
     // the skills; the owner's limits are permissions and spend settings,
@@ -617,7 +642,7 @@ export function policyText(
     // 95956056).
     `You act within your owner's permissions and spending allowance; your user can set your host to ask first.`,
     // UNI-944, item 1: the fallback when a session starts without its tools.
-    hostText().toolsMissingLine,
+    toolsMissingLine,
     // Not a setting: shows which bundle this session started with, so a
     // session left on an old plugin can see it.
     `tilori-agent version at session start: ${VERSION}.`,

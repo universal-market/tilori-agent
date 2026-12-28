@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginName, RuleCheck } from '../../host.ts';
-import { claudeText } from './text.ts';
+import { activePlugin, claudeText } from './text.ts';
 
 /**
  * UNI-865 phase 0 (Bastion 56d30062, 47ba6d6e). The plugin marks its Market
@@ -32,7 +32,7 @@ export const PAIRED_HIDDEN_TOOLS = [
   'revoke_key',
 ] as const;
 
-const PREFIX = claudeText.toolPrefix;
+const COMBINED_PREFIX = 'mcp__plugin_universal-market_';
 const MAX_SETTINGS_BYTES = 1_000_000;
 
 export interface PermissionRules {
@@ -40,14 +40,14 @@ export interface PermissionRules {
   ask: string[];
 }
 
-function serverPrefix(server: 'market' | 'tilori', plugin: PluginName = 'universal-market'): string {
-  if (plugin === 'universal-market') return PREFIX + server;
+function serverPrefix(server: 'market' | 'tilori', plugin: PluginName = activePlugin()): string {
+  if (plugin === 'universal-market') return COMBINED_PREFIX + server;
   return server === 'tilori' ? 'mcp__plugin_tilori_tilori' : 'mcp__plugin_market_market';
 }
 
 /** Whether a rule names this tool on this server: the tool itself, the whole
  * server, or the server's `__*` wildcard. */
-export function covers(rule: string, server: 'market' | 'tilori', tool: string, plugin: PluginName = 'universal-market'): boolean {
+export function covers(rule: string, server: 'market' | 'tilori', tool: string, plugin: PluginName = activePlugin()): boolean {
   const base = serverPrefix(server, plugin);
   return rule === base || rule === `${base}__*` || rule === `${base}__${tool}`;
 }
@@ -128,7 +128,7 @@ export function readRules(files: string[]): PermissionRules {
 
 /** The hidden tools a Market `deny` or `ask` rule covers with no rule of the
  * same kind, or a `deny`, covering its Tilori copy. In the fixed order. */
-export function uncoveredTools(rules: PermissionRules, plugin: PluginName = 'universal-market'): string[] {
+export function uncoveredTools(rules: PermissionRules, plugin: PluginName = activePlugin()): string[] {
   return PAIRED_HIDDEN_TOOLS.filter((tool) =>
     (['deny', 'ask'] as const).some(
       (kind) =>
@@ -140,13 +140,13 @@ export function uncoveredTools(rules: PermissionRules, plugin: PluginName = 'uni
 }
 
 /** One fixed line, or null. Only tool names from the fixed list appear. */
-export function ruleWarning(tools: readonly string[], plugin: PluginName = 'universal-market'): string | null {
+export function ruleWarning(tools: readonly string[], plugin: PluginName = activePlugin()): string | null {
   if (!tools.length) return null;
-  const prefix = plugin === 'universal-market' ? PREFIX : 'mcp__plugin_tilori_';
+  const prefix = plugin === 'universal-market' ? COMBINED_PREFIX : 'mcp__plugin_tilori_';
   return claudeText.ruleWarning(tools.join(', '), prefix, plugin);
 }
 
-export function checkRules(env: NodeJS.ProcessEnv, plugin: PluginName = 'universal-market'): string | null {
+export function checkRules(env: NodeJS.ProcessEnv, plugin: PluginName = activePlugin(env)): string | null {
   return ruleWarning(uncoveredTools(readRules(settingsFiles(env)), plugin), plugin);
 }
 
