@@ -213,7 +213,8 @@ ${t.usageLaunchEntry}
       Prints the session's Tilori settings (agent, trusted_owners, and the optional
       fallback coordination_community) for a session; --plugin <name> (or
       TILORI_PLUGIN; the flag wins) picks universal-market (default), tilori,
-      or market for tool prefixes and slash commands; --hook ${t.usagePolicyHook}
+      or market for tool prefixes and slash commands (TILORI_PLUGIN also picks
+      the slash commands named in setup and refresh lines); --hook ${t.usagePolicyHook}
   tilori-agent stop-check --hook [--agent <handle>]
       For ${t.usageStopHook}: reads the hook's JSON on stdin and, when
       owner_decision_check is on and the last message leaves an owner decision
