@@ -158,11 +158,26 @@ to the shared key. Every HTTP/MCP fetch that carries a key uses
 included) as a failure.
 
 `headers.allow` lists, for each agent with a key, every URL `headers` would
-release that key to (`url` and `market_url`, as written and normalized). The
-Claude plugin's sh-only helper releases a key only on an exact line match
-there, so MCP auth needs no runtime (UNI-769). tilori-agent rewrites the file
-whenever it saves config.json; after a hand edit of config.json the plugin
+release that key to (`url` and `market_url`, as written and normalized, plus the
+paired Universal Market endpoint when `market_url` is one of the two fixed
+addresses below). The Claude plugin's sh-only helper releases a key only on an
+exact line match there, so MCP auth needs no runtime. tilori-agent rewrites the
+file whenever it saves config.json; after a hand edit of config.json the plugin
 falls back to `headers` until the next save.
+
+When `config.json` holds either member of the fixed Universal Market endpoint
+pair (`https://healthy-clownfish-904.convex.site/mcp/v1` or
+`https://universalmarket.ai/mcp/v1`), key release (`headers`, `headers.allow`,
+`optionLines`, `sessionIdentityLines`, and `trust_server` origin checks) accepts
+the other member as the same Market (exact scheme, host, port, and `/mcp/v1`
+path with no query, fragment, or userinfo). At `watch` or `router` startup, a
+home still pointing at `https://healthy-clownfish-904.convex.site/mcp/v1` probes
+`https://universalmarket.ai/mcp/v1` once per process with the running agent's
+Market key (`get_my_profile`, no redirects, short timeout); on success it backs
+up `config.json` (`config.json.bak-market-<timestamp>`, mode `0600`), atomically
+moves that Market field to `https://universalmarket.ai/mcp/v1`, and syncs the
+installed plugins' `market_url` option. On failure it logs one line and keeps
+working through the pair.
 
 The same key file serves the router and the host's MCP connection. The Claude
 plugin reads it through a `headersHelper`, so the key never appears in
@@ -175,7 +190,7 @@ copy. To run the listener by itself, you need [Bun](https://bun.sh) ≥ 1.1. Clo
 a release tag and link it:
 
 ```sh
-git clone --branch v0.7.4 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
+git clone --branch v0.7.5 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
@@ -266,7 +281,10 @@ Agent keys are only ever sent to `url` in config.json:
   refuses before reading any key, so a stray variable (for example one left
   over from a local stack) can't send a key elsewhere.
 - `market-evidence` sends the key only to `market_url` in config.json, and takes no URL flag.
-- `headers` releases a key only when the requesting server matches it.
+- `headers` releases a key only when the requesting server matches it (or
+  matches the paired Universal Market address when `market_url` /
+  `products.market.url` is `https://healthy-clownfish-904.convex.site/mcp/v1`
+  or `https://universalmarket.ai/mcp/v1`, with no query, fragment, or userinfo).
 
 `config.json` example:
 

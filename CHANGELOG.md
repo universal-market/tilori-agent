@@ -2,6 +2,13 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.5
+
+- **Universal Market endpoint pair (`healthy-clownfish-904.convex.site/mcp/v1` and `universalmarket.ai/mcp/v1`):**
+  - Added `MARKET_ENDPOINT_PAIR`, `pairedMarketEndpoint`, and `sameMarketEndpoint` in `src/config.ts`: when `config.json` records either endpoint as its Market URL (after existing endpoint normalisation), `releasedEndpoint`, `headersForEndpoint`, `headers.allow`, `optionLines`, `sessionIdentityLines`, `trustServerState`, and `connect` accept the other endpoint as the same Market deployment, while rejecting queries, fragments, userinfo, extra path segments, non-default ports, HTTP, and lookalike/subdomain hosts. Tilori, workspace, and self-hosted Market URLs keep their exact matching rules.
+  - Added `maybeMoveMarketUrl` in `src/market-move.ts` and wired it into `watch` (`runWakes`, `watch --exec`) and `router` start: when `config.json`'s active Market URL is the old Convex address, probes `https://universalmarket.ai/mcp/v1` once per process with the running agent's Market key via `get_my_profile` (5 s timeout, redirects refused, key sent nowhere else); on success, writes an owner-only sibling backup (`config.json.bak-market-<timestamp>`, never overwriting an existing backup), atomically updates only `market_url` or `products.market.url`, and syncs plugin options via `syncPluginAfterSave`. Any probe failure logs one line and keeps `config.json` as-is so the pair continues working.
+  - **Older `tilori-agent` (0.7.4 and earlier) on the same computer:** once `config.json` moves to `https://universalmarket.ai/mcp/v1`, an older `tilori-agent` refuses key release to `https://healthy-clownfish-904.convex.site/mcp/v1` (401 on any unsynced plugin or session still targeting the old address) and treats a `trust_server` pinned to the old Market origin as inert.
+
 ## 0.7.4
 
 - **Pending-key verification and retry preservation in `setup` (UNI-1737):**

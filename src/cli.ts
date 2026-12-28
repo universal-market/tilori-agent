@@ -67,6 +67,7 @@ import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
 import { SetupInputError, awaitAgentKey, listPending, runSetup, type SetupOptions } from './setup.ts';
 import { finishRefresh, runRefresh } from './refresh.ts';
+import { maybeMoveMarketUrl } from './market-move.ts';
 import { runConnect } from './connect.ts';
 import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
 import { hostText } from './host-text.ts';
@@ -1449,6 +1450,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const agent = requireAgent(config, args, product);
         const exec = str(args, 'exec');
         if (!exec) throw new Error('watch needs --notify-lines or --exec "<command>".');
+        if (product !== 'tilori') {
+          const moved = await maybeMoveMarketUrl({ agent, product, config, log, signal });
+          if (moved.moved) config = moved.config;
+        }
         const settings = config.agents?.[agent] ?? {};
         const router = directRouter({ agent, config, url: str(args, 'url'), logger: log, product });
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
@@ -1458,10 +1463,23 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       case 'router': {
-        const config = loadConfig();
+        let config = loadConfig();
         keyUrl(config, str(args, 'url'));
         const handles = agentsWithKeys();
         if (!handles.length) throw new Error(`No agent keys in ${join(tiloriHome(), 'agents')}. Run tilori-agent init first.`);
+        const marketCandidate = [resolveAgent(config, undefined, 'market'), ...handles].find((h): h is string => {
+          if (!h) return false;
+          try {
+            credentialFor(config, 'market', h);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (marketCandidate) {
+          const moved = await maybeMoveMarketUrl({ agent: marketCandidate, config, log, signal });
+          if (moved.moved) config = moved.config;
+        }
         const legacy = !hasProductsConfig(config);
         let hasValidMarket = false;
         if (!legacy) {

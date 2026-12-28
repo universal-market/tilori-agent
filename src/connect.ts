@@ -9,6 +9,7 @@ import {
   loadConfig,
   productEndpoint,
   sameEndpoint,
+  sameMarketEndpoint,
   saveConfig,
 } from './config.ts';
 import { keyPath, readKey, tiloriHome, validateHandle, writeKey } from './keys.ts';
@@ -211,7 +212,7 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
     if (!current || !sameEndpoint(current, url)) {
       from = current?.host ?? existingTiloriRaw ?? 'another deployment';
       to = url.host;
-    } else if (!currentMarket || !sameEndpoint(currentMarket, market)) {
+    } else if (!currentMarket || !sameMarketEndpoint(currentMarket, market)) {
       from = `${url.host} with ${currentMarket ? `Market at ${currentMarket.host}` : 'no Market'}`;
       to = `Market at ${market.host}`;
     }
