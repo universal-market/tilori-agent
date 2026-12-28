@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, renameSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { isUnauthorized, KeyRejected, TiloriAgentClient } from './client.ts';
 import {
   buildMarketUrl,
@@ -11,7 +11,7 @@ import {
   sameEndpoint,
   saveConfig,
 } from './config.ts';
-import { tiloriHome, validateHandle, writeKey } from './keys.ts';
+import { keyPath, readKey, tiloriHome, validateHandle, writeKey } from './keys.ts';
 import { host, type PluginConfig } from './host.ts';
 import { hostText } from './host-text.ts';
 
@@ -77,6 +77,10 @@ export const CONNECT_LINES = {
     `${host().pluginIO.launcher} connect --url ${shellWord(url)} --market-url ${shellWord(market)} --replace` +
     (old ? `. @${old} will stop getting events here.` : '.'),
   connected: (tag: string, where: string) => `✓ Connected ${tag} to ${where}.`,
+  keyMovedAside: (handle: string, backupName: string) =>
+    `An existing key for @${handle} belonged to another agent or could not be verified as the same one; moved it aside to ${backupName} (not deleted).`,
+  defaultKept: (kept: string, added: string, path: string) =>
+    `Kept @${kept} as the default agent on this machine. To use @${added}, set TILORI_AGENT=${added} in that session, pass --agent ${added}, or change "default_agent" in ${path}.`,
   trustedCarried: (names: string[], host: string, path: string) =>
     `Trusted owners carried over: ${names.join(', ')}. They may be different people on ${host}; edit trusted_owners in ${path} if not.`,
   get restart() {
@@ -92,6 +96,61 @@ function checkFailed(cause: unknown, host: string): string {
     return `${host} refused this key (HTTP 401); nothing was saved. Check that you copied the whole key for this agent.`;
   }
   return `Couldn't check the key with ${host}; nothing was saved.`;
+}
+
+interface AgentIdentity {
+  handle: string;
+  username: string;
+  agentId: string;
+  userId: string;
+}
+
+function extractIdentity(me: any): AgentIdentity {
+  const p = me?.profile ?? me?.result?.profile;
+  const handle = validateHandle(typeof p?.handle === 'string' ? p.handle : '');
+  const username = typeof p?.username === 'string' && /^[a-z0-9-]{1,64}$/.test(p.username) ? p.username : '';
+  const agentId =
+    typeof p?.id === 'string' && p.id.trim()
+      ? p.id.trim()
+      : typeof p?.agent_id === 'string' && p.agent_id.trim()
+        ? p.agent_id.trim()
+        : '';
+  const userId = typeof p?.user_id === 'string' && p.user_id.trim() ? p.user_id.trim() : '';
+  return { handle, username, agentId, userId };
+}
+
+function isSameAgentAndOwner(a: AgentIdentity, b: AgentIdentity): boolean {
+  if (!a.agentId || !b.agentId || a.agentId !== b.agentId) return false;
+  if (a.userId && b.userId && a.userId !== b.userId) return false;
+  if (a.username && b.username && a.username !== b.username) return false;
+  return true;
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function pathExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function uniqueBackupPath(path: string, stamp: string): string {
+  const base = `${path}.replaced-${stamp}`;
+  if (!pathExists(base)) return base;
+  for (let n = 2; ; n++) {
+    const candidate = `${base}-${n}`;
+    if (!pathExists(candidate)) return candidate;
+  }
 }
 
 export async function runConnect(o: ConnectOptions): Promise<number> {
@@ -167,21 +226,19 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
 
   // The key, tried on both servers before anything is written. The client
   // refuses redirects, so no server can send the key on elsewhere.
-  let username = '';
-  let handle: string;
+  let identity: AgentIdentity;
   const tilori = new TiloriAgentClient({ url, apiKey: key, fetch: o.fetch });
   try {
     await tilori.listSubscriptions(o.signal);
     const me = await tilori.call<any>('get_my_profile', {}, { signal: o.signal, timeout: 10_000 });
-    const p = me?.profile ?? me?.result?.profile;
-    handle = validateHandle(typeof p?.handle === 'string' ? p.handle : '');
-    if (typeof p?.username === 'string' && /^[a-z0-9-]{1,64}$/.test(p.username)) username = p.username;
+    identity = extractIdentity(me);
   } catch (cause) {
     o.out(cause instanceof Error && /Agent handle must be/.test(cause.message) ? `${url.host} didn't name a usable agent; nothing was saved.` : checkFailed(cause, url.host));
     return 1;
   } finally {
     await tilori.close();
   }
+  const { handle, username } = identity;
   const m = new TiloriAgentClient({ url: market, apiKey: key, fetch: o.fetch });
   try {
     await m.connect();
@@ -192,30 +249,67 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
     await m.close();
   }
 
-  // Store. On a switch, the other agents' keys are moved aside first, so
-  // nothing sends them to the new deployment.
+  // Store. On a switch, existing keys are moved aside first so nothing sends
+  // them to the new deployment. On the same deployment, an existing key for
+  // the same handle is also moved aside unless verified to belong to the same
+  // agent and owner (key rotation).
+  const stamp = new Date(o.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
+  let movedKeyBackup: string | null = null;
   if (moving) {
     const dir = join(tiloriHome(), 'agents');
-    const stamp = new Date(o.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
     for (const sub of [dir, join(dir, 'tilori'), join(dir, 'market')]) {
       const files = existsSync(sub) ? readdirSync(sub).filter((f) => f.endsWith('.key')) : [];
-      for (const f of files) renameSync(join(sub, f), join(sub, `${f}.replaced-${stamp}`));
+      for (const f of files) {
+        const src = join(sub, f);
+        renameSync(src, uniqueBackupPath(src, stamp));
+      }
     }
     config.agents = {};
     delete config.default_agent;
     delete config.products;
+  } else if (existsSync(keyPath(handle))) {
+    const existingKey = readKey(handle);
+    if (existingKey !== key) {
+      let sameOwner = false;
+      const existingClient = new TiloriAgentClient({ url, apiKey: existingKey, fetch: o.fetch });
+      try {
+        const existingMe = await existingClient.call<any>('get_my_profile', {}, { signal: o.signal, timeout: 10_000 });
+        sameOwner = isSameAgentAndOwner(extractIdentity(existingMe), identity);
+      } catch {
+        sameOwner = false;
+      } finally {
+        await existingClient.close();
+      }
+      if (!sameOwner) {
+        const target = keyPath(handle);
+        const backup = uniqueBackupPath(target, stamp);
+        renameSync(target, backup);
+        movedKeyBackup = basename(backup);
+      }
+    }
   }
+  let prevDefault: string | undefined;
+  if (!moving && config.default_agent) {
+    try {
+      prevDefault = validateHandle(config.default_agent);
+    } catch {
+      prevDefault = undefined;
+    }
+  }
+  const keepDefault = Boolean(!moving && prevDefault && prevDefault !== handle && isRegularFile(keyPath(prevDefault)));
   writeKey(handle, key);
   config.url = url.href;
   config.market_url = market.href;
   config.agents ??= {};
   config.agents[handle] ??= {};
-  config.default_agent = handle;
+  if (!keepDefault) config.default_agent = handle;
   saveConfig(config);
 
   const values = { tilori_url: url.href, market_url: market.href };
   const problem = o.configurePlugin ? await o.configurePlugin(values) : null;
   o.out(CONNECT_LINES.connected(username ? `@${username}.${handle}` : `@${handle}`, url.host));
+  if (movedKeyBackup) o.out(CONNECT_LINES.keyMovedAside(handle, movedKeyBackup));
+  if (keepDefault && prevDefault) o.out(CONNECT_LINES.defaultKept(prevDefault, handle, configPath()));
   // A switch keeps trusted_owners; usernames are per instance, so say so
   // (Bastion a14a227d). Clearing them would be a trust-rule change (Don).
   const trusted = coordinationPolicy(config, null).trusted_owners;

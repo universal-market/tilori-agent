@@ -2,6 +2,17 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.4
+
+- **Pending-key verification and retry preservation in `setup` (UNI-1737):**
+  - Added `probePendingKey` in `src/setup.ts`: before deleting `pending/<handle>.json` when `/api/v1/agents/status` reports `gone` (HTTP 400/401/404), `pollClaim` and `runSetup` verify `p.api_key` once with `get_my_profile` on `p.origin` (`allowedUrl`, redirects refused).
+  - If `get_my_profile` succeeds, `finishClaim` recovers and stores the key and config (preserving an existing same-server `market_url` when `ans.market === undefined` and writing no `market_url` on a fresh Tilori-only workspace) and deletes the pending file.
+  - Only an explicit key refusal (HTTP 401/403) from `probePendingKey` deletes the pending file as expired; transient network errors, timeouts, or 5xx/429 responses keep `pending/<handle>.json` on disk (even past `expires_at`) and retry at slow-poll cadence in `pollClaim`, or throw in `runSetup` without deleting or overwriting the pending file.
+  - Transient `checkStatus` failures (`ans.kind === 'retry'`) also preserve `pending/<handle>.json` past `expires_at`; pending files are deleted on expiry only when the server is reachable and confirms the registration is still unclaimed (`pending`) or after `probePendingKey` confirms the key is not live.
+- **Multi-agent `connect` configuration hardening (UNI-1737):**
+  - `runConnect` in `src/connect.ts` now preserves an existing `config.default_agent` when connecting an additional agent on the same server (whenever the existing default differs from the connected handle and has a regular non-symlink key file), and explains how to select the newly added agent (`TILORI_AGENT`, `--agent`, or `default_agent` in `config.json`).
+  - When connecting with a different key for a handle that already has a key file on the same server (outside `--replace`), `runConnect` verifies the existing key via `get_my_profile` and moves it aside to `<handle>.key.replaced-<timestamp>` (with a unique suffix if needed, never deleting it) unless both keys are confirmed to belong to the same agent id and owner (key rotation).
+
 ## 0.7.3
 
 - **Keep pending `setup` registrations until `expires_at`, slow-poll after 15 min, resume cleanly, handle second `setup`, and delete expired pending files (UNI-1731):**

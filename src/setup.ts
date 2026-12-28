@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
-import { TiloriAgentClient } from './client.ts';
+import { isUnauthorized, KeyRejected, TiloriAgentClient } from './client.ts';
 import { syncPluginAfterSave } from './plugin-sync.ts';
 import {
   buildMarketUrl,
@@ -528,6 +528,80 @@ export async function checkStatus(p: PendingRegistration, o: HttpOptions = {}): 
   return { kind: 'claimed', handle, tilori, market };
 }
 
+export type ProbePendingResult =
+  | { kind: 'claimed'; handle: string; tilori: URL; owner: string | null }
+  | { kind: 'gone' }
+  | { kind: 'unusable'; why: string }
+  | { kind: 'retry'; why: string };
+
+/**
+ * Verifies a pending registration's API key once via `get_my_profile` on
+ * `p.origin` before deleting a `gone` pending file, so a late claim made
+ * before expiry can still be collected after the status row expires.
+ */
+export async function probePendingKey(
+  p: PendingRegistration,
+  o: Pick<PollClaimOptions, 'fetch' | 'signal' | 'ownerTimeoutMs' | 'log'>,
+): Promise<ProbePendingResult> {
+  let origin: URL;
+  let tilori: URL;
+  try {
+    origin = new URL(p.origin);
+    tilori = buildMcpUrl(p.origin);
+  } catch {
+    return { kind: 'unusable', why: 'its server URLs are not MCP endpoints' };
+  }
+  if (!allowedUrl(tilori, origin) || tilori.origin !== origin.origin) {
+    return { kind: 'unusable', why: 'its server URLs are not https' };
+  }
+  const client = new TiloriAgentClient({ url: tilori, apiKey: p.api_key, logger: o.log, fetch: o.fetch });
+  try {
+    const res = await client.call<any>(
+      'get_my_profile',
+      {},
+      { signal: o.signal, timeout: o.ownerTimeoutMs ?? OWNER_TIMEOUT_MS },
+    );
+    let handle: string;
+    try {
+      handle = setupHandle(String(res?.profile?.handle ?? ''));
+    } catch {
+      return { kind: 'unusable', why: 'the handle in it is invalid' };
+    }
+    const rawOwner = res?.profile?.username;
+    const owner =
+      typeof rawOwner === 'string' && USERNAME.test(rawOwner) && rawOwner.length >= 3 && rawOwner.length <= 20
+        ? rawOwner
+        : null;
+    return { kind: 'claimed', handle, tilori, owner };
+  } catch (cause) {
+    const rawStatus =
+      (cause as { status?: unknown; code?: unknown } | null)?.status ??
+      (cause as { code?: unknown } | null)?.code;
+    const httpStatus =
+      typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+        ? rawStatus
+        : undefined;
+    if (cause instanceof KeyRejected || isUnauthorized(cause) || httpStatus === 401 || httpStatus === 403) {
+      return { kind: 'gone' };
+    }
+    if (o.signal?.aborted || (cause as Error)?.name === 'AbortError') {
+      return { kind: 'retry', why: 'stopped' };
+    }
+    if (
+      (cause as Error)?.name === 'TimeoutError' ||
+      rawStatus === -32001 ||
+      (cause instanceof Error && /timed out/i.test(cause.message))
+    ) {
+      return { kind: 'retry', why: 'no answer in time' };
+    }
+    if (httpStatus === 429) return { kind: 'retry', why: 'rate limited' };
+    if (httpStatus !== undefined) return { kind: 'retry', why: `HTTP ${httpStatus}` };
+    return { kind: 'retry', why: 'unreachable' };
+  } finally {
+    await client.close();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Lines. Fixed words; the only variable parts are a handle and a username,
 // both checked against their rules.
@@ -595,6 +669,7 @@ export interface SetupOptions extends HttpOptions {
   /** Diagnostics (stderr). */
   log: (m: string) => void;
   platform?: NodeJS.Platform;
+  ownerTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -648,6 +723,7 @@ export async function runSetup(o: SetupOptions): Promise<number> {
   const existing = readPending(handle);
   if (existing) {
     const ans = await checkStatus(existing, o);
+    const logRedacted = (m: string) => o.log(redact(m, [existing.api_key]));
     if (ans.kind === 'claimed') {
       if (existsSync(keyPath(ans.handle))) {
         deletePending(existing.handle);
@@ -657,21 +733,64 @@ export async function runSetup(o: SetupOptions): Promise<number> {
       const line = await finishClaim(existing, ans, {
         fetch: o.fetch,
         signal: o.signal,
-        log: (m) => o.log(redact(m, [existing.api_key])),
+        ownerTimeoutMs: o.ownerTimeoutMs,
+        log: logRedacted,
       });
       deletePending(existing.handle);
       o.out(line);
       return 0;
     }
-    const currentNow = now();
-    if (ans.kind === 'gone' || ans.kind === 'unusable' || currentNow >= expiryFor(existing, currentNow)) {
+    if (ans.kind === 'gone') {
+      const probed = await probePendingKey(existing, {
+        fetch: o.fetch,
+        signal: o.signal,
+        ownerTimeoutMs: o.ownerTimeoutMs,
+        log: logRedacted,
+      });
+      if (probed.kind === 'claimed') {
+        if (existsSync(keyPath(probed.handle))) {
+          deletePending(existing.handle);
+          o.out(LINES.keyExists(probed.handle));
+          return 0;
+        }
+        const line = await finishClaim(
+          existing,
+          { kind: 'claimed', handle: probed.handle, tilori: probed.tilori, market: undefined },
+          {
+            fetch: o.fetch,
+            signal: o.signal,
+            ownerTimeoutMs: o.ownerTimeoutMs,
+            log: logRedacted,
+            knownOwner: probed.owner,
+          },
+        );
+        deletePending(existing.handle);
+        o.out(line);
+        return 0;
+      }
+      if (probed.kind === 'retry') {
+        throw new Error(
+          `Could not check the pending registration for @${handle}; kept the pending key. Try again once the server is reachable.`,
+        );
+      }
       deletePending(existing.handle);
-    } else if (matchesPendingSetup(existing, origin, claimOrigin, site)) {
-      o.out(LINES.link(handle));
-      o.out(existing.claim_url!);
-      if (!o.noBrowser) openBrowser(existing.claim_url!, o.log, o.platform);
-      o.out(LINES.waitFor(existing.expires_at, currentNow));
-      return 0;
+    } else {
+      const currentNow = now();
+      const expired = currentNow >= expiryFor(existing, currentNow);
+      if (ans.kind === 'retry' && expired) {
+        throw new Error(
+          `Could not check the pending registration for @${handle}; kept the pending key. Try again once the server is reachable.`,
+        );
+      }
+      if (ans.kind === 'unusable' || (ans.kind === 'pending' && expired)) {
+        deletePending(existing.handle);
+      } else if (matchesPendingSetup(existing, origin, claimOrigin, site)) {
+        o.out(LINES.link(handle));
+        o.out(existing.claim_url!);
+        if (!o.noBrowser) openBrowser(existing.claim_url!, o.log, o.platform);
+        o.out(LINES.waitFor(existing.expires_at, currentNow));
+        return 0;
+      }
     }
   }
   // Shown before registering: the claim page can't rename a surprise (Juniper).
@@ -803,19 +922,49 @@ export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> 
       return { result: 'claimed', handle: ans.handle };
     }
     if (ans.kind === 'gone') {
-      deletePending(p.handle);
-      await o.write(LINES.expired(p.handle));
-      return { result: 'expired' };
+      const probed = await probePendingKey(p, { fetch: o.fetch, signal: o.signal, ownerTimeoutMs: o.ownerTimeoutMs, log });
+      if (o.signal?.aborted) break;
+      if (probed.kind === 'claimed') {
+        if (existsSync(keyPath(probed.handle))) {
+          deletePending(p.handle);
+          await o.write(LINES.keyExists(probed.handle));
+          return { result: 'kept-existing' };
+        }
+        const line = await finishClaim(
+          p,
+          { kind: 'claimed', handle: probed.handle, tilori: probed.tilori, market: undefined },
+          { ...o, log, knownOwner: probed.owner },
+        );
+        deletePending(p.handle);
+        await o.write(line);
+        return { result: 'claimed', handle: probed.handle };
+      }
+      if (probed.kind === 'gone') {
+        deletePending(p.handle);
+        await o.write(LINES.expired(p.handle));
+        return { result: 'expired' };
+      }
+      if (probed.kind === 'unusable') {
+        deletePending(p.handle);
+        await o.write(LINES.unusable(p.handle, probed.why));
+        return { result: 'unusable' };
+      }
+      log(`could not verify pending key for @${p.handle} (${probed.why}); keeping pending file`);
     }
+    const retryFromProbe = ans.kind === 'gone';
     if (ans.kind === 'unusable') {
       deletePending(p.handle);
       await o.write(LINES.unusable(p.handle, ans.why));
       return { result: 'unusable' };
     }
     if (ans.kind === 'retry') log(`status check for @${p.handle} failed (${ans.why}); trying again`);
-    if (ans.pollAfterMs && o.pollIntervalMs === undefined) serverIntervalMs = ans.pollAfterMs;
+    if ((ans.kind === 'pending' || ans.kind === 'retry') && ans.pollAfterMs && o.pollIntervalMs === undefined) {
+      serverIntervalMs = ans.pollAfterMs;
+    }
     const currentNow = now();
-    if (currentNow >= expiry) {
+    const isRetry = ans.kind === 'retry' || retryFromProbe;
+    if (!isRetry && currentNow >= expiry) {
+      // Only delete on expiry when the server is reachable and confirmed pending.
       deletePending(p.handle);
       await o.write(LINES.expired(p.handle));
       return { result: 'expired' };
@@ -824,16 +973,19 @@ export async function pollClaim(o: PollClaimOptions): Promise<PollClaimOutcome> 
       return { result: 'cancelled' };
     }
     const baseMs = o.pollIntervalMs ?? serverIntervalMs;
+    const slowMs = o.slowPollIntervalMs ?? SLOW_POLL_MS;
     let sleepMs = baseMs;
-    if (currentNow >= fastUntil) {
-      const slowMs = o.slowPollIntervalMs ?? SLOW_POLL_MS;
+    if (retryFromProbe || currentNow >= expiry) {
+      sleepMs = Math.max(baseMs, slowMs);
+    } else if (currentNow >= fastUntil) {
       sleepMs = Math.max(baseMs, slowMs);
       if (!slowed) {
         slowed = true;
         log(`still waiting for @${p.handle} to be approved; checking every ${Math.round(sleepMs / 1000)} s until ${p.expires_at || new Date(expiry).toISOString()}`);
       }
     }
-    const remaining = Math.min(expiry, stopAt ?? Infinity) - currentNow;
+    const cap = isRetry ? (stopAt ?? Infinity) : Math.min(expiry, stopAt ?? Infinity);
+    const remaining = cap - currentNow;
     await wait(Math.max(0, Math.min(sleepMs, remaining)), o.signal);
     if (o.signal?.aborted) break;
     // Follow a replaced registration; stop on a removed file.
@@ -878,8 +1030,8 @@ function fastUntilFor(p: PendingRegistration, nowMs: number, fastWindowMs = CLAI
  * 0700, no symlinks, temp file then rename), the same as init. */
 async function finishClaim(
   p: PendingRegistration,
-  ans: Extract<StatusAnswer, { kind: 'claimed' }>,
-  o: Pick<PollClaimOptions, 'fetch' | 'signal' | 'ownerTimeoutMs' | 'log'>,
+  ans: { kind: 'claimed'; handle: string; tilori: URL; market?: URL | null },
+  o: Pick<PollClaimOptions, 'fetch' | 'signal' | 'ownerTimeoutMs' | 'log'> & { knownOwner?: string | null },
 ): Promise<string> {
   writeKey(ans.handle, p.api_key);
   const config = loadConfig();
@@ -896,7 +1048,7 @@ async function finishClaim(
   if (sameServer) {
     config.url = ans.tilori.href;
     if (ans.market) config.market_url = ans.market.href;
-    else if (config.market_url) {
+    else if (ans.market === null && config.market_url) {
       // The server just said it has no Market (a Tilori-only deployment), so a
       // market_url left from before would start a Market lane that can't work.
       delete config.market_url;
@@ -911,12 +1063,12 @@ async function finishClaim(
   // headers.allow for the sh-only helper is saveConfig's job (tilori-agent#91).
   saveConfig(config);
   // Name the owner (Bastion's must-have 3): a hijacked claim shows here.
-  const owner = await readOwner(ans.tilori, p.api_key, ans.handle, o);
+  const owner = o.knownOwner !== undefined ? o.knownOwner : await readOwner(ans.tilori, p.api_key, ans.handle, o);
   const host = ans.tilori.host === new URL(DEFAULT_ORIGIN).host ? '' : LINES.server(ans.tilori.host);
   // The plugin's address options follow config.json (UNI-882). One line:
   // the monitor flattens newlines.
   const synced = sameServer ? await syncPluginAfterSave(config) : [];
-  const hasMarket = ans.market !== null;
+  const hasMarket = ans.market === undefined ? Boolean(sameServer && config.market_url) : ans.market !== null;
   return (
     (owner ? LINES.live(owner, ans.handle, hasMarket) : LINES.connected(ans.handle, hasMarket)) +
     host +
