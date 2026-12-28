@@ -1,6 +1,6 @@
 import './setup.ts';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -9,7 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { main } from '../src/cli.ts';
 import { CONNECT_LINES, runConnect, shellWord, type ConnectOptions } from '../src/connect.ts';
 import { LAUNCHER } from '../src/hosts/claude/plugin-io.ts';
-import { HEADERS_ALLOW, loadConfig, saveConfig } from '../src/config.ts';
+import { configPath, HEADERS_ALLOW, loadConfig, saveConfig } from '../src/config.ts';
 import { keyPath, writeKey } from '../src/keys.ts';
 import { FakeTilori } from './fake-tilori.ts';
 import { allowHome } from './allow-home.ts';
@@ -24,14 +24,21 @@ import { allowHome } from './allow-home.ts';
  */
 
 const KEY = 'mcp_sk_connect_test_key_0123456789abcdef';
+const WREN_KEY = 'mcp_sk_connect_wren_key_0123456789abcdef';
 const OLD_KEY = 'mcp_sk_old_public_key_fedcba9876543210';
 const BODY_SECRET = 'server-said-this-in-the-body';
+type FakeProfile = { username: string; handle: string; id: string; user_id: string; kind: 'agent' };
+const DEFAULT_PROFILES: Record<string, FakeProfile> = {
+  [KEY]: { username: 'alice-chen', handle: 'plover', id: 'a1', user_id: 'u1', kind: 'agent' },
+  [WREN_KEY]: { username: 'alice-chen', handle: 'wren', id: 'a-wren', user_id: 'u1', kind: 'agent' },
+};
 const state = {
   tilori: 'ok' as 'ok' | '401' | '500' | 'redirect',
   market: 'ok' as 'ok' | '401',
   hits: 0,
   /** Authorization headers the "elsewhere" path saw. */
   elsewhere: [] as string[],
+  profiles: { ...DEFAULT_PROFILES } as Record<string, FakeProfile>,
 };
 const fake = new FakeTilori();
 let http: ReturnType<typeof Bun.serve>;
@@ -40,13 +47,13 @@ let tiloriUrl: string;
 let marketUrl: string;
 let home: string;
 
-const mcpServer = async (req: Request, profile: boolean) => {
+const mcpServer = async (req: Request, profile: FakeProfile | null) => {
   if (req.method === 'DELETE') return new Response(null, { status: 204 });
   const mcp = new Server({ name: 'fake', version: '1' }, { capabilities: { tools: {} } });
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }));
   mcp.setRequestHandler(CallToolRequestSchema, async (r) => {
     if (profile && r.params.name === 'get_my_profile') {
-      fake.profile = { profile: { username: 'alice-chen', handle: 'plover', id: 'a1', user_id: 'u1', kind: 'agent' } };
+      fake.profile = { profile };
     }
     return (await fake.callTool({ name: r.params.name, arguments: (r.params.arguments ?? {}) as any })) as any;
   });
@@ -66,16 +73,18 @@ beforeAll(() => {
         return new Response('nope', { status: 404 });
       }
       state.hits++;
-      const authed = req.headers.get('authorization') === `Bearer ${KEY}`;
+      const auth = req.headers.get('authorization') ?? '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+      const matchedProfile = state.profiles[token];
       if (url.pathname === '/mcp/tilori/v1') {
         if (state.tilori === 'redirect') return Response.redirect(`${origin}/elsewhere`, 307);
-        if (state.tilori === '401' || !authed) return new Response(`no ${BODY_SECRET} ${KEY}`, { status: 401 });
+        if (state.tilori === '401' || !matchedProfile) return new Response(`no ${BODY_SECRET} ${KEY}`, { status: 401 });
         if (state.tilori === '500') return new Response(`boom ${BODY_SECRET} ${KEY}`, { status: 500 });
-        return mcpServer(req, true);
+        return mcpServer(req, matchedProfile);
       }
       if (url.pathname === '/mcp/v1') {
-        if (state.market === '401' || !authed) return new Response(`no ${BODY_SECRET}`, { status: 401 });
-        return mcpServer(req, false);
+        if (state.market === '401' || !matchedProfile) return new Response(`no ${BODY_SECRET}`, { status: 401 });
+        return mcpServer(req, null);
       }
       return new Response('not found', { status: 404 });
     },
@@ -92,7 +101,13 @@ beforeEach(() => {
   allowHome(process.env.TILORI_HOME);
   delete process.env.TILORI_AGENT;
   delete process.env.TILORI_URL;
-  Object.assign(state, { tilori: 'ok', market: 'ok', hits: 0, elsewhere: [] });
+  Object.assign(state, {
+    tilori: 'ok',
+    market: 'ok',
+    hits: 0,
+    elsewhere: [],
+    profiles: { ...DEFAULT_PROFILES },
+  });
 });
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
@@ -374,4 +389,88 @@ describe('connect from the command line', () => {
     expect(ok.code).toBe(0);
     expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
   }, 30_000);
+});
+
+describe('UNI-1737: safe multi-agent connect', () => {
+  test('M3-1: connecting a second agent on the same server keeps default_agent when a regular key exists, and switches when missing or symlinked', async () => {
+    const first = await connect({ key: WREN_KEY });
+    expect(first.code).toBe(0);
+    expect(loadConfig().default_agent).toBe('wren');
+    expect(readFileSync(keyPath('wren'), 'utf8').trim()).toBe(WREN_KEY);
+
+    const second = await connect({ key: KEY });
+    expect(second.code).toBe(0);
+    expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
+    const cfg = loadConfig();
+    expect(cfg.default_agent).toBe('wren');
+    expect(Object.keys(cfg.agents ?? {}).sort()).toEqual(['plover', 'wren']);
+    expect(second.out).toContain(CONNECT_LINES.defaultKept('wren', 'plover', configPath()));
+    expect(second.out).toContain('TILORI_AGENT=plover');
+    expect(second.out).toContain('--agent plover');
+    expect(second.out).toContain('"default_agent"');
+
+    // When default_agent has no key file, connecting plover sets default_agent to plover.
+    rmSync(keyPath('wren'));
+    saveConfig({ url: tiloriUrl, market_url: marketUrl, default_agent: 'wren', agents: { wren: {} } });
+    const missingKey = await connect({ key: KEY });
+    expect(missingKey.code).toBe(0);
+    expect(loadConfig().default_agent).toBe('plover');
+    expect(missingKey.out).not.toContain('as the default agent on this machine');
+
+    // When default_agent has a symlinked key file, connecting plover sets default_agent to plover.
+    const outsideKey = join(home, 'outside.key');
+    writeFileSync(outsideKey, WREN_KEY + '\n', { mode: 0o600 });
+    mkdirSync(join(process.env.TILORI_HOME!, 'agents'), { recursive: true, mode: 0o700 });
+    symlinkSync(outsideKey, keyPath('wren'));
+    saveConfig({ url: tiloriUrl, market_url: marketUrl, default_agent: 'wren', agents: { wren: {}, plover: {} } });
+    const symKey = await connect({ key: KEY });
+    expect(symKey.code).toBe(0);
+    expect(loadConfig().default_agent).toBe('plover');
+  });
+
+  test('M3-2: connecting a different agent or owner with the same handle moves the existing key aside instead of overwriting it', async () => {
+    const stamp = '2026-12-28T12-00-00-000Z';
+    const fixedNow = () => Date.parse('2026-12-28T12:00:00Z');
+
+    // 2a: Different agent id -> moves OLD_KEY aside to .replaced-<stamp>
+    state.profiles[OLD_KEY] = { username: 'alice-chen', handle: 'plover', id: 'a-old', user_id: 'u1', kind: 'agent' };
+    writeKey('plover', OLD_KEY);
+    saveConfig({ url: tiloriUrl, market_url: marketUrl, default_agent: 'plover', agents: { plover: {} } });
+    const diffId = await connect({ key: KEY, now: fixedNow });
+    expect(diffId.code).toBe(0);
+    expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
+    expect(filesWith(OLD_KEY)).toEqual([`agents/plover.key.replaced-${stamp}`]);
+    expect(diffId.out).toContain(CONNECT_LINES.keyMovedAside('plover', `plover.key.replaced-${stamp}`));
+    expect(diffId.out).not.toContain(OLD_KEY);
+    expect(diffId.out).not.toContain(KEY);
+
+    // 2b: Different owner (user_id / username) even with same agent id -> moves aside with collision suffix -2
+    state.profiles[OLD_KEY] = { username: 'bob', handle: 'plover', id: 'a1', user_id: 'u-old', kind: 'agent' };
+    writeKey('plover', OLD_KEY);
+    const diffOwner = await connect({ key: KEY, now: fixedNow });
+    expect(diffOwner.code).toBe(0);
+    expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
+    expect(readFileSync(`${keyPath('plover')}.replaced-${stamp}`, 'utf8').trim()).toBe(OLD_KEY);
+    expect(readFileSync(`${keyPath('plover')}.replaced-${stamp}-2`, 'utf8').trim()).toBe(OLD_KEY);
+    expect(diffOwner.out).toContain(CONNECT_LINES.keyMovedAside('plover', `plover.key.replaced-${stamp}-2`));
+
+    // 2c: Revoked / 401 OLD_KEY -> cannot verify same agent, moves aside to .replaced-<stamp>-3
+    delete state.profiles[OLD_KEY];
+    writeKey('plover', OLD_KEY);
+    const revoked = await connect({ key: KEY, now: fixedNow });
+    expect(revoked.code).toBe(0);
+    expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
+    expect(readFileSync(`${keyPath('plover')}.replaced-${stamp}-3`, 'utf8').trim()).toBe(OLD_KEY);
+    expect(revoked.out).toContain(CONNECT_LINES.keyMovedAside('plover', `plover.key.replaced-${stamp}-3`));
+
+    // 2d: Key rotation (different key for EXACT SAME agent id and owner) -> replaces cleanly without backup
+    const rotatedOld = 'mcp_sk_rotated_old_key_0123456789';
+    state.profiles[rotatedOld] = { username: 'alice-chen', handle: 'plover', id: 'a1', user_id: 'u1', kind: 'agent' };
+    writeKey('plover', rotatedOld);
+    const rotated = await connect({ key: KEY, now: fixedNow });
+    expect(rotated.code).toBe(0);
+    expect(readFileSync(keyPath('plover'), 'utf8').trim()).toBe(KEY);
+    expect(filesWith(rotatedOld)).toEqual([]);
+    expect(rotated.out).not.toContain('moved it aside');
+  });
 });

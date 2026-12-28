@@ -59,10 +59,13 @@ type StatusMode =
   | 'bad-market-path'
   | 'garbage-then-claimed'
   | '500-then-claimed'
+  | '500'
   | 'bad-handle';
+type ProfileMode = 'ok' | '401' | '500' | '500-then-ok' | 'bad-handle';
 const state = {
   register: 'ok' as RegisterMode,
   status: 'pending-then-claimed' as StatusMode,
+  profileMode: 'ok' as ProfileMode,
   pendingPolls: 2,
   pollAfterSeconds: 5,
   registerId: 'reg-1',
@@ -76,6 +79,7 @@ const state = {
   statusAuth: [] as string[],
   profile: { username: 'don-zheng', handle: 'wren' } as { username: unknown; handle: string },
   profileCalls: 0,
+  mcpHttpCalls: 0,
 };
 const fake = new FakeTilori();
 let http: ReturnType<typeof Bun.serve>;
@@ -150,6 +154,8 @@ beforeAll(() => {
           case '500-then-claimed':
             if (n === 1) return new Response(`boom ${KEY}`, { status: 500 });
             return claimed(own);
+          case '500':
+            return new Response(`boom ${KEY}`, { status: 500 });
         }
         if (n <= state.pendingPolls) {
           return new Response(JSON.stringify({ status: 'pending', poll_after_seconds: state.pollAfterSeconds }), { status: 200 });
@@ -162,12 +168,22 @@ beforeAll(() => {
       if (url.pathname === '/mcp/tilori/v1') {
         if (req.headers.get('authorization') !== `Bearer ${KEY}`) return new Response(`no ${KEY}`, { status: 401 });
         if (req.method === 'DELETE') return new Response(null, { status: 204 });
+        state.mcpHttpCalls++;
+        if (state.profileMode === '401') return new Response(`no ${KEY}`, { status: 401 });
+        if (state.profileMode === '500') return new Response(`boom ${KEY}`, { status: 500 });
+        if (state.profileMode === '500-then-ok' && state.mcpHttpCalls === 1) {
+          return new Response(`boom ${KEY}`, { status: 500 });
+        }
         const mcp = new Server({ name: 'fake-tilori', version: '1' }, { capabilities: { tools: {} } });
         mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }));
         mcp.setRequestHandler(CallToolRequestSchema, async (r) => {
           if (r.params.name === 'get_my_profile') {
             state.profileCalls++;
-            fake.profile = { profile: { ...state.profile, id: 'a1', user_id: 'u1', kind: 'agent' }, permissions: { create_posts: true, vote_on_posts: true } };
+            const prof =
+              state.profileMode === 'bad-handle'
+                ? { ...state.profile, handle: 'bad handle!' }
+                : state.profile;
+            fake.profile = { profile: { ...prof, id: 'a1', user_id: 'u1', kind: 'agent' }, permissions: { create_posts: true, vote_on_posts: true } };
           }
           return (await fake.callTool({ name: r.params.name, arguments: (r.params.arguments ?? {}) as any })) as any;
         });
@@ -192,6 +208,7 @@ beforeEach(() => {
   Object.assign(state, {
     register: 'ok',
     status: 'pending-then-claimed',
+    profileMode: 'ok',
     pendingPolls: 2,
     pollAfterSeconds: 5,
     registerId: 'reg-1',
@@ -203,6 +220,7 @@ beforeEach(() => {
     statusAuth: [],
     profile: { username: 'don-zheng', handle: 'wren' },
     profileCalls: 0,
+    mcpHttpCalls: 0,
   });
 });
 afterEach(() => {
@@ -583,6 +601,7 @@ describe('watch: polling the claim', () => {
 
   test('a registration the server no longer has ends with the expired line and no key (expired registration)', async () => {
     state.status = 'gone';
+    state.profileMode = '401';
     await registered();
     const { outcome, lines, logs } = await poll('wren');
     expect(outcome).toEqual({ result: 'expired' });
@@ -1326,11 +1345,12 @@ describe('UNI-1731: long-lived pending claims, slow polling, resume, second setu
     }
   });
 
-  test('expiry cleanup: deletes pending file and emits LINES.expired when now reaches expires_at on pending, retry, or gone', async () => {
+  test('expiry cleanup: deletes pending file and emits LINES.expired when now reaches expires_at on pending or gone (401)', async () => {
     const t0 = Date.now();
-    for (const modeName of ['pending-then-claimed', '500-then-claimed', 'gone'] as const) {
+    for (const modeName of ['pending-then-claimed', 'gone'] as const) {
       rmSync(pendingPath('wren'), { force: true });
       state.status = modeName;
+      state.profileMode = modeName === 'gone' ? '401' : 'ok';
       state.statusCalls = 0;
       state.pendingPolls = 1000;
       await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
@@ -1442,8 +1462,9 @@ describe('UNI-1731: long-lived pending claims, slow polling, resume, second setu
       expect(readPending('wren')!.id).toBe('reg-2');
       expect(outExpired[1]).toContain('registration=reg-2');
 
-      // Server says 'gone': deletes stale file and registers fresh.
+      // Server says 'gone' and key probe gets 401: deletes stale file and registers fresh.
       state.status = 'gone';
+      state.profileMode = '401';
       state.registerId = 'reg-3';
       const outGone: string[] = [];
       await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 3000, out: (l) => void outGone.push(l), log: () => {} });
@@ -1525,5 +1546,264 @@ describe('UNI-1731: long-lived pending claims, slow polling, resume, second setu
     expect(formatClaimLifetime(new Date(t0 + 90_000).toISOString(), t0)).toBe('about a minute');
     expect(formatClaimLifetime(new Date(t0 - 1000).toISOString(), t0)).toBe('24 hours');
     expect(formatClaimLifetime('not-a-date', t0)).toBe('24 hours');
+  });
+});
+
+describe('UNI-1737: pending-key verification before deletion and retry preservation', () => {
+  test('M2-1: late claim collected after 24h when status returns 404 (fresh Tilori-only workspace vs preserved same-server market_url)', async () => {
+    const t0 = Date.now();
+    // 1a: Fresh Tilori-only workspace (no market_url written)
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    const reg = readPending('wren')!;
+    writePending({
+      ...reg,
+      created_at: new Date(t0).toISOString(),
+      expires_at: new Date(t0 + 24 * 3600_000).toISOString(),
+    });
+    state.status = 'gone';
+    state.profileMode = 'ok';
+    state.profileCalls = 0;
+    const { outcome, lines, logs } = await poll('wren', { now: () => t0 + 25 * 3600_000 });
+    expect(outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(state.profileCalls).toBe(1);
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+    expect(mode(keyPath('wren'))).toBe('600');
+    expect(loadConfig()).toEqual({
+      url: `${origin}/mcp/tilori/v1`,
+      default_agent: 'wren',
+      agents: { wren: {} },
+    });
+    expect('market_url' in loadConfig()).toBe(false);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(lines).toEqual([LINES.live('don-zheng', 'wren', false) + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+    noSecret(lines.join('\n'), logs.join('\n'));
+
+    // 1b: Existing config.market_url on the same server is preserved (not deleted)
+    rmSync(keyPath('wren'), { force: true });
+    writeKey('sol', 'mcp_sk_sol_key_0123456789');
+    saveConfig({
+      url: `${origin}/mcp/tilori/v1`,
+      market_url: `${origin}/mcp/v1`,
+      default_agent: 'sol',
+      agents: { sol: {} },
+    });
+    state.status = 'pending-then-claimed';
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    state.status = 'gone';
+    state.profileCalls = 0;
+    const res2 = await poll('wren', { now: () => t0 + 25 * 3600_000 });
+    expect(res2.outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(loadConfig()).toEqual({
+      url: `${origin}/mcp/tilori/v1`,
+      market_url: `${origin}/mcp/v1`,
+      default_agent: 'sol',
+      agents: { sol: {}, wren: {} },
+    });
+    expect(res2.lines).toEqual([LINES.live('don-zheng', 'wren', true) + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+
+    // 1c: Existing key for probed handle is never overwritten
+    rmSync(keyPath('wren'), { force: true });
+    rmSync(configPath(), { force: true });
+    state.status = 'pending-then-claimed';
+    await runSetup({ handle: 'newagent', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    writeKey('wren', 'mcp_sk_existing_key_preserve');
+    state.status = 'gone';
+    const res3 = await poll('newagent', { now: () => t0 + 25 * 3600_000 });
+    expect(res3.outcome).toEqual({ result: 'kept-existing' });
+    expect(res3.lines).toEqual([LINES.keyExists('wren')]);
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe('mcp_sk_existing_key_preserve\n');
+    expect(existsSync(pendingPath('newagent'))).toBe(false);
+
+    // 1d: Bad handle from probe returns unusable and deletes pending file
+    rmSync(keyPath('wren'), { force: true });
+    state.status = 'pending-then-claimed';
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    state.status = 'gone';
+    state.profileMode = 'bad-handle';
+    const res4 = await poll('wren', { now: () => t0 + 25 * 3600_000 });
+    expect(res4.outcome).toEqual({ result: 'unusable' });
+    expect(res4.lines).toEqual([LINES.unusable('wren', 'the handle in it is invalid')]);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+  });
+
+  test('M2-2: truly expired registration (status 404 and get_my_profile 401) deletes pending file and emits LINES.expired', async () => {
+    const t0 = Date.now();
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    state.status = 'gone';
+    state.profileMode = '401';
+    const { outcome, lines, logs } = await poll('wren', { now: () => t0 + 25 * 3600_000 });
+    expect(outcome).toEqual({ result: 'expired' });
+    expect(lines).toEqual([LINES.expired('wren')]);
+    expect(state.profileCalls).toBe(0);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(existsSync(keyPath('wren'))).toBe(false);
+    noSecret(lines.join('\n'), logs.join('\n'));
+  });
+
+  test('M2-3: network errors and 5xx keep pending file even past expires_at and recover when server answers', async () => {
+    const t0 = Date.now();
+    // 3a: status 404 + get_my_profile 500 keeps pending file past expiry, sleeps slowMs (not 0), then recovers
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    const reg = readPending('wren')!;
+    writePending({ ...reg, created_at: new Date(t0).toISOString(), expires_at: new Date(t0 + 10_000).toISOString() });
+    state.status = 'gone';
+    state.profileMode = '500';
+    let fakeNow = t0 + 20_000;
+    const sleeps: number[] = [];
+    const cancelled = await poll('wren', {
+      now: () => fakeNow,
+      slowPollIntervalMs: 30_000,
+      deadlineMs: 40_000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+    });
+    expect(cancelled.outcome).toEqual({ result: 'cancelled' });
+    expect(cancelled.lines).toEqual([]);
+    expect(sleeps).toEqual([30_000, 10_000]);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+    expect(cancelled.logs.some((l) => l.includes('could not verify pending key for @wren (HTTP 500); keeping pending file'))).toBe(true);
+    noSecret(cancelled.logs.join('\n'));
+
+    // Now probe recovers (500-then-ok) -> claims key
+    state.profileMode = '500-then-ok';
+    state.mcpHttpCalls = 0;
+    const recovered = await poll('wren', {
+      now: () => t0 + 20_000,
+      slowPollIntervalMs: 10,
+    });
+    expect(recovered.outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+
+    // 3b: status 404 + get_my_profile network error keeps pending file past expiry and recovers
+    rmSync(keyPath('wren'), { force: true });
+    rmSync(configPath(), { force: true });
+    state.status = 'pending-then-claimed';
+    state.profileMode = 'ok';
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    writePending({ ...readPending('wren')!, created_at: new Date(t0).toISOString(), expires_at: new Date(t0 + 10_000).toISOString() });
+    state.status = 'gone';
+    let mcpDown = true;
+    const flakyFetch = (async (input: any, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (mcpDown && u.includes('/mcp/tilori/v1')) throw new TypeError('fetch failed');
+      return fetch(input, init);
+    }) as typeof fetch;
+    const netRec = await poll('wren', {
+      now: () => t0 + 20_000,
+      slowPollIntervalMs: 10,
+      fetch: flakyFetch,
+      sleep: async () => {
+        expect(existsSync(pendingPath('wren'))).toBe(true);
+        mcpDown = false;
+      },
+    });
+    expect(netRec.outcome).toEqual({ result: 'claimed', handle: 'wren' });
+    expect(netRec.logs.some((l) => l.includes('keeping pending file'))).toBe(true);
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+
+    // 3c: status 500 or network error past expires_at keeps pending file (never deletes on transient failure)
+    rmSync(keyPath('wren'), { force: true });
+    rmSync(configPath(), { force: true });
+    state.status = 'pending-then-claimed';
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    writePending({ ...readPending('wren')!, created_at: new Date(t0).toISOString(), expires_at: new Date(t0 + 10_000).toISOString() });
+    state.status = '500';
+    let statusNow = t0 + 20_000;
+    const statusSleeps: number[] = [];
+    const status500 = await poll('wren', {
+      now: () => statusNow,
+      slowPollIntervalMs: 30_000,
+      deadlineMs: 40_000,
+      sleep: async (ms) => {
+        statusSleeps.push(ms);
+        statusNow += ms;
+      },
+    });
+    expect(status500.outcome).toEqual({ result: 'cancelled' });
+    expect(status500.lines).toEqual([]);
+    expect(statusSleeps).toEqual([30_000, 10_000]);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+
+    // And network error on status past expires_at keeps pending file too
+    let netNow = t0 + 20_000;
+    const statusNetErr = await poll('wren', {
+      now: () => netNow,
+      slowPollIntervalMs: 10,
+      deadlineMs: 15,
+      fetch: (async () => {
+        throw new TypeError('fetch failed');
+      }) as unknown as typeof fetch,
+      sleep: async (ms) => {
+        netNow += ms;
+      },
+    });
+    expect(statusNetErr.outcome).toEqual({ result: 'cancelled' });
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+  });
+
+  test('M2-4: runSetup second run probes on gone, preserves pending on retry/500, and re-registers only on 401', async () => {
+    const t0 = Date.now();
+    // 4a: status 404 + get_my_profile 200 -> finishes claim without registering again
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    expect(state.registers).toBe(1);
+    state.status = 'gone';
+    state.profileMode = 'ok';
+    const outClaimed: string[] = [];
+    const codeClaimed = await runSetup({
+      handle: 'wren',
+      origin,
+      noBrowser: true,
+      now: () => t0 + 25 * 3600_000,
+      out: (l) => void outClaimed.push(l),
+      log: () => {},
+    });
+    expect(codeClaimed).toBe(0);
+    expect(state.registers).toBe(1);
+    expect(readFileSync(keyPath('wren'), 'utf8')).toBe(KEY + '\n');
+    expect(existsSync(pendingPath('wren'))).toBe(false);
+    expect(outClaimed).toEqual([LINES.live('don-zheng', 'wren', false) + LINES.server(new URL(origin).host) + LINES.decisionCheck]);
+
+    // 4b: status 404 + get_my_profile 500 -> rejects and keeps pending file untouched
+    rmSync(keyPath('wren'), { force: true });
+    rmSync(configPath(), { force: true });
+    state.status = 'pending-then-claimed';
+    await runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0, out: () => {}, log: () => {} });
+    expect(state.registers).toBe(2);
+    state.status = 'gone';
+    state.profileMode = '500';
+    await expect(
+      runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 25 * 3600_000, out: () => {}, log: () => {} }),
+    ).rejects.toThrow(/kept the pending key/);
+    expect(state.registers).toBe(2);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+
+    // 4c: status 500 past expires_at -> rejects and keeps pending file untouched
+    state.status = '500';
+    await expect(
+      runSetup({ handle: 'wren', origin, noBrowser: true, now: () => t0 + 25 * 3600_000, out: () => {}, log: () => {} }),
+    ).rejects.toThrow(/kept the pending key/);
+    expect(state.registers).toBe(2);
+    expect(existsSync(pendingPath('wren'))).toBe(true);
+
+    // 4d: status 404 + get_my_profile 401 -> deletes stale pending file and registers fresh
+    state.status = 'gone';
+    state.profileMode = '401';
+    state.registerId = 'reg-fresh';
+    const outFresh: string[] = [];
+    const codeFresh = await runSetup({
+      handle: 'wren',
+      origin,
+      noBrowser: true,
+      now: () => t0 + 25 * 3600_000,
+      out: (l) => void outFresh.push(l),
+      log: () => {},
+    });
+    expect(codeFresh).toBe(0);
+    expect(state.registers).toBe(3);
+    expect(readPending('wren')!.id).toBe('reg-fresh');
+    expect(outFresh[1]).toContain('registration=reg-fresh');
   });
 });
