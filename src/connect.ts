@@ -196,6 +196,7 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
   // over without --replace.
   const config = loadConfig();
   let moving = false;
+  let currentMarket: URL | null = null;
   const existingTiloriRaw = config.products?.tilori?.url ?? config.url;
   const existingMarketRaw = config.products?.market?.url ?? config.market_url;
   if (existingTiloriRaw || existingMarketRaw) {
@@ -203,7 +204,6 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
     try {
       current = productEndpoint(config, 'tilori');
     } catch {}
-    let currentMarket: URL | null = null;
     try {
       currentMarket = productEndpoint(config, 'market');
     } catch {}
@@ -298,15 +298,25 @@ export async function runConnect(o: ConnectOptions): Promise<number> {
     }
   }
   const keepDefault = Boolean(!moving && prevDefault && prevDefault !== handle && isRegularFile(keyPath(prevDefault)));
+  // A home on one Market pair member stays on that member unless --replace
+  // is moving it; when the requested endpoint is identical, preserve the
+  // normalized requested href as before.
+  const keepCurrentMarket =
+    !moving &&
+    currentMarket !== null &&
+    sameMarketEndpoint(currentMarket, market) &&
+    !sameEndpoint(currentMarket, market);
+  const persistedMarketUrl = keepCurrentMarket && currentMarket ? currentMarket.href : market.href;
+
   writeKey(handle, key);
   config.url = url.href;
-  config.market_url = market.href;
+  config.market_url = persistedMarketUrl;
   config.agents ??= {};
   config.agents[handle] ??= {};
   if (!keepDefault) config.default_agent = handle;
   saveConfig(config);
 
-  const values = { tilori_url: url.href, market_url: market.href };
+  const values = { tilori_url: url.href, market_url: persistedMarketUrl };
   const problem = o.configurePlugin ? await o.configurePlugin(values) : null;
   o.out(CONNECT_LINES.connected(username ? `@${username}.${handle}` : `@${handle}`, url.host));
   if (movedKeyBackup) o.out(CONNECT_LINES.keyMovedAside(handle, movedKeyBackup));

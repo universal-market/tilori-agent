@@ -239,6 +239,15 @@ describe('one fixed Market endpoint pair', () => {
         // non-default port
         'https://universalmarket.ai:8443/mcp/v1',
         'https://healthy-clownfish-904.convex.site:8443/mcp/v1',
+        // upper-case path, percent-encoded path, trailing-dot host, punycode lookalike
+        'https://universalmarket.ai/MCP/v1',
+        'https://healthy-clownfish-904.convex.site/MCP/v1',
+        'https://universalmarket.ai/mcp/%761',
+        'https://healthy-clownfish-904.convex.site/mcp/%761',
+        'https://universalmarket.ai./mcp/v1',
+        'https://healthy-clownfish-904.convex.site./mcp/v1',
+        'https://xn--universalmarket-5fb.ai/mcp/v1',
+        'https://xn--healthy-clownfish-904-5fb.convex.site/mcp/v1',
         // lookalike hosts and subdomains
         'https://universalmarket.ai.example.com/mcp/v1',
         'https://xuniversalmarket.ai/mcp/v1',
@@ -250,6 +259,34 @@ describe('one fixed Market endpoint pair', () => {
       for (const bad of nearMisses) {
         expect([stored, bad, releasedEndpoint(cfg, bad)]).toEqual([stored, bad, null]);
         expect(() => headersForEndpoint(cfg, bad, 'wren')).toThrow(/Refusing/);
+      }
+    }
+  });
+
+  test('query strings and fragments on the requested URL are released like the configured endpoint', () => {
+    writeKey('wren', KEY);
+    const genericCfg: TiloriConfig = {
+      url: TILORI_URL,
+      market_url: 'https://market.example/mcp/v1',
+      default_agent: 'wren',
+    };
+    for (const url of [
+      'https://market.example/mcp/v1?foo=bar',
+      'https://market.example/mcp/v1#frag',
+      'https://market.example/mcp/v1?foo=bar#frag',
+    ]) {
+      expect(releasedEndpoint(genericCfg, url)).toBe('market');
+      expect(headersForEndpoint(genericCfg, url, 'wren')).toEqual({ Authorization: `Bearer ${KEY}` });
+    }
+
+    for (const stored of [OLD_M, NEW_M]) {
+      const cfg: TiloriConfig = { url: TILORI_URL, market_url: stored, default_agent: 'wren' };
+      for (const base of [OLD_M, NEW_M]) {
+        for (const suffix of ['?foo=bar', '#frag', '?foo=bar#frag']) {
+          const asked = `${base}${suffix}`;
+          expect(releasedEndpoint(cfg, asked)).toBe('market');
+          expect(headersForEndpoint(cfg, asked, 'wren')).toEqual({ Authorization: `Bearer ${KEY}` });
+        }
       }
     }
   });
@@ -335,20 +372,68 @@ describe('one fixed Market endpoint pair', () => {
     };
     expect(trustServerState(selfHostedTrustNew, 'market').on).toBe(false);
 
-    // runConnect treats the paired Market address as the same deployment (no --replace needed).
+    // trustServerState for tilori stays off across the two pair origins (pair is Market only).
+    for (const [tiloriOrigin, trustOrigin] of [
+      [OLD_M_ORIGIN, NEW_M_ORIGIN],
+      [NEW_M_ORIGIN, OLD_M_ORIGIN],
+    ] as const) {
+      const prodTilori: TiloriConfig = {
+        default_agent: 'wren',
+        trust_server: { origin: trustOrigin },
+        products: { tilori: { url: `${tiloriOrigin}/mcp/tilori/v1`, key: 'separate' } },
+      };
+      expect(trustServerState(prodTilori, 'tilori').on).toBe(false);
+      expect(trustServerState(prodTilori).on).toBe(false);
+
+      const topTilori: TiloriConfig = {
+        url: `${tiloriOrigin}/mcp/tilori/v1`,
+        trust_server: { origin: trustOrigin },
+      };
+      expect(trustServerState(topTilori, 'tilori').on).toBe(false);
+      expect(trustServerState(topTilori).on).toBe(false);
+    }
+
+    // runConnect treats the paired Market address as the same deployment (no --replace needed)
+    // and keeps the stored OLD address in config.json and plugin values.
     writeKey('wren', KEY);
     saveConfig(oldCfg);
     const seen: Array<{ url: string; auth: string | null; method: string; tool?: string }> = [];
     const connectLines: string[] = [];
+    const connectPluginCalls: PluginValues[] = [];
     const code = await runConnect({
       url: TILORI_URL,
       marketUrl: NEW_M,
       key: KEY,
       fetch: mcpOkFetch(seen),
+      configurePlugin: async (v) => {
+        connectPluginCalls.push(v);
+        return null;
+      },
       out: (l) => connectLines.push(l),
     });
     expect(code).toBe(0);
     expect(connectLines[0]).toContain('Connected @alice.wren');
+    expect(loadConfig().market_url).toBe(OLD_M);
+    expect(connectPluginCalls).toEqual([{ tilori_url: TILORI_URL, market_url: OLD_M }]);
+
+    // Same check with no --market-url when the plugin option names the other pair member.
+    const noFlagLines: string[] = [];
+    const noFlagPluginCalls: PluginValues[] = [];
+    const noFlagCode = await runConnect({
+      url: TILORI_URL,
+      key: KEY,
+      fetch: mcpOkFetch(seen),
+      readPluginConfig: async () => ({ market_url: NEW_M, market_default: OLD_M }),
+      configurePlugin: async (v) => {
+        noFlagPluginCalls.push(v);
+        return null;
+      },
+      out: (l) => noFlagLines.push(l),
+    });
+    expect(noFlagCode).toBe(0);
+    expect(noFlagLines[0]).toContain('Connected @alice.wren');
+    expect(loadConfig().market_url).toBe(OLD_M);
+    expect(noFlagPluginCalls).toEqual([{ tilori_url: TILORI_URL, market_url: OLD_M }]);
 
     // A non-paired Market address is still refused without --replace.
     const refusedLines: string[] = [];
@@ -599,13 +684,9 @@ describe('old-address home end to end and fresh setup on new address', () => {
 
   test('fresh setup whose server answers with the new Market address works', async () => {
     const fake = new FakeTilori();
-    const pluginCalls: PluginValues[] = [];
     setPluginIO({
       read: async (id) => (id === PLUGIN_ID ? { tilori_default: TILORI_URL, market_default: OLD_M } : null),
-      configure: async (v) => {
-        pluginCalls.push(v);
-        return null;
-      },
+      configure: async () => null,
     });
 
     let srvOrigin = '';
