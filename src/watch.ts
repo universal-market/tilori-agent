@@ -14,6 +14,7 @@ import {
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir } from './keys.ts';
+import { maybeMoveMarketUrl } from './market-move.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import { followConfig, logIgnoredKeys } from './settings.ts';
 import type { Injector, WatchProduct } from './types.ts';
@@ -48,6 +49,8 @@ export interface RunWakesOptions {
   exitWithParent?: boolean;
   /** Limit this watcher to one product ('tilori' or 'market'). Absent watches both. */
   product?: WatchProduct;
+  /** Test seam: HTTP fetch used for one-time Market address verification. */
+  fetch?: typeof fetch;
   /**
    * Optional credentials for hosts that keep agent keys in their own store.
    * Only used in direct mode; if a running router serves `agent`, `runWakes`
@@ -76,6 +79,8 @@ export interface NotifyLinesOptions {
   update?: UpdateNotice;
   /** Limit this watcher to one product ('tilori' or 'market'). Absent watches both. */
   product?: WatchProduct;
+  /** Test seam: HTTP fetch used for one-time Market address verification. */
+  fetch?: typeof fetch;
   /**
    * Optional credentials for hosts that keep agent keys in their own store.
    * Only used in direct mode; if a running router serves `agent`, `runWakes`
@@ -314,22 +319,34 @@ export function directRouter(opts: NotifyLinesOptions): Router {
  */
 export async function runWakes(opts: RunWakesOptions): Promise<void> {
   const log = opts.logger ?? (() => {});
+  let config = opts.config;
   if (opts.product === 'market') {
     if (opts.credentials) resolveMarketWatchUrl(opts);
-    else credentialFor(opts.config, 'market', opts.agent);
-  } else if (!opts.credentials && opts.product === undefined && hasProductsConfig(opts.config)) {
+    else credentialFor(config, 'market', opts.agent);
+  } else if (!opts.credentials && opts.product === undefined && hasProductsConfig(config)) {
     let mUrl: URL | null = null;
     try {
-      mUrl = productEndpoint(opts.config, 'market');
+      mUrl = productEndpoint(config, 'market');
     } catch {
       // Malformed legacy market_url is logged in directRouter.
     }
-    if (mUrl && productEndpoint(opts.config, 'tilori')) {
+    if (mUrl && productEndpoint(config, 'tilori')) {
       assertCombinedWatcherAllowed(
-        credentialFor(opts.config, 'tilori', opts.agent),
-        credentialFor(opts.config, 'market', opts.agent),
+        credentialFor(config, 'tilori', opts.agent),
+        credentialFor(config, 'market', opts.agent),
       );
     }
+  }
+  if (!opts.credentials && opts.product !== 'tilori') {
+    const moved = await maybeMoveMarketUrl({
+      agent: opts.agent,
+      product: opts.product,
+      config,
+      log,
+      signal: opts.signal,
+      fetch: opts.fetch,
+    });
+    if (moved.moved) config = moved.config;
   }
   if (opts.exitWithParent) exitWhenOrphaned(log);
   const { injector } = opts;
@@ -365,7 +382,7 @@ export async function runWakes(opts: RunWakesOptions): Promise<void> {
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
-    const router = directRouter(opts);
+    const router = directRouter({ ...opts, config });
     router.register(opts.agent, injector);
     followConfig(router, log, stop.signal);
     log(`watching ${opts.product === 'market' ? 'Universal Market' : 'Tilori'} directly for ${opts.agent}`);

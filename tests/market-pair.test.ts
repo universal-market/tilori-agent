@@ -23,6 +23,7 @@ import {
 import { runConnect } from '../src/connect.ts';
 import { PLUGIN_ID } from '../src/hosts/claude/plugin-io.ts';
 import { keyPath, writeKey } from '../src/keys.ts';
+import { resetMarketMoveForTests } from '../src/market-move.ts';
 import { setPluginIO, type PluginValues } from '../src/plugin-sync.ts';
 import { runRefresh } from '../src/refresh.ts';
 import { Router } from '../src/router.ts';
@@ -53,6 +54,7 @@ let prevAgent: string | undefined;
 let prevSocket: string | undefined;
 
 beforeEach(() => {
+  resetMarketMoveForTests();
   root = tempDir('ta-mkt-pair-');
   chmodSync(root, 0o700);
   homeDir = join(root, '.config', 'tilori');
@@ -69,6 +71,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetMarketMoveForTests();
   setPluginIO({ read: async () => null, configure: async () => 'not in tests' });
   if (prevHome === undefined) delete process.env.HOME;
   else process.env.HOME = prevHome;
@@ -557,9 +560,10 @@ describe('old-address home end to end and fresh setup on new address', () => {
       expect(cShow.code).toBe(0);
       expect(cShow.stdout).toContain('stall_minutes');
 
-      // 3. watch (runWakes) starts on old-address home with NO probe request to NEW_M and delivers wakes from OLD_M.
+      // 3. watch (runWakes) starts on old-address home: if the NEW_M probe fails, it leaves config on OLD_M and delivers wakes from OLD_M.
       const ac = new AbortController();
       const seenUrls: string[] = [];
+      const probeTargets: string[] = [];
       const wakes: string[] = [];
       const prevFetch = globalThis.fetch;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -599,6 +603,10 @@ describe('old-address home end to end and fresh setup on new address', () => {
               return 'accepted';
             },
           },
+          fetch: (async (input: RequestInfo | URL) => {
+            probeTargets.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            return new Response('down', { status: 503 });
+          }) as typeof fetch,
         });
         await until(() => wakes.length >= 1, 5_000);
         ac.abort();
@@ -606,6 +614,7 @@ describe('old-address home end to end and fresh setup on new address', () => {
       } finally {
         globalThis.fetch = prevFetch;
       }
+      expect(probeTargets).toContain(NEW_M);
       expect(seenUrls.some((u) => u.startsWith(OLD_M))).toBe(true);
       expect(seenUrls.some((u) => u.startsWith(NEW_M))).toBe(false);
 
