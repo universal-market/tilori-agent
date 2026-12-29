@@ -170,8 +170,15 @@ pair (`https://healthy-clownfish-904.convex.site/mcp/v1` or
 `https://universalmarket.ai/mcp/v1`, after existing URL normalization), key
 release (`headers`, `headers.allow`, `optionLines`, `sessionIdentityLines`,
 `trust_server` origin checks for Market, and `connect`) accepts the other member
-as the same Market deployment. `config.json` is not changed and no probe
-request is sent; moving the stored Market address waits for a later release.
+as the same Market deployment. At `watch` or `router` startup, a home whose
+stored Market address is still `https://healthy-clownfish-904.convex.site/mcp/v1`
+verifies `https://universalmarket.ai/mcp/v1` once per process with a keyed
+`get_my_profile` call (no redirects, short timeout). On an HTTP 200 JSON-RPC
+result, it copies `config.json` beside it as `config.json.pre-0.7.6` (mode
+`0600`, never overwriting an existing backup), atomically updates that Market
+address field to `https://universalmarket.ai/mcp/v1` (leaving `trust_server`
+untouched), and syncs installed plugin options in the default home. Any failure logs one line and keeps `config.json` unchanged so
+the pair continues working.
 
 The same key file serves the router and the host's MCP connection. The Claude
 plugin reads it through a `headersHelper`, so the key never appears in
@@ -184,7 +191,7 @@ copy. To run the listener by itself, you need [Bun](https://bun.sh) ≥ 1.1. Clo
 a release tag and link it:
 
 ```sh
-git clone --branch v0.7.5 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
+git clone --branch v0.7.6 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```

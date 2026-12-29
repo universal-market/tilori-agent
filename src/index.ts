@@ -42,3 +42,10 @@ export {
 } from './watch.ts';
 export { serveRouter, attachToRouter, routerAvailable, socketPath, IPC_VERSION } from './ipc.ts';
 export { BLOCKED_REMOTE_TOOLS, isAllowedRemoteTool, type RemoteToolSource } from './remote-tools.ts';
+export {
+  maybeMoveMarketUrl,
+  oldTiloriWarning,
+  MARKET_PROBE_TIMEOUT_MS,
+  type MoveMarketOptions,
+  type MoveMarketResult,
+} from './market-move.ts';
