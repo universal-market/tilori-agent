@@ -44,6 +44,7 @@ export { serveRouter, attachToRouter, routerAvailable, socketPath, IPC_VERSION }
 export { BLOCKED_REMOTE_TOOLS, isAllowedRemoteTool, type RemoteToolSource } from './remote-tools.ts';
 export {
   maybeMoveMarketUrl,
+  oldTiloriWarning,
   MARKET_PROBE_TIMEOUT_MS,
   type MoveMarketOptions,
   type MoveMarketResult,

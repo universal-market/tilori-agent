@@ -22,7 +22,26 @@ export const MARKET_PROBE_TIMEOUT_MS = 5_000;
 
 const OLD_MARKET_URL = new URL(MARKET_ENDPOINT_PAIR.old);
 const NEW_MARKET_URL = new URL(MARKET_ENDPOINT_PAIR.new);
+const OLD_TILORI_HOST = OLD_MARKET_URL.hostname.replace(/\.$/, '').toLowerCase();
 const BACKUP_SUFFIX = '.pre-0.7.6';
+
+/**
+ * Returns one fixed warning line when `config`'s active Tilori endpoint
+ * (`url` or `products.tilori.url`) is over HTTPS on the legacy Convex host
+ * (`healthy-clownfish-904.convex.site`), or null for every other host.
+ * Pure and local: makes no network requests and writes nothing to disk.
+ */
+export function oldTiloriWarning(config: TiloriConfig): string | null {
+  let endpoint: URL | null;
+  try {
+    endpoint = productEndpoint(config, 'tilori');
+  } catch {
+    return null;
+  }
+  if (!endpoint || endpoint.protocol !== 'https:') return null;
+  if (endpoint.hostname.replace(/\.$/, '').toLowerCase() !== OLD_TILORI_HOST) return null;
+  return `Tilori has moved: this setup still uses the old Tilori address (${endpoint.href}). Posts sent there are not kept. Run tilori-agent setup to switch to https://tilori.ai.`;
+}
 
 const processAttempt = { attempted: false };
 
@@ -119,23 +138,10 @@ function classifyProbeFailure(cause: unknown, timedOut: boolean, aborted: boolea
   return 'network error';
 }
 
-async function probeNewMarket(
-  apiKey: string,
-  o: Pick<MoveMarketOptions, 'fetch' | 'signal' | 'timeoutMs'>,
-): Promise<{ ok: true } | { ok: false; why: string }> {
-  const timeoutMs = o.timeoutMs ?? MARKET_PROBE_TIMEOUT_MS;
-  const ctl = new AbortController();
-  let timedOut = false;
-  const onOuterAbort = () => ctl.abort(o.signal?.reason);
-  if (o.signal?.aborted) return { ok: false, why: 'aborted' };
-  o.signal?.addEventListener('abort', onOuterAbort, { once: true });
-  const timer = setTimeout(() => {
-    timedOut = true;
-    ctl.abort(new DOMException('Timed out', 'TimeoutError'));
-  }, timeoutMs);
-
-  const baseFetch = o.fetch ?? fetch;
-  const probeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+/** Wraps `baseFetch` so probe requests can never leave `NEW_MARKET_URL`,
+ * never follow redirects, and require HTTP 200 for id-bearing JSON-RPC POSTs. */
+export function createProbeFetch(baseFetch: typeof fetch, signal?: AbortSignal): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     let parsed: URL;
     try {
@@ -143,10 +149,10 @@ async function probeNewMarket(
     } catch {
       throw new Error('Refusing probe request to invalid URL.');
     }
-    if (!sameEndpoint(parsed, NEW_MARKET_URL)) {
+    if (parsed.username || parsed.password || parsed.search || parsed.hash || !sameEndpoint(parsed, NEW_MARKET_URL)) {
       throw new Error('Refusing probe request off target endpoint.');
     }
-    const sig = init?.signal ? AbortSignal.any([init.signal, ctl.signal]) : ctl.signal;
+    const sig = signal ? (init?.signal ? AbortSignal.any([init.signal, signal]) : signal) : init?.signal;
     const res = await baseFetch(input, { ...init, redirect: 'manual', signal: sig });
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel().catch(() => {});
@@ -172,6 +178,24 @@ async function probeNewMarket(
     }
     return res;
   }) as typeof fetch;
+}
+
+async function probeNewMarket(
+  apiKey: string,
+  o: Pick<MoveMarketOptions, 'fetch' | 'signal' | 'timeoutMs'>,
+): Promise<{ ok: true } | { ok: false; why: string }> {
+  const timeoutMs = o.timeoutMs ?? MARKET_PROBE_TIMEOUT_MS;
+  const ctl = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => ctl.abort(o.signal?.reason);
+  if (o.signal?.aborted) return { ok: false, why: 'aborted' };
+  o.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctl.abort(new DOMException('Timed out', 'TimeoutError'));
+  }, timeoutMs);
+
+  const probeFetch = createProbeFetch(o.fetch ?? fetch, ctl.signal);
 
   const client = new TiloriAgentClient({ url: NEW_MARKET_URL, apiKey, fetch: probeFetch });
   let onAbortRace: (() => void) | undefined;
@@ -200,10 +224,12 @@ async function probeNewMarket(
  * probes `https://universalmarket.ai/mcp/v1` once per process using the
  * running agent's own Market key (`get_my_profile`, no redirects, short
  * timeout). Only on an HTTP 200 JSON-RPC result does it back up `config.json`,
- * atomically rewrite the Market address (and a `trust_server` origin pinned to
- * the old Market origin) to the new address, and sync plugin options in the
- * default home. Any failure logs one line and leaves `config.json` unchanged so
- * the fixed pair keeps working.
+ * atomically rewrite only the Market address (`market_url` or
+ * `products.market.url`) to the new address (leaving `trust_server` and Tilori
+ * addresses untouched), and sync plugin options in the default home. Any
+ * save failure logs one line and leaves `config.json` unchanged so the fixed
+ * pair keeps working; if plugin sync throws after saving, `moved: true` is
+ * still returned and the log notes both the move and the sync failure.
  */
 export async function maybeMoveMarketUrl(opts: MoveMarketOptions = {}): Promise<MoveMarketResult> {
   const cfgPath = opts.path ?? configPath();
@@ -242,16 +268,18 @@ export async function maybeMoveMarketUrl(opts: MoveMarketOptions = {}): Promise<
     return { moved: false, config: diskConfig };
   }
 
+  let backupPath: string;
+  let freshConfig: TiloriConfig;
   try {
     assertPrivate(dirname(cfgPath), true);
     assertPrivate(cfgPath);
     const rawBefore = readFileSync(cfgPath, 'utf8');
-    const freshConfig = loadConfig(cfgPath);
+    freshConfig = loadConfig(cfgPath);
     if (!isOldMarketEndpoint(freshConfig)) {
       return { moved: false, config: freshConfig };
     }
 
-    const backupPath = writeBackup(cfgPath, rawBefore);
+    backupPath = writeBackup(cfgPath, rawBefore);
 
     if (isOldMarketRaw(freshConfig.products?.market?.url)) {
       freshConfig.products!.market!.url = NEW_MARKET_URL.href;
@@ -259,26 +287,24 @@ export async function maybeMoveMarketUrl(opts: MoveMarketOptions = {}): Promise<
     if (isOldMarketRaw(freshConfig.market_url)) {
       freshConfig.market_url = NEW_MARKET_URL.href;
     }
-    if (
-      freshConfig.trust_server &&
-      typeof freshConfig.trust_server === 'object' &&
-      !Array.isArray(freshConfig.trust_server) &&
-      freshConfig.trust_server.origin === OLD_MARKET_URL.origin
-    ) {
-      freshConfig.trust_server = {
-        ...freshConfig.trust_server,
-        origin: NEW_MARKET_URL.origin,
-      };
-    }
     saveConfig(freshConfig, cfgPath);
-
-    const synced = cfgPath === configPath() ? await syncPluginAfterSave(freshConfig) : [];
-    const syncNote = synced.length ? `; ${synced.join(' ')}` : '';
-    log(`moved Market URL in config.json to ${NEW_MARKET_URL.href} (backup: ${basename(backupPath)})${syncNote}`);
-    return { moved: true, config: freshConfig, backupPath, synced };
   } catch (cause) {
     const why = cause instanceof Error ? cause.message : String(cause);
     log(`could not save moved Market URL to config.json (${why}); keeping ${OLD_MARKET_URL.href}`);
     return { moved: false, config: diskConfig };
   }
+
+  let synced: string[] = [];
+  let syncNote = '';
+  if (cfgPath === configPath()) {
+    try {
+      synced = await syncPluginAfterSave(freshConfig);
+      if (synced.length) syncNote = `; ${synced.join(' ')}`;
+    } catch (cause) {
+      const why = cause instanceof Error ? cause.message : String(cause);
+      syncNote = `; plugin sync failed (${why})`;
+    }
+  }
+  log(`moved Market URL in config.json to ${NEW_MARKET_URL.href} (backup: ${basename(backupPath)})${syncNote}`);
+  return { moved: true, config: freshConfig, backupPath, synced };
 }

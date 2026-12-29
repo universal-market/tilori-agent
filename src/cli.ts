@@ -67,12 +67,13 @@ import { UpdateNotice } from './update-notice.ts';
 import { LocalRefusal, UPLOAD_TIMEOUT_MS, fileInfo, parseBytes, upload } from './upload.ts';
 import { SetupInputError, awaitAgentKey, listPending, runSetup, type SetupOptions } from './setup.ts';
 import { finishRefresh, runRefresh } from './refresh.ts';
-import { maybeMoveMarketUrl } from './market-move.ts';
+import { maybeMoveMarketUrl, oldTiloriWarning } from './market-move.ts';
 import { runConnect } from './connect.ts';
 import { syncPlugin, syncPluginAfterSave } from './plugin-sync.ts';
 import { hostText } from './host-text.ts';
 import {
   assertCombinedWatcherAllowed,
+  assertDirectWatchConfig,
   exitWhenOrphaned,
   directRouter,
   marketLane,
@@ -649,7 +650,7 @@ async function runStopCheck(args: Args): Promise<number> {
   return 0;
 }
 
-export async function main(argv = process.argv.slice(2)): Promise<number> {
+export async function main(argv = process.argv.slice(2), outerSignal?: AbortSignal): Promise<number> {
   const log = (m: string) => process.stderr.write(`tilori-agent: ${redact(m)}\n`);
   let args: Args;
   try {
@@ -674,6 +675,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
+  if (outerSignal?.aborted) controller.abort();
+  else outerSignal?.addEventListener('abort', stop, { once: true });
   const signal = controller.signal;
 
   if (args.flags.has('help')) {
@@ -1450,12 +1453,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const agent = requireAgent(config, args, product);
         const exec = str(args, 'exec');
         if (!exec) throw new Error('watch needs --notify-lines or --exec "<command>".');
+        const watchUrl = str(args, 'url');
+        assertDirectWatchConfig(config, agent, product, watchUrl);
         if (product !== 'tilori') {
           const moved = await maybeMoveMarketUrl({ agent, product, config, log, signal });
           if (moved.moved) config = moved.config;
         }
+        const oldTilori = oldTiloriWarning(config);
+        if (oldTilori) log(oldTilori);
         const settings = config.agents?.[agent] ?? {};
-        const router = directRouter({ agent, config, url: str(args, 'url'), logger: log, product });
+        const router = directRouter({ agent, config, url: watchUrl, logger: log, product });
         const t = str(args, 'exec-timeout-ms') ?? settings.exec_timeout_ms;
         router.register(agent, new ExecInjector(exec, log, { timeoutMs: t === undefined ? undefined : Number(t), signal }));
         followConfig(router, log, signal);
@@ -1540,6 +1547,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }
         const server = await serveRouter(router, socketPath(), log);
         logIgnoredKeys(config, served, log);
+        const oldTilori = oldTiloriWarning(config);
+        if (oldTilori) log(oldTilori);
         log(`router serving ${served.join(', ')} on ${socketPath()}`);
         signal.addEventListener('abort', () => server.close(), { once: true });
         followConfig(router, log, signal);
@@ -1577,7 +1586,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           } catch {
             rules = null;
           }
-          const text = policyText(coordinationPolicy(config, agent), identity, plugin) + (rules ? `\n${rules}` : '');
+          const oldTilori = oldTiloriWarning(config);
+          const extras = [oldTilori, rules].filter(Boolean).join('\n');
+          const text = policyText(coordinationPolicy(config, agent), identity, plugin) + (extras ? `\n${extras}` : '');
           if (hook) {
             process.stdout.write(
               JSON.stringify({
@@ -1728,6 +1739,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   } finally {
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
+    outerSignal?.removeEventListener('abort', stop);
   }
 }
 

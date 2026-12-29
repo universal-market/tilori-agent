@@ -14,7 +14,7 @@ import {
 import { NotifyLinesInjector } from './injectors/notify-lines.ts';
 import { attachToRouter, probeRouter, socketIdentity, socketPath } from './ipc.ts';
 import { ensurePrivateDir } from './keys.ts';
-import { maybeMoveMarketUrl } from './market-move.ts';
+import { maybeMoveMarketUrl, oldTiloriWarning } from './market-move.ts';
 import { Router, type RouterAgentConfig } from './router.ts';
 import { followConfig, logIgnoredKeys } from './settings.ts';
 import type { Injector, WatchProduct } from './types.ts';
@@ -312,6 +312,33 @@ export function directRouter(opts: NotifyLinesOptions): Router {
   });
 }
 
+/** Checks `watch --exec` / direct-watcher credentials and combined-watcher
+ * constraints before any Market move probe or router startup. */
+export function assertDirectWatchConfig(
+  config: TiloriConfig,
+  agent: string,
+  product?: WatchProduct,
+  explicitUrl?: string,
+): void {
+  if (product === 'market') {
+    credentialFor(config, 'market', agent);
+    return;
+  }
+  keyUrl(config, explicitUrl);
+  const tilori = credentialFor(config, 'tilori', agent);
+  if (product === undefined && hasProductsConfig(config)) {
+    let mUrl: URL | null = null;
+    try {
+      mUrl = productEndpoint(config, 'market');
+    } catch {
+      // Malformed legacy market_url is logged in directRouter.
+    }
+    if (mUrl) {
+      assertCombinedWatcherAllowed(tilori, credentialFor(config, 'market', agent));
+    }
+  }
+}
+
 /**
  * Host-neutral wake loop. Attaches to the machine's router when one is
  * running and serves this agent; otherwise runs a one-agent router in this
@@ -348,6 +375,8 @@ export async function runWakes(opts: RunWakesOptions): Promise<void> {
     });
     if (moved.moved) config = moved.config;
   }
+  const oldTilori = oldTiloriWarning(config);
+  if (oldTilori) log(oldTilori);
   if (opts.exitWithParent) exitWhenOrphaned(log);
   const { injector } = opts;
   const path = socketPath(opts.product);

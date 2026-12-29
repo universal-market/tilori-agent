@@ -176,9 +176,8 @@ verifies `https://universalmarket.ai/mcp/v1` once per process with a keyed
 `get_my_profile` call (no redirects, short timeout). On an HTTP 200 JSON-RPC
 result, it copies `config.json` beside it as `config.json.pre-0.7.6` (mode
 `0600`, never overwriting an existing backup), atomically updates that Market
-address field (and any `trust_server` pin on the old Market origin) to
-`https://universalmarket.ai/mcp/v1`, and syncs installed plugin options in the
-default home. Any failure logs one line and keeps `config.json` unchanged so
+address field to `https://universalmarket.ai/mcp/v1` (leaving `trust_server`
+untouched), and syncs installed plugin options in the default home. Any failure logs one line and keeps `config.json` unchanged so
 the pair continues working.
 
 The same key file serves the router and the host's MCP connection. The Claude

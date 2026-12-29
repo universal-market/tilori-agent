@@ -13,6 +13,7 @@ import {
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
+import { TiloriAgentClient } from '../src/client.ts';
 import {
   HEADERS_ALLOW,
   configPath,
@@ -24,7 +25,12 @@ import {
 } from '../src/config.ts';
 import { PLUGIN_ID } from '../src/hosts/claude/plugin-io.ts';
 import { defaultTiloriHome, writeKey } from '../src/keys.ts';
-import { maybeMoveMarketUrl, resetMarketMoveForTests } from '../src/market-move.ts';
+import {
+  createProbeFetch,
+  maybeMoveMarketUrl,
+  oldTiloriWarning,
+  resetMarketMoveForTests,
+} from '../src/market-move.ts';
 import { setPluginIO, type PluginConfig, type PluginValues } from '../src/plugin-sync.ts';
 import { runWakes } from '../src/watch.ts';
 import { allowHome } from './allow-home.ts';
@@ -37,9 +43,8 @@ afterAll(removeTempDirs);
 const OLD_M = 'https://healthy-clownfish-904.convex.site/mcp/v1';
 const NEW_M = 'https://universalmarket.ai/mcp/v1';
 const OLD_M_ORIGIN = 'https://healthy-clownfish-904.convex.site';
-const NEW_M_ORIGIN = 'https://universalmarket.ai';
+const OLD_TILORI_URL = 'https://healthy-clownfish-904.convex.site/mcp/tilori/v1';
 const TILORI_URL = 'https://tilori.ai/mcp/tilori/v1';
-const TILORI_ORIGIN = 'https://tilori.ai';
 
 const KEY = 'mcp_sk_market_pair_key_0123456789abcdef';
 const KEY_TWO = 'mcp_sk_market_pair_two_fedcba9876543210';
@@ -310,56 +315,117 @@ describe('moving the stored Market setting once verified', () => {
     expect(loadConfig().market_url).toBe(NEW_M);
   });
 
-  test('pinned trust_server: moves old Market pin with it, leaves Tilori pin untouched', async () => {
+  test('trust_server pin is never moved: old-host Tilori trust stays intact and Market trust matches 0.7.5 pair behaviour', async () => {
     writeKey('wren', KEY);
     const setAt = '2026-11-28T00:00:00.000Z';
+    const pin = { origin: OLD_M_ORIGIN, set_at: setAt };
 
-    // Pinned to old Market origin (top-level market_url): moves to NEW_M_ORIGIN.
+    // (a) Home with Tilori url on the old host and trust_server pinned to OLD_M_ORIGIN:
+    // after moving market_url, trust_server is byte-for-byte unchanged and trustServerState(config, 'tilori') still applies.
     saveConfig({
-      url: TILORI_URL,
+      url: OLD_TILORI_URL,
       market_url: OLD_M,
       default_agent: 'wren',
-      trust_server: { origin: OLD_M_ORIGIN, set_at: setAt },
+      trust_server: pin,
     });
+    const beforePinBlock = JSON.stringify(loadConfig().trust_server);
     const r1 = await maybeMoveMarketUrl({ fetch: mcpOkFetch([]), once: { attempted: false } });
     expect(r1.moved).toBe(true);
     const after1 = loadConfig();
+    expect(after1.url).toBe(OLD_TILORI_URL);
     expect(after1.market_url).toBe(NEW_M);
-    expect(after1.trust_server).toEqual({ origin: NEW_M_ORIGIN, set_at: setAt });
-    expect(trustServerState(after1, 'market').on).toBe(true);
-    expect(trustServerState(after1, 'tilori').on).toBe(false);
+    expect(JSON.stringify(after1.trust_server)).toBe(beforePinBlock);
+    expect(after1.trust_server).toEqual(pin);
+    expect(trustServerState(after1, 'tilori')).toEqual({ on: true, origin: OLD_M_ORIGIN, set_at: setAt });
 
-    // Pinned to old Market origin (products.market.url): moves to NEW_M_ORIGIN.
+    // (b) Market trust after the move: with that same old-origin pin, trustServerState(after, 'market')
+    // for the moved Market behaves identically to 0.7.5 for a home on NEW_M with an old-origin pin.
+    const baseline075: TiloriConfig = {
+      url: OLD_TILORI_URL,
+      market_url: NEW_M,
+      default_agent: 'wren',
+      trust_server: pin,
+    };
+    expect(trustServerState(after1, 'market')).toEqual(trustServerState(baseline075, 'market'));
+    expect(trustServerState(after1, 'market')).toEqual({ on: true, origin: OLD_M_ORIGIN, set_at: setAt });
+
+    // Same behaviour with products block:
     writeKey('wren', KEY, 'tilori');
     writeKey('wren', KEY_TWO, 'market');
     saveConfig({
       default_agent: 'wren',
-      trust_server: { origin: OLD_M_ORIGIN, set_at: setAt },
+      trust_server: pin,
       products: {
-        tilori: { url: TILORI_URL, key: 'separate' },
+        tilori: { url: OLD_TILORI_URL, key: 'separate' },
         market: { url: OLD_M, key: 'separate' },
       },
     });
+    const beforeProdPinBlock = JSON.stringify(loadConfig().trust_server);
     const r2 = await maybeMoveMarketUrl({ fetch: mcpOkFetch([]), once: { attempted: false } });
     expect(r2.moved).toBe(true);
     const after2 = loadConfig();
     expect(after2.products?.market?.url).toBe(NEW_M);
-    expect(after2.trust_server).toEqual({ origin: NEW_M_ORIGIN, set_at: setAt });
-    expect(trustServerState(after2, 'market').on).toBe(true);
+    expect(JSON.stringify(after2.trust_server)).toBe(beforeProdPinBlock);
+    expect(trustServerState(after2, 'tilori')).toEqual({ on: true, origin: OLD_M_ORIGIN, set_at: setAt });
+    expect(trustServerState(after2, 'market')).toEqual(
+      trustServerState(
+        {
+          default_agent: 'wren',
+          trust_server: pin,
+          products: { tilori: { url: OLD_TILORI_URL, key: 'separate' }, market: { url: NEW_M, key: 'separate' } },
+        },
+        'market',
+      ),
+    );
 
-    // Pinned to Tilori origin: trust_server does not move.
+    // Home with Tilori on tilori.ai and an old-origin pin: pin stays untouched; Tilori trust stays off, Market trust matches 0.7.5.
     saveConfig({
       url: TILORI_URL,
       market_url: OLD_M,
       default_agent: 'wren',
-      trust_server: { origin: TILORI_ORIGIN, set_at: setAt },
+      trust_server: pin,
     });
     const r3 = await maybeMoveMarketUrl({ fetch: mcpOkFetch([]), once: { attempted: false } });
     expect(r3.moved).toBe(true);
     const after3 = loadConfig();
     expect(after3.market_url).toBe(NEW_M);
-    expect(after3.trust_server).toEqual({ origin: TILORI_ORIGIN, set_at: setAt });
-    expect(trustServerState(after3, 'tilori').on).toBe(true);
+    expect(after3.trust_server).toEqual(pin);
+    expect(trustServerState(after3, 'tilori').on).toBe(false);
+    expect(trustServerState(after3, 'market')).toEqual(
+      trustServerState({ url: TILORI_URL, market_url: NEW_M, default_agent: 'wren', trust_server: pin }, 'market'),
+    );
+  });
+
+  test('plugin sync throwing after saveConfig still returns moved: true with new config and redacted failure note in log', async () => {
+    await inDefaultHome(async () => {
+      writeKey('wren', KEY);
+      saveConfig({
+        url: TILORI_URL,
+        market_url: OLD_M,
+        default_agent: 'wren',
+      });
+      setPluginIO({
+        read: async (id) =>
+          id === PLUGIN_ID ? ({ tilori_url: TILORI_URL, market_url: OLD_M } satisfies PluginConfig) : null,
+        configure: async () => {
+          throw new Error(`plugin configure boom ${KEY}`);
+        },
+      });
+      const logs: string[] = [];
+      const res = await maybeMoveMarketUrl({
+        fetch: mcpOkFetch([]),
+        log: (m) => logs.push(m),
+      });
+      expect(res.moved).toBe(true);
+      expect(res.config.market_url).toBe(NEW_M);
+      expect(loadConfig().market_url).toBe(NEW_M);
+      expect(res.synced).toEqual([]);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain(`moved Market URL in config.json to ${NEW_M}`);
+      expect(logs[0]).toContain('plugin sync failed');
+      expect(logs[0]).toContain('plugin configure boom');
+      expect(logs[0]).not.toContain(KEY);
+    });
   });
 
   for (const kind of ['network', '401', '500', 'timeout', 'jsonrpc-error', 'tool-refused', 'http-201'] as const) {
@@ -456,7 +522,7 @@ describe('moving the stored Market setting once verified', () => {
       const r3 = await maybeMoveMarketUrl({ fetch: mcpOkFetch([]), log: () => {} });
       expect(r3.moved).toBe(true);
       expect(loadConfig().market_url).toBe(NEW_M);
-      expect(loadConfig().trust_server).toEqual({ origin: NEW_M_ORIGIN });
+      expect(loadConfig().trust_server).toEqual({ origin: OLD_M_ORIGIN });
     });
   }
 
@@ -484,6 +550,47 @@ describe('moving the stored Market setting once verified', () => {
       expect(readdirSync(homeDir).filter((f) => f.includes('pre-0.7.6'))).toEqual([]);
       expect(logs).toHaveLength(1);
     }
+  });
+
+  test('probeFetch refuses (throws, zero spy calls) for any URL other than NEW_M, including via TiloriAgentClient', async () => {
+    let spyCalls = 0;
+    const seen: Array<{ url: string; auth: string | null }> = [];
+    const spyFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      spyCalls++;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      seen.push({ url, auth: new Headers(init?.headers).get('authorization') });
+      return new Response('unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    const probeFetch = createProbeFetch(spyFetch);
+
+    for (const badUrl of [
+      OLD_M,
+      'https://evil.example/mcp/v1',
+      'https://universalmarket.ai/.well-known/oauth-protected-resource',
+      'https://universalmarket.ai/.well-known/oauth-authorization-server',
+      'https://universalmarket.ai/mcp/tilori/v1',
+      `${NEW_M}?extra=1`,
+      'https://user:pw@universalmarket.ai/mcp/v1',
+      'not-a-url',
+    ]) {
+      await expect(probeFetch(badUrl, { method: 'POST', headers: { Authorization: `Bearer ${KEY}` } })).rejects.toThrow(
+        /Refusing probe request/,
+      );
+    }
+    expect(spyCalls).toBe(0);
+    expect(seen).toEqual([]);
+
+    for (const target of [OLD_M, 'https://evil.example/mcp/v1']) {
+      const client = new TiloriAgentClient({ url: new URL(target), apiKey: KEY, fetch: probeFetch });
+      try {
+        await expect(client.call('get_my_profile', {})).rejects.toThrow(/Refusing probe request/);
+      } finally {
+        await client.close().catch(() => {});
+      }
+    }
+    expect(spyCalls).toBe(0);
+    expect(seen).toEqual([]);
   });
 
   test('new-address, workspace, self-hosted, staging, Tilori-only, near-miss, and --product tilori homes make no network request and no change', async () => {
@@ -698,5 +805,242 @@ describe('wiring: watch runs the move; policy hook and headers never do', () => 
     expect(JSON.parse(hdrRes.stdout)).toEqual({ Authorization: `Bearer ${KEY}` });
     expect(readFileSync(configPath(), 'utf8')).toBe(rawBefore);
     expect(readdirSync(homeDir).filter((f) => f.includes('pre-0.7.6'))).toEqual([]);
+  });
+
+  test('watch --exec exits on config/credential error before probing or moving config.json', async () => {
+    writeKey('wren', KEY, 'tilori');
+    writeKey('wren', KEY_TWO, 'market');
+    saveConfig({
+      default_agent: 'wren',
+      products: {
+        tilori: { url: TILORI_URL, key: 'separate' },
+        market: { url: OLD_M, key: 'separate' },
+      },
+    });
+    const beforeSeparate = readFileSync(configPath(), 'utf8');
+
+    const prevFetch = globalThis.fetch;
+    let netCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL): Promise<Response> => {
+      netCalls++;
+      throw new Error('network must not be called on invalid watch --exec config');
+    }) as typeof fetch;
+
+    const stderrWrites: string[] = [];
+    const prevErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrWrites.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      expect(await main(['watch', '--exec', 'true'])).toBe(1);
+      expect(netCalls).toBe(0);
+      expect(readFileSync(configPath(), 'utf8')).toBe(beforeSeparate);
+      expect(readdirSync(homeDir).filter((f) => f.includes('pre-0.7.6'))).toEqual([]);
+      expect(stderrWrites.join('')).toContain('different origins or keys');
+
+      writeKey('wren', KEY);
+      saveConfig({ url: TILORI_URL, market_url: OLD_M, default_agent: 'wren' });
+      const beforeMismatch = readFileSync(configPath(), 'utf8');
+      expect(await main(['watch', '--exec', 'true', '--url', 'https://other.example/mcp/tilori/v1'])).toBe(1);
+      expect(netCalls).toBe(0);
+      expect(readFileSync(configPath(), 'utf8')).toBe(beforeMismatch);
+      expect(readdirSync(homeDir).filter((f) => f.includes('pre-0.7.6'))).toEqual([]);
+    } finally {
+      process.stderr.write = prevErr;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+describe('old-host Tilori warning (no move)', () => {
+  const EXPECTED_PREFIX = 'Tilori has moved: this setup still uses the old Tilori address (';
+  const EXPECTED_SUFFIX = '). Posts sent there are not kept. Run tilori-agent setup to switch to https://tilori.ai.';
+
+  test('policy --hook, policy, watch, and router warn once for old-host Tilori homes with no network or config write', async () => {
+    writeKey('wren', KEY);
+    const oldCfg: TiloriConfig = {
+      url: OLD_TILORI_URL,
+      market_url: NEW_M,
+      default_agent: 'wren',
+      agents: { wren: {} },
+    };
+    saveConfig(oldCfg);
+    const rawBefore = readFileSync(configPath(), 'utf8');
+
+    const prevFetch = globalThis.fetch;
+    let netCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL): Promise<Response> => {
+      netCalls++;
+      throw new Error('network forbidden in policy');
+    }) as typeof fetch;
+
+    const stdoutChunks: string[] = [];
+    const prevOut = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      stdoutChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    const prevLog = console.log;
+    const consoleLines: string[] = [];
+    console.log = (...args: unknown[]) => {
+      consoleLines.push(args.map(String).join(' '));
+    };
+
+    try {
+      expect(await main(['policy', '--hook'])).toBe(0);
+      const hookJson = JSON.parse(stdoutChunks.join(''));
+      const expectedLine = `${EXPECTED_PREFIX}${OLD_TILORI_URL}${EXPECTED_SUFFIX}`;
+      expect(hookJson.hookSpecificOutput.additionalContext).toContain(expectedLine);
+
+      expect(await main(['policy'])).toBe(0);
+      expect(consoleLines.join('\n')).toContain(expectedLine);
+    } finally {
+      console.log = prevLog;
+      process.stdout.write = prevOut;
+      globalThis.fetch = prevFetch;
+    }
+    expect(netCalls).toBe(0);
+    expect(readFileSync(configPath(), 'utf8')).toBe(rawBefore);
+    expect(readdirSync(homeDir).filter((f) => f.includes('pre-0.7.6'))).toEqual([]);
+
+    // Case-insensitive, trailing-dot, and products.tilori.url detection:
+    for (const variant of [
+      { url: 'HTTPS://HEALTHY-CLOWNFISH-904.CONVEX.SITE/mcp/tilori/v1', default_agent: 'wren' },
+      { url: 'https://healthy-clownfish-904.convex.site./mcp/tilori/v1', default_agent: 'wren' },
+      { default_agent: 'wren', products: { tilori: { url: OLD_TILORI_URL, key: 'separate' as const } } },
+    ] satisfies TiloriConfig[]) {
+      const w = oldTiloriWarning(variant);
+      expect(w).not.toBeNull();
+      expect(w).toContain(EXPECTED_PREFIX);
+      expect(w).toContain(EXPECTED_SUFFIX);
+    }
+
+    // watch (runWakes) logs the warning once at start.
+    const acWatch = new AbortController();
+    const wakeLogs: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL) => new Response(null, { status: 503 })) as typeof fetch;
+    try {
+      const p = runWakes({
+        agent: 'wren',
+        config: loadConfig(),
+        product: 'tilori',
+        signal: acWatch.signal,
+        logger: (m) => wakeLogs.push(m),
+        injector: { kind: 'test', deliver: async () => 'accepted' },
+      });
+      await until(() => wakeLogs.some((l) => l.includes('watching Tilori directly')), 5_000);
+      acWatch.abort();
+      await p;
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+    const watchWarns = wakeLogs.filter((l) => l.startsWith(EXPECTED_PREFIX));
+    expect(watchWarns).toEqual([`${EXPECTED_PREFIX}${OLD_TILORI_URL}${EXPECTED_SUFFIX}`]);
+    expect(readFileSync(configPath(), 'utf8')).toBe(rawBefore);
+
+    // watch --exec and router both log the warning once at start.
+    for (const argv of [['watch', '--exec', 'true'], ['router']] as string[][]) {
+      const ac = new AbortController();
+      const errLines: string[] = [];
+      const prevErr = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        errLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stderr.write;
+      globalThis.fetch = (async (_input: RequestInfo | URL) => new Response(null, { status: 503 })) as typeof fetch;
+      try {
+        const running = main(argv, ac.signal);
+        await until(() => errLines.some((l) => l.includes(EXPECTED_PREFIX)), 5_000);
+        ac.abort();
+        expect(await running).toBe(0);
+      } finally {
+        process.stderr.write = prevErr;
+        globalThis.fetch = prevFetch;
+      }
+      const matches = errLines.filter((l) => l.includes(EXPECTED_PREFIX));
+      expect(matches).toHaveLength(1);
+      expect(matches[0]).toContain(`${EXPECTED_PREFIX}${OLD_TILORI_URL}${EXPECTED_SUFFIX}`);
+    }
+    expect(readFileSync(configPath(), 'utf8')).toBe(rawBefore);
+  });
+
+  test('does not warn for tilori.ai, workspace, self-hosted, or other *.convex.site hosts', async () => {
+    writeKey('wren', KEY);
+    const nonOldUrls = [
+      TILORI_URL,
+      'https://ws-123.convex.site/mcp/tilori/v1',
+      'https://other-deployment-904.convex.site/mcp/tilori/v1',
+      'https://sub.healthy-clownfish-904.convex.site/mcp/tilori/v1',
+      'https://tilori.example.test/mcp/tilori/v1',
+    ];
+    const prevFetch = globalThis.fetch;
+    let netCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL) => {
+      netCalls++;
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+
+    try {
+      for (const u of nonOldUrls) {
+        saveConfig({ url: u, market_url: NEW_M, default_agent: 'wren', agents: { wren: {} } });
+        const rawBefore = readFileSync(configPath(), 'utf8');
+        expect(oldTiloriWarning(loadConfig())).toBeNull();
+
+        const stdoutChunks: string[] = [];
+        const prevOut = process.stdout.write.bind(process.stdout);
+        process.stdout.write = ((chunk: string | Uint8Array) => {
+          stdoutChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+          return true;
+        }) as typeof process.stdout.write;
+        try {
+          expect(await main(['policy', '--hook'])).toBe(0);
+        } finally {
+          process.stdout.write = prevOut;
+        }
+        expect(stdoutChunks.join('')).not.toContain(EXPECTED_PREFIX);
+        expect(netCalls).toBe(0);
+        expect(readFileSync(configPath(), 'utf8')).toBe(rawBefore);
+      }
+
+      // Check watch (runWakes) and router logs do not emit the warning for tilori.ai or another convex.site host.
+      for (const u of [TILORI_URL, 'https://other-deployment-904.convex.site/mcp/tilori/v1']) {
+        saveConfig({ url: u, market_url: NEW_M, default_agent: 'wren', agents: { wren: {} } });
+        const acWatch = new AbortController();
+        const wakeLogs: string[] = [];
+        const p = runWakes({
+          agent: 'wren',
+          config: loadConfig(),
+          product: 'tilori',
+          signal: acWatch.signal,
+          logger: (m) => wakeLogs.push(m),
+          injector: { kind: 'test', deliver: async () => 'accepted' },
+        });
+        await until(() => wakeLogs.some((l) => l.includes('watching Tilori directly')), 5_000);
+        acWatch.abort();
+        await p;
+        expect(wakeLogs.some((l) => l.includes(EXPECTED_PREFIX))).toBe(false);
+
+        const acRouter = new AbortController();
+        const errLines: string[] = [];
+        const prevErr = process.stderr.write.bind(process.stderr);
+        process.stderr.write = ((chunk: string | Uint8Array) => {
+          errLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+          return true;
+        }) as typeof process.stderr.write;
+        try {
+          const running = main(['router'], acRouter.signal);
+          await until(() => errLines.some((l) => l.includes('router serving')), 5_000);
+          acRouter.abort();
+          expect(await running).toBe(0);
+        } finally {
+          process.stderr.write = prevErr;
+        }
+        expect(errLines.some((l) => l.includes(EXPECTED_PREFIX))).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });
