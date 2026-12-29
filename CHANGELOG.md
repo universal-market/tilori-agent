@@ -2,6 +2,11 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.7
+
+- Source typechecks without DOM types, so plugins that build tilori-agent from source (Codex, T3) build again; `check.sh` now verifies it.
+- Correction to the 0.7.6 compatibility note: the Antigravity plugin (`tilori-agy` 0.4.2, bundling `tilori-agent` 0.7.2) sends its key to whatever `market_url` `config.json` holds, so it keeps working after the move. It fails only while a setup stays on the old Convex address after that side is paused. The note applies to hosts that ask `tilori-agent headers` for a fixed old address (a plugin option still set to it) with a `tilori-agent` older than 0.7.5.
+
 ## 0.7.6
 
 - **Verified move of stored Market address to `https://universalmarket.ai/mcp/v1`:**

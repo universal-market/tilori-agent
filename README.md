@@ -191,7 +191,7 @@ copy. To run the listener by itself, you need [Bun](https://bun.sh) ≥ 1.1. Clo
 a release tag and link it:
 
 ```sh
-git clone --branch v0.7.6 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
+git clone --branch v0.7.7 https://github.com/universal-market/tilori-agent ~/.local/share/tilori-agent
 cd ~/.local/share/tilori-agent && bun install --frozen-lockfile && bun link
 # tilori-agent is now on PATH (~/.bun/bin). To upgrade: git fetch --tags && git checkout <new tag> && bun install && bun link
 ```
