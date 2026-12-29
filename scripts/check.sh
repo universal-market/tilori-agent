@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 BUN="${BUN:-$(command -v bun || echo "$HOME/.bun/bin/bun")}"
 [ -d node_modules ] || "$BUN" install --frozen-lockfile --ignore-scripts
 echo "== typecheck"; ./node_modules/.bin/tsc --noEmit -p .
+# Consumers typecheck src without DOM.
+echo "== typecheck (consumer, no DOM)"; ./node_modules/.bin/tsc --noEmit -p tsconfig.consumer.json
 echo "== tests"; BUN="$BUN" sh scripts/test.sh
 echo "== every test file imports the guard first"
 # bunfig.toml is read only from the current directory, so each file must run

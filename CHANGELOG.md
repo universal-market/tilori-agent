@@ -2,6 +2,10 @@
 
 This changelog starts at 0.4.6; older releases are in git tags.
 
+## 0.7.7
+
+- Source typechecks without DOM types, so plugins that build tilori-agent from source (Codex, T3) build again; `check.sh` now verifies it.
+
 ## 0.7.6
 
 - **Verified move of stored Market address to `https://universalmarket.ai/mcp/v1`:**

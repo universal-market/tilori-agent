@@ -141,7 +141,7 @@ function classifyProbeFailure(cause: unknown, timedOut: boolean, aborted: boolea
 /** Wraps `baseFetch` so probe requests can never leave `NEW_MARKET_URL`,
  * never follow redirects, and require HTTP 200 for id-bearing JSON-RPC POSTs. */
 export function createProbeFetch(baseFetch: typeof fetch, signal?: AbortSignal): typeof fetch {
-  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     let parsed: URL;
     try {
